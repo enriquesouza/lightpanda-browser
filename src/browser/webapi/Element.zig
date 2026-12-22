@@ -1999,13 +1999,12 @@ pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
         return 0.0;
     }
 
+    const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, .width).value;
     // Roots don't sum their children side by side. The root scroller
     // reports what the viewport scrolls over.
     if (self.isRootContainer()) {
-        return self.rootScrollSize(frame, .width) orelse self.getElementAxis(frame, .width).value;
+        return self.rootScrollSize(frame, .width) orelse layout.boxWidth(self, owner);
     }
-
-    const owner = self.ownerFrame(frame) orelse return self.getElementAxis(frame, .width).value;
     return layout.scrollSize(self, .width, owner);
 }
 
@@ -2024,33 +2023,47 @@ fn scrollExtent(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
     return @max(0, content - client);
 }
 
-// Unlike clientHeight, the root's offsetHeight is the document height.
+// The offset* values are whole pixels, rounded . Unlike clientHeight,
+// the root's offsetHeight is the document height.
 pub fn getOffsetHeight(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.boxAxis(frame, .height);
+    return @round(self.boxAxis(frame, .height));
 }
 
 pub fn getOffsetWidth(self: *Element, frame: *Frame) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.boxAxis(frame, .width);
+    return @round(self.boxAxis(frame, .width));
 }
 
 pub fn getOffsetTop(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-    return self.documentOrigin(frame).y;
+    return @round(self.offsetOrigin(frame).y);
 }
 
 pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
+    return @round(self.offsetOrigin(frame).x);
+}
+
+// From the offsetParent's padding edge, or the document's origin when that's
+// body or there's none.
+fn offsetOrigin(self: *Element, frame: *Frame) layout.Origin {
+    if (!self.isVisible(frame) or isRootBody(self)) {
+        return .{};
     }
-    return self.documentOrigin(frame).x;
+    const origin = self.documentOrigin(frame);
+    const parent = self.getOffsetParent(frame) orelse return origin;
+    if (isRootBody(parent)) {
+        return origin;
+    }
+    // Without borders, the padding edge is the border box's
+    return origin.minus(parent.documentOrigin(frame));
+}
+
+fn isRootBody(self: *const Element) bool {
+    return self.getTag() == .body and self.isRootContainer();
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
@@ -2119,6 +2132,11 @@ pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) 
     var x: f64 = 0.0;
     var current = self.asNode();
     const owner = self.ownerFrame(frame) orelse return 0;
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("horizontalPosition", self, horizontalPositionIn, .{ self, ancestor, frame });
+        }
+    }
     const stop: ?*Node = if (ancestor) |a| a.asNode() else null;
 
     while (current != stop) {
@@ -2547,8 +2565,8 @@ fn revealInScrollContainers(self: *Element, block: ScrollAlign, inline_align: Sc
         const top = block.delta(target.y, self.boxAxis(frame, .height), box.y, container.clientAxis(frame, .height));
         if (left != 0 or top != 0) {
             _ = container.writeScroll(.{ .by = .{
-                .left = if (left != 0) @intFromFloat(left) else null,
-                .top = if (top != 0) @intFromFloat(top) else null,
+                .left = if (left != 0) std.math.lossyCast(i32, left) else null,
+                .top = if (top != 0) std.math.lossyCast(i32, top) else null,
             } }, frame) catch {};
         }
     }
@@ -2652,8 +2670,7 @@ fn clampScroll(self: *Element, frame: *Frame, comptime axis: Axis, target: i64) 
     if (clamped < 0) {
         clamped = 0;
     } else if (self.scrollExtent(frame, axis)) |extent| {
-        const max: i64 = @floor(extent);
-        clamped = @min(clamped, max);
+        clamped = @min(clamped, std.math.lossyCast(i64, @floor(extent)));
     }
     return @intCast(@min(clamped, std.math.maxInt(u32)));
 }
@@ -3137,7 +3154,7 @@ pub const JsApi = struct {
         fn wrap(self: *const Element) []const u8 {
             return self.getSlot() orelse "";
         }
-    }.wrap, Element.setSlot, .{ .ce_reactions = true });
+    }.wrap, Element.setSlot, .{ .ce_reactions = true, .unscopable = true });
     pub const role = ariaAccessor("role");
     pub const ariaAtomic = ariaAccessor("aria-atomic");
     pub const ariaAutoComplete = ariaAccessor("aria-autocomplete");
@@ -3250,14 +3267,14 @@ pub const JsApi = struct {
             .serializable = init.serializable,
         }, frame);
     }
-    pub const replaceChildren = bridge.function(Element.replaceChildren, .{ .ce_reactions = true });
-    pub const replaceWith = bridge.function(Element.replaceWith, .{ .ce_reactions = true });
-    pub const remove = bridge.function(Element.remove, .{ .ce_reactions = true });
-    pub const append = bridge.function(Element.append, .{ .ce_reactions = true });
-    pub const prepend = bridge.function(Element.prepend, .{ .ce_reactions = true });
+    pub const replaceChildren = bridge.function(Element.replaceChildren, .{ .ce_reactions = true, .unscopable = true });
+    pub const replaceWith = bridge.function(Element.replaceWith, .{ .ce_reactions = true, .unscopable = true });
+    pub const remove = bridge.function(Element.remove, .{ .ce_reactions = true, .unscopable = true });
+    pub const append = bridge.function(Element.append, .{ .ce_reactions = true, .unscopable = true });
+    pub const prepend = bridge.function(Element.prepend, .{ .ce_reactions = true, .unscopable = true });
     pub const moveBefore = bridge.function(Element.moveBefore, .{ .ce_reactions = true });
-    pub const before = bridge.function(Element.before, .{ .ce_reactions = true });
-    pub const after = bridge.function(Element.after, .{ .ce_reactions = true });
+    pub const before = bridge.function(Element.before, .{ .ce_reactions = true, .unscopable = true });
+    pub const after = bridge.function(Element.after, .{ .ce_reactions = true, .unscopable = true });
     pub const firstElementChild = bridge.accessor(Element.firstElementChild, null, .{});
     pub const lastElementChild = bridge.accessor(Element.lastElementChild, null, .{});
     pub const nextElementSibling = bridge.accessor(Element.nextElementSibling, null, .{});

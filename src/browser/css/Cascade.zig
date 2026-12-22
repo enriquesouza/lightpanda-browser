@@ -567,7 +567,7 @@ fn readable(id: properties.Id, shorthand: ?properties.Id, value: []const u8, mod
 fn sync(self: *Cascade, style_manager: *StyleManager) !void {
     const kept = &self.kept;
     if (kept.arena == null) {
-        kept.arena = try style_manager.frame.getArena(.medium, "Cascade");
+        kept.arena = try style_manager.frame.getArena("Cascade");
     }
     const live = kept.known.items.len - kept.dead;
     if (kept.dead > live + 64) {
@@ -726,6 +726,10 @@ test "Cascade: a quirks mode document's unitless lengths" {
 
 test "Cascade: a sheet's transform translations move the box" {
     try testing.htmlRunner("css/transform_translate.html", .{});
+}
+
+test "Cascade: numbers past a float's range" {
+    try testing.htmlRunner("css/out_of_range_numbers.html", .{});
 }
 
 test "Cascade: shadow tree scoping" {

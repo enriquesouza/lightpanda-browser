@@ -93,6 +93,9 @@ nth_version: usize = 0,
 // Document.hitTest's prune, see HitBands
 hit_bands: HitBands = .{},
 
+// Checks what the memos answer against an answer from none, see Oracle
+oracle: if (lp.IS_DEBUG) Oracle else void = if (lp.IS_DEBUG) .{} else {},
+
 // Skips rules whose ancestor classes, ids or tags el's ancestors lack, see AncestorFilter
 ancestors: AncestorFilter = .{},
 
@@ -330,12 +333,16 @@ reindexes: u8 = 0,
 retired: std.ArrayList(RuleStore.Entry) = .empty,
 
 pub fn init(frame: *Frame) !StyleManager {
-    const arena = try frame.getArena(.medium, "StyleManager");
-    return .{
+    const arena = try frame.getArena("StyleManager");
+    var self: StyleManager = .{
         .frame = frame,
         .arena = arena,
         .nth = .{ .allocator = arena.allocator(), .walk_only = true },
     };
+    if (comptime lp.IS_DEBUG) {
+        self.oracle.enabled = std.c.getenv("LIGHTPANDA_LAYOUT_ORACLE") != null;
+    }
+    return self;
 }
 
 // el's index into every StyleManager's records
@@ -1206,6 +1213,195 @@ pub const fill_check = struct {
     }
 };
 
+/// In a debug build run with LIGHTPANDA_LAYOUT_ORACLE set, we read from both
+/// the memos and the recomputed value. The two must agree: a difference panics.
+/// Memos tend to be layered, that's what makes it fast: a miss in one can
+/// generally be rebuilt using other memos (e.g. a visibility on an element can
+/// be answered by a memo hit on its ancestor). Here, the "recomputed value"
+/// sets aside _all_ memos.
+pub const Oracle = struct {
+    enabled: bool = false,
+    // A check is running: the reads under it are part of its two answers
+    active: bool = false,
+    // Rebuilds, which reset the arena every memo lives in
+    epoch: usize = 0,
+    // An answer was cut at layout's depth (see layout.naturalHeight)
+    cut: bool = false,
+
+    // What the answer from nothing fills, in their place
+    layout_memo: LayoutMemo = .{},
+    hit_bands: HitBands = .{},
+
+    const Kept = struct {
+        memo_versions: [group_fields.len]usize,
+        fills: [group_fields.len]usize,
+        detached: [group_fields.len]bool,
+        line_resume: ?LineResume,
+        wrap_line: ?WrapLine,
+        flow_resume: ?FlowResume,
+        origin_memo: ?OriginMemo,
+        bottom_margin: ?BottomMargin,
+        shift_memo: ?ShiftMemo,
+        reach_memo: ?ReachMemo,
+        unscoped_sizing: bool,
+        counters: if (lp.IS_TEST) Counters else void,
+    };
+
+    const Counters = struct {
+        walked: usize,
+        offsets_placed: usize,
+        hit_walks: usize,
+        offset_steps: usize,
+        line_steps: usize,
+        cascades: [group_fields.len]usize,
+        work: [group_fields.len]Work,
+    };
+
+    /// The oracle, for a read that is no part of another: not one a check is
+    /// answering, nor one a style read makes (a container query's).
+    pub fn top(frame: *Frame) ?*Oracle {
+        const sm = &frame._style_manager;
+        const self = &sm.oracle;
+        if (self.enabled == false or self.active or sm.querying.items.len != 0 or sm.height_depth != 0) {
+            return null;
+        }
+        return self;
+    }
+
+    /// `f(args)`, as the memos answer it. `el`: the box read, for the report.
+    pub fn check(self: *Oracle, comptime name: []const u8, el: ?*Element, comptime f: anytype, args: anytype) @TypeOf(@call(.auto, f, args)) {
+        const sm: *StyleManager = @fieldParentPtr("oracle", self);
+        self.active = true;
+        defer self.active = false;
+
+        self.cut = false;
+        const got = @call(.auto, f, args);
+        const got_cut = self.cut;
+
+        self.cut = false;
+        const epoch = self.epoch;
+        const style_version = sm.frame.page_group.style_version;
+        const kept = self.setAside(sm);
+        const want = @call(.auto, f, args);
+        if (self.epoch != epoch or sm.frame.page_group.style_version != style_version) {
+            // The second answer reset every memo (a container query's answer
+            // changed): there's nothing to put back, and nothing to compare
+            return got;
+        }
+        self.putBack(sm, kept);
+
+        if (self.cut != got_cut) {
+            // Past layout's depth a height is 0 unless it's cached: a deep
+            // tree read from the bottom up gets through with the memos, and
+            // is cut without them. Neither answer is stale.
+            return got;
+        }
+        if (std.meta.eql(got, want) == false) {
+            std.debug.panic("layout oracle: {s} of <{s} id='{s}' class='{s}'> is {any} from the memos, {any} without them", .{
+                name,
+                if (el) |e| e.getTagNameLower() else "",
+                if (el) |e| e.getId() orelse "" else "",
+                if (el) |e| e.getClassName() orelse "" else "",
+                got,
+                want,
+            });
+        }
+        return got;
+    }
+
+    fn setAside(self: *Oracle, sm: *StyleManager) Kept {
+        var kept: Kept = .{
+            .memo_versions = undefined,
+            .fills = undefined,
+            .detached = undefined,
+            .line_resume = sm.line_resume,
+            .wrap_line = sm.wrap_line,
+            .flow_resume = sm.flow_resume,
+            .origin_memo = sm.origin_memo,
+            .bottom_margin = sm.bottom_margin,
+            .shift_memo = sm.shift_memo,
+            .reach_memo = sm.reach_memo,
+            .unscoped_sizing = sm.unscoped_sizing,
+            .counters = if (lp.IS_TEST) .{
+                .walked = sm.walked,
+                .offsets_placed = sm.offsets_placed,
+                .hit_walks = sm.hit_walks,
+                .offset_steps = sm.offset_steps,
+                .line_steps = sm.line_steps,
+                .cascades = undefined,
+                .work = undefined,
+            } else {},
+        };
+        inline for (group_fields, 0..) |field, i| {
+            const group = &@field(sm, field);
+            kept.memo_versions[i] = group.memo_version;
+            kept.fills[i] = group.fills;
+            kept.detached[i] = group.detached;
+            if (comptime lp.IS_TEST) {
+                kept.counters.cascades[i] = group.cascades;
+                kept.counters.work[i] = @TypeOf(group.*).work;
+            }
+            group.shadow.clear();
+            std.mem.swap(@TypeOf(group.memo), &group.memo, &group.shadow);
+            group.detached = false;
+        }
+        self.layout_memo.map.clear();
+        self.layout_memo.version = 0;
+        self.layout_memo.detached = false;
+        std.mem.swap(LayoutMemo, &sm.layout_memo, &self.layout_memo);
+        self.hit_bands.map.clear();
+        self.hit_bands = .{ .map = self.hit_bands.map };
+        std.mem.swap(HitBands, &sm.hit_bands, &self.hit_bands);
+        sm.line_resume = null;
+        sm.wrap_line = null;
+        sm.flow_resume = null;
+        sm.origin_memo = null;
+        sm.bottom_margin = null;
+        sm.shift_memo = null;
+        sm.reach_memo = null;
+        sm.unscoped_sizing = false;
+        return kept;
+    }
+
+    fn putBack(self: *Oracle, sm: *StyleManager, kept: Kept) void {
+        inline for (group_fields, 0..) |field, i| {
+            const group = &@field(sm, field);
+            std.mem.swap(@TypeOf(group.memo), &group.memo, &group.shadow);
+            group.memo_version = kept.memo_versions[i];
+            group.fills = kept.fills[i];
+            group.detached = kept.detached[i];
+            if (comptime lp.IS_TEST) {
+                group.cascades = kept.counters.cascades[i];
+                @TypeOf(group.*).work = kept.counters.work[i];
+            }
+        }
+        std.mem.swap(LayoutMemo, &sm.layout_memo, &self.layout_memo);
+        std.mem.swap(HitBands, &sm.hit_bands, &self.hit_bands);
+        sm.line_resume = kept.line_resume;
+        sm.wrap_line = kept.wrap_line;
+        sm.flow_resume = kept.flow_resume;
+        sm.origin_memo = kept.origin_memo;
+        sm.bottom_margin = kept.bottom_margin;
+        sm.shift_memo = kept.shift_memo;
+        sm.reach_memo = kept.reach_memo;
+        sm.unscoped_sizing = kept.unscoped_sizing;
+        if (comptime lp.IS_TEST) {
+            sm.walked = kept.counters.walked;
+            sm.offsets_placed = kept.counters.offsets_placed;
+            sm.hit_walks = kept.counters.hit_walks;
+            sm.offset_steps = kept.counters.offset_steps;
+            sm.line_steps = kept.counters.line_steps;
+        }
+    }
+
+    // The rebuild reset the arena the memos lived in
+    fn reset(self: *Oracle) void {
+        self.layout_memo = .{};
+        self.hit_bands = .{};
+        self.epoch += 1;
+    }
+};
+
 /// Whether writing attribute `name` can change what a memo holds
 pub fn readsAttribute(self: *const StyleManager, name: []const u8) bool {
     if (self.rulesPending()) {
@@ -1729,34 +1925,118 @@ const BoxReach = enum(u8) {
         return if (memos.contains(.geometry) or memos.contains(.transform)) .hit else .none;
     }
 
-    // Field by field what property_reach says of the properties they parse:
-    // a field not listed here moves a box.
+    fn ofReach(reach: Reach) BoxReach {
+        return switch (reach) {
+            .none => .none,
+            .hit => .hit,
+            .heights, .layout => .layout,
+        };
+    }
+
+    // Field by field (see Reach)
     fn of(declared: *const Declarations) BoxReach {
         var reach: BoxReach = .none;
         inline for (group_fields) |group| {
             const fields = @field(declared, group);
             inline for (@typeInfo(@TypeOf(fields)).@"struct".field_names) |field| {
-                const moves: BoxReach = comptime moves: {
-                    @setEvalBranchQuota(10_000);
-                    if (std.mem.eql(u8, group, "touch_action")) {
-                        break :moves .none;
-                    }
-                    for ([_][]const u8{ "visibility_hidden", "opacity_zero", "pointer_events_none", "overscroll_x_contains", "overscroll_y_contains", "z_index" }) |neutral| {
-                        if (std.mem.eql(u8, field, neutral)) {
-                            break :moves .none;
-                        }
-                    }
-                    if (std.mem.eql(u8, group, "transform") or (std.mem.eql(u8, group, "geometry") and (std.mem.eql(u8, field, "top") or std.mem.eql(u8, field, "bottom")))) {
-                        break :moves .hit;
-                    }
-                    break :moves .layout;
-                };
+                const moves: BoxReach = comptime .ofReach(Reach.ofDeclared(group, field));
                 if (moves != .none and @field(fields, field) != null) {
                     reach = reach.widest(moves);
                 }
             }
         }
         return reach;
+    }
+};
+
+/// What a change to one value reaches past its group's memo. Each group lists
+/// its fields that don't reach the layout (Declared.reaches), with the
+/// properties setting them: the reach of a declared field, of a computed
+/// field and of a property all come from that one list. Not listed: .layout.
+const Reach = enum(u8) {
+    // Order matters: narrowest to widest.
+    none, // nothing layout or a hit band keeps: visibility, opacity, z-index...
+    // Applied on every read, never cached (a vertical inset: layout.boxTop,
+    // layout.insetHeight; a transform's translations: layout.translateShift),
+    // but a hit band holds the top
+    hit,
+    heights, // the vertical layout, not the widths
+    layout,
+
+    const Field = struct {
+        // In the group's Declared
+        field: []const u8,
+        // In its Computed, when the name differs
+        computed: ?[]const u8 = null,
+        reach: Reach,
+        // The properties setting it, which set nothing wider: a shorthand
+        // that also sets a field not listed here is left out
+        properties: []const []const u8,
+    };
+
+    fn ofDeclared(comptime group: []const u8, comptime field: []const u8) Reach {
+        @setEvalBranchQuota(100_000);
+        for (@FieldType(Declarations, group).reaches) |listed| {
+            if (std.mem.eql(u8, listed.field, field)) {
+                return listed.reach;
+            }
+        }
+        return .layout;
+    }
+
+    fn ofComputed(comptime group: []const u8, comptime field: []const u8) Reach {
+        @setEvalBranchQuota(100_000);
+        for (@FieldType(Declarations, group).reaches) |listed| {
+            if (std.mem.eql(u8, listed.computed orelse listed.field, field)) {
+                return listed.reach;
+            }
+        }
+        return .layout;
+    }
+
+    // The widest of the fields listing it
+    fn ofProperty(comptime group: []const u8, comptime name: []const u8) Reach {
+        @setEvalBranchQuota(100_000);
+        var reach: ?Reach = null;
+        for (@FieldType(Declarations, group).reaches) |listed| {
+            for (listed.properties) |property| {
+                if (std.mem.eql(u8, property, name)) {
+                    reach = if (reach) |r| @fromBackingInt(@max(@backingInt(r), @backingInt(listed.reach))) else listed.reach;
+                }
+            }
+        }
+        return reach orelse .layout;
+    }
+
+    // The memos reading a value of `group`'s with this reach
+    fn memos(comptime self: Reach, comptime group: []const u8) Memos {
+        var result: Memos = .initOne(@field(Memo, group));
+        switch (self) {
+            .none, .hit => {},
+            .heights => result.insert(.heights),
+            .layout => result.insert(.layout),
+        }
+        return result;
+    }
+
+    // A name that doesn't exist would read as not listed: .layout
+    comptime {
+        @setEvalBranchQuota(100_000);
+        for (group_fields) |group| {
+            const Spec = @FieldType(Declarations, group);
+            const Computed = @FieldType(StyleManager, group).Computed;
+            for (Spec.reaches) |listed| {
+                std.debug.assert(@hasField(Spec, listed.field));
+                std.debug.assert(@hasField(Computed, listed.computed orelse listed.field));
+                for (listed.properties) |property| {
+                    var declared = false;
+                    for (Spec.names) |name| {
+                        declared = declared or std.mem.eql(u8, name, property);
+                    }
+                    std.debug.assert(declared);
+                }
+            }
+        }
     }
 };
 
@@ -2077,7 +2357,7 @@ fn ownValuesChanged(self: *StyleManager, el: *Element, groups: Memos) ?OwnChange
             if (group.memo.contains(el) == false) {
                 return null;
             }
-            if (G.Cascaded != G.Computed and parent != null and group.memo.contains(parent.?) == false) {
+            if (G.inherits and parent != null and group.memo.contains(parent.?) == false) {
                 return null;
             }
         }
@@ -2137,7 +2417,7 @@ fn dropInheritors(self: *StyleManager, el: *Element, change: *const OwnChange) b
     inline for (group_fields) |field| {
         const group = &@field(self, field);
         const G = @TypeOf(group.*);
-        if (G.Cascaded != G.Computed and change.reach.contains(@field(Memo, field))) {
+        if (G.inherits and change.reach.contains(@field(Memo, field))) {
             const new = group.memo.get(el).?;
             self.dropInherited(&group.memo, el.asNode());
             group.memo.restore(el, new);
@@ -2146,45 +2426,15 @@ fn dropInheritors(self: *StyleManager, el: *Element, change: *const OwnChange) b
     return true;
 }
 
-// The memos reading a group's computed field: property_reach, for the
-// properties it's computed from.
+// The memos reading a group's computed field
 fn fieldReach(comptime group: []const u8, comptime field: []const u8) Memos {
-    @setEvalBranchQuota(10_000);
-    var memos: Memos = .initOne(@field(Memo, group));
-    if (fieldMovesBox(group, field) == false) {
-        return memos;
-    }
-    // A transform and a vertical inset are applied on every read (see
-    // property_reach)
-    if (std.mem.eql(u8, group, "transform")) {
-        return memos;
-    }
-    for ([_][]const u8{ "top", "bottom" }) |name| {
-        if (std.mem.eql(u8, field, name)) {
-            return memos;
-        }
-    }
-    for ([_][]const u8{ "height", "min_height", "max_height" }) |name| {
-        if (std.mem.eql(u8, group, "geometry") and std.mem.eql(u8, field, name)) {
-            memos.insert(.heights);
-            return memos;
-        }
-    }
-    memos.insert(.layout);
-    return memos;
+    return Reach.ofComputed(group, field).memos(group);
 }
 
-// BoxReach.of, for a computed field
+// Whether a computed field places a box (see BoxReach.of): a hit reads the
+// others as it goes
 fn fieldMovesBox(comptime group: []const u8, comptime field: []const u8) bool {
-    if (std.mem.eql(u8, group, "touch_action")) {
-        return false;
-    }
-    for ([_][]const u8{ "visibility_hidden", "pointer_events_none", "in_opacity_zero", "overscroll_x_contains", "overscroll_y_contains", "z_index" }) |name| {
-        if (std.mem.eql(u8, field, name)) {
-            return false;
-        }
-    }
-    return true;
+    return Reach.ofComputed(group, field) != .none;
 }
 
 // The subjects the changed classes of one classChanged can reach
@@ -2572,11 +2822,12 @@ const BoxScope = struct {
         // but can make its parent taller.
         var index: ?u32 = 0;
         if (previousElement(previous)) |before| {
-            const entry = sm.layout_memo.map.getPtr(before.as(Element));
+            const last = sm.lastInFlow(el, before.as(Element)) orelse return self.giveUp();
+            const entry = sm.layout_memo.map.getPtr(last);
             // Not placed: nothing after it is either
             index = if (entry) |e| (if (e.get(.offset) != null) e.position + 1 else null) else null;
         }
-        if (sm.boxesMoved(el, index, next) == false) {
+        if (sm.boxesMoved(el, index, next, null) == false) {
             self.giveUp();
         }
     }
@@ -2592,11 +2843,31 @@ const BoxScope = struct {
         const parent = node.flatTreeParentElement(sm.frame) orelse return self.giveUp();
         const entry = sm.layout_memo.map.getPtr(el);
         const index: ?u32 = if (entry) |e| (if (e.get(.offset) != null) e.position else null) else null;
-        if (sm.boxesMoved(parent, index, node) == false) {
+        if (sm.boxesMoved(parent, index, node, node) == false) {
             self.giveUp();
         }
     }
 };
+
+// The element placed last in `parent`'s flow of `before` and what's under
+// it: past a display: contents one that layout walked through, whose
+// children took the positions after it (see nextInFlow), the last of those.
+// Null where the flat tree isn't the DOM's.
+fn lastInFlow(self: *StyleManager, parent: *Element, before: *Element) ?*Element {
+    const entry = self.layout_memo.map.getPtr(parent) orelse return before;
+    if (entry.marks.walks_through == false) {
+        return before;
+    }
+    var last = before;
+    while (self.flowsThrough(last)) {
+        if (last._flags.shadow_host or last.is(Element.Html.Slot) != null) {
+            return null;
+        }
+        const child = previousElement(last.asNode().lastChild()) orelse break;
+        last = child.as(Element);
+    }
+    return last;
+}
 
 // The node placed after `node` among `parent`'s children.
 fn nextInFlow(self: *StyleManager, node: *Node, parent: *Element) ?*Node {
@@ -2604,13 +2875,14 @@ fn nextInFlow(self: *StyleManager, node: *Node, parent: *Element) ?*Node {
     if (entry.marks.walks_through == false) {
         return node.flatNextSibling(self.frame);
     }
-    return self.nextThrough(node, parent);
+    return self.nextThrough(node, parent, null);
 }
 
-fn nextThrough(self: *StyleManager, node: *Node, parent: *Element) ?*Node {
+// Never through `restyled` (see forgetOffsetsFrom)
+fn nextThrough(self: *StyleManager, node: *Node, parent: *Element, restyled: ?*Node) ?*Node {
     // A none (a hidden slot can have a contents box) has no children placed:
     // going through it only drops what isn't there
-    const through = if (node.is(Element)) |el| self.generatesBox(el) == false else false;
+    const through = if (node.is(Element)) |el| node != restyled and self.generatesBox(el) == false else false;
     return @import("layout.zig").flowNext(node, parent, through, self.frame);
 }
 
@@ -2619,7 +2891,8 @@ fn nextThrough(self: *StyleManager, node: *Node, parent: *Element) ?*Node {
 // one moves it to another index, and `placed` growing back over its old
 // one would make a stale offset valid again. So no child past `placed`
 // ever holds an offset, and every cut of `placed` comes through here.
-fn forgetOffsetsFrom(self: *StyleManager, parent: *Element, index: u32, next: ?*Node) void {
+// `restyled` lost its styles: see boxesMoved.
+fn forgetOffsetsFrom(self: *StyleManager, parent: *Element, index: u32, next: ?*Node, restyled: ?*Node) void {
     const memo = &self.layout_memo;
     const entry = memo.map.getPtr(parent) orelse return;
     if (entry.placed <= index) {
@@ -2636,10 +2909,13 @@ fn forgetOffsetsFrom(self: *StyleManager, parent: *Element, index: u32, next: ?*
     }
     // Each of the `stale` positions was an element's that layout has seen. They
     // include a display: contents child's children, where layout walked through
-    // one (see nextInFlow).
+    // one (see nextInFlow). Not a restyled one's: whether layout went through
+    // it was its old style's call, and its subtree's entries, which hold
+    // positions in its own box if it had one, are about to go. Counting
+    // those could stop before a placed sibling after it.
     const walks_through = entry.marks.walks_through;
     var sibling = next;
-    while (sibling) |s| : (sibling = if (walks_through) self.nextThrough(s, parent) else s.flatNextSibling(self.frame)) {
+    while (sibling) |s| : (sibling = if (walks_through) self.nextThrough(s, parent, restyled) else s.flatNextSibling(self.frame)) {
         const el = s.is(Element) orelse continue;
         const e = memo.map.getPtr(el) orelse continue;
         e.drop(.offset);
@@ -2657,8 +2933,9 @@ fn forgetOffsetsFrom(self: *StyleManager, parent: *Element, index: u32, next: ?*
 // content widths can change: unless one of them sizes other boxes by its
 // content (see Entry.Marks.sizes_others). Then every width under the topmost one
 // that does goes, and with them the heights there (text wraps at them) and
-// the offsets those place.
-fn boxesMoved(self: *StyleManager, parent: *Element, index: ?u32, at: ?*Node) bool {
+// the offsets those place. `restyled`, a child of `parent` whose subtree
+// loses its entries next, may have changed whether layout goes through it.
+fn boxesMoved(self: *StyleManager, parent: *Element, index: ?u32, at: ?*Node, restyled: ?*Node) bool {
     self.bottom_margin = null;
     const memo = &self.layout_memo;
     var el = parent;
@@ -2677,7 +2954,7 @@ fn boxesMoved(self: *StyleManager, parent: *Element, index: ?u32, at: ?*Node) bo
                 sizing = el;
             }
             if (from) |i| {
-                self.forgetOffsetsFrom(el, i, first);
+                self.forgetOffsetsFrom(el, i, first, restyled);
             }
             inline for (.{ .content_width, .full_content_width, .min_content_width, .scrollable_content_width }) |kind| {
                 entry.drop(kind);
@@ -2822,7 +3099,7 @@ fn dropReaders(self: *StyleManager, el: *Element) void {
         self.dropReaders(child);
     }
     if (moved) {
-        self.forgetOffsetsFrom(el, 0, el.asNode().flatFirstChild(self.frame));
+        self.forgetOffsetsFrom(el, 0, el.asNode().flatFirstChild(self.frame), null);
     }
 }
 
@@ -3007,12 +3284,10 @@ fn dropRestyled(self: *StyleManager, node: *Node, subtree: bool, boxes: *BoxScop
             .layout, .heights => layout.insert(memo),
             inline else => |m| {
                 const group = &@field(self, @tagName(m));
-                switch (m) {
-                    // Entries hold the element's own values
-                    .geometry, .text, .grid, .container, .transform, .enclosure => _ = group.memo.remove(el),
-                    // Entries hold resolved values: el's reach its descendants
-                    .visibility, .touch_action, .text_wrap => self.dropInherited(&group.memo, node),
-                    .layout, .heights => unreachable,
+                if (comptime @TypeOf(group.*).inherits) {
+                    self.dropInherited(&group.memo, node);
+                } else {
+                    _ = group.memo.remove(el);
                 }
             },
         }
@@ -3021,6 +3296,22 @@ fn dropRestyled(self: *StyleManager, node: *Node, subtree: bool, boxes: *BoxScop
         return true;
     }
     return self.dropSubtree(node, layout, budget);
+}
+
+/// The entries a full style change drops: those the next read would
+/// have kept.
+pub fn memoEntries(self: *StyleManager) usize {
+    var entries: usize = 0;
+    inline for (group_fields) |field| {
+        const group = &@field(self, field);
+        if (group.fresh(self.frame)) {
+            entries += group.memo.count();
+        }
+    }
+    if (self.layoutMemoLive()) {
+        entries += self.layout_memo.map.count();
+    }
+    return entries;
 }
 
 fn memoFills(self: *const StyleManager) usize {
@@ -3259,7 +3550,7 @@ pub fn inlineStyleWritten(self: *StyleManager, el: *Element, id: properties.Id) 
 }
 
 // A left or right only places the box, applied on every read like a top
-// (see property_reach), unless the box is pinned on both sides: it then
+// (see Reach), unless the box is pinned on both sides: it then
 // stretches between them, and that width is cached (see widthSizing).
 fn insetOnlyMoves(self: *StyleManager, el: *Element, id: properties.Id) bool {
     return switch (id) {
@@ -3435,15 +3726,15 @@ fn invalidateInline(self: *StyleManager, el: *Element, reach_: Memos, moves_box:
             inline else => |m| {
                 const group = &@field(self, @tagName(m));
                 // A stale memo: the next read clears it
-                if (group.fresh(self.frame)) switch (m) {
-                    // Entries hold the element's own values. el1.style.width =
-                    // '100px' might change the bounding rect of its parent or
-                    // children, but not their styles.
-                    .geometry, .text, .grid, .container, .transform, .enclosure => _ = group.memo.remove(el),
-                    // Entries hold resolved values: el's reach its descendants
-                    .visibility, .touch_action, .text_wrap => self.dropInherited(&group.memo, el.asNode()),
-                    .layout, .heights => unreachable,
-                };
+                if (group.fresh(self.frame)) {
+                    if (comptime @TypeOf(group.*).inherits) {
+                        self.dropInherited(&group.memo, el.asNode());
+                    } else {
+                        // el1.style.width = '100px' might change the bounding
+                        // rect of its parent or children, but not their styles.
+                        _ = group.memo.remove(el);
+                    }
+                }
             },
         }
     }
@@ -3756,7 +4047,7 @@ fn heightWritten(self: *StyleManager, el: *Element) void {
             return;
         };
         if (index) |i| {
-            self.forgetOffsetsFrom(parent, i + 1, self.nextInFlow(child.asNode(), parent));
+            self.forgetOffsetsFrom(parent, i + 1, self.nextInFlow(child.asNode(), parent), null);
         }
         entry.drop(.content_height);
         entry.forgetEscapes();
@@ -3790,7 +4081,7 @@ fn itemsRedefined(self: *StyleManager, container: *Element) void {
     if (memo.map.getPtr(container)) |entry| {
         entry.heights.sizes_items = false;
     }
-    self.forgetOffsetsFrom(container, 0, container.asNode().flatFirstChild(self.frame));
+    self.forgetOffsetsFrom(container, 0, container.asNode().flatFirstChild(self.frame), null);
     var children: TreeWalker.FlatChildren = .init(container.asNode(), .{ .frame = self.frame });
     while (children.next()) |node| {
         const el = node.is(Element) orelse continue;
@@ -3809,7 +4100,7 @@ fn itemsResized(self: *StyleManager, column: *Element) void {
     const memo = &self.layout_memo;
     const entry = memo.map.getPtr(column) orelse return;
     entry.heights.sizes_items = false;
-    self.forgetOffsetsFrom(column, 0, column.asNode().flatFirstChild(self.frame));
+    self.forgetOffsetsFrom(column, 0, column.asNode().flatFirstChild(self.frame), null);
     var children: TreeWalker.FlatChildren = .init(column.asNode(), .{ .frame = self.frame });
     while (children.next()) |node| {
         const el = node.is(Element) orelse continue;
@@ -3823,16 +4114,9 @@ fn itemsResized(self: *StyleManager, column: *Element) void {
 /// reaches nothing. A custom property reaches what
 /// the properties reading it through var() do, see varReach.
 const property_reach = blk: {
-    // layout reads everything, except what we explicitly ignore (safer option)
-    // A vertical inset moves a positioned box, or sizes one with both, and
-    // both are applied on every read (layout.boxTop, layout.insetHeight),
-    // never cached. So are a transform's translations (layout.translateShift).
-    // z-index only orders a hit.
-    const layout_ignores = [_]properties.Id{ .@"z-index", .visibility, .opacity, .@"pointer-events", .@"touch-action", .@"overscroll-behavior-x", .@"overscroll-behavior-y", .top, .bottom, .@"inset-block", .@"inset-block-start", .@"inset-block-end", .transform, .translate };
-
     // font-size isn't cascaded by any group, but text wraps at it
     const names = Declarations.names ++ [_][]const u8{ "font", "font-size" };
-    @setEvalBranchQuota(names.len * names.len * 100);
+    @setEvalBranchQuota(names.len * names.len * 200);
 
     var result: [properties.known_count]Memos = @splat(.empty);
     for (names) |name| {
@@ -3841,17 +4125,16 @@ const property_reach = blk: {
             const Spec = @FieldType(Declarations, field);
             for (Spec.names) |declared| {
                 if (std.mem.eql(u8, name, declared)) {
-                    memos.insert(@field(Memo, field));
+                    // layout reads everything, except what the group lists
+                    // (the safer option)
+                    memos = memos.unionWith(Reach.ofProperty(field, name).memos(field));
                 }
             }
         }
-        const id = @field(properties.Id, name);
-        if (std.mem.findScalar(properties.Id, &layout_ignores, id) == null) {
-            // a height reaches only the vertical layout, not the widths
-            const height = id == .height or id == .@"min-height" or id == .@"max-height";
-            memos.insert(if (height) .heights else .layout);
+        if (memos.count() == 0) {
+            memos.insert(.layout);
         }
-        result[@backingInt(id)] = memos;
+        result[@backingInt(@field(properties.Id, name))] = memos;
     }
     // An axis shorthand reaches what its longhands do
     for (properties.axis_shorthands) |shorthand| {
@@ -4091,7 +4374,7 @@ fn addPendingSheets(self: *StyleManager) !void {
         self.cascade.dropSheet(sheet);
     }
 
-    const build_arena = try self.frame.getArena(.medium, "StyleManager.addPendingSheets");
+    const build_arena = try self.frame.getArena("StyleManager.addPendingSheets");
     defer build_arena.release();
     for (pending) |sheet| {
         const source = self.cascade.sourceCount();
@@ -4213,7 +4496,7 @@ fn rebuild(self: *StyleManager) !void {
     // There are some allocations that only need to live for the duration of
     // this rebuild. Having two arena (build_arena and self.arena) isn't ideal
     // as it's easy to use the wrong one.
-    const build_arena = try self.frame.getArena(.medium, "StyleManager.rebuild");
+    const build_arena = try self.frame.getArena("StyleManager.rebuild");
     defer {
         self.layers = .empty;
         self.layer_ids = .empty;
@@ -4253,6 +4536,9 @@ fn rebuild(self: *StyleManager) !void {
     self.nth = .{ .allocator = self.arena.allocator(), .walk_only = true };
     self.layout_memo = .{};
     self.hit_bands = .{};
+    if (comptime lp.IS_DEBUG) {
+        self.oracle.reset();
+    }
     self.ancestors = .{};
     self.line_resume = null;
     self.wrap_line = null;
@@ -6177,6 +6463,7 @@ pub const UsedDisplay = enum {
     contents,
     block,
     @"inline",
+    atomic_inline,
     table_cell,
     table_row,
     table_row_group,
@@ -6192,7 +6479,8 @@ pub fn usedBox(self: *StyleManager, el: *Element) UsedDisplay {
     const kind: UsedDisplay = switch (visibility.box) {
         .block_level, .table => .block,
         .contents => .contents,
-        .inline_level, .atomic_inline => .@"inline",
+        .inline_level => .@"inline",
+        .atomic_inline => .atomic_inline,
         .table_cell => .table_cell,
         .table_row => .table_row,
         .table_row_group => .table_row_group,
@@ -6200,7 +6488,7 @@ pub fn usedBox(self: *StyleManager, el: *Element) UsedDisplay {
     const blockified = switch (kind) {
         .none, .block, .contents => false,
         // A flex or grid item's box already is (Visibility.Computed.resolve)
-        .@"inline", .table_cell, .table_row, .table_row_group => visibility.position.outOfFlow() or visibility.floated,
+        .@"inline", .atomic_inline, .table_cell, .table_row, .table_row_group => visibility.position.outOfFlow() or visibility.floated,
     };
     return if (blockified) .block else kind;
 }
@@ -7201,6 +7489,10 @@ fn Group(comptime Spec: type) type {
         const Stored = if (@hasDecl(Spec, "Stored")) Spec.Stored else Computed;
         // The element's own value, only used while resolving, never stored
         const Cascaded = if (@hasDecl(Spec, "Cascaded")) Spec.Cascaded else Computed;
+        // Whether entries hold resolved values, an ancestor's included: then
+        // an element's reach its descendants' entries. Otherwise they hold
+        // the element's own.
+        const inherits = Cascaded != Computed;
         const Field = std.meta.FieldEnum(Declared);
         const fields = @typeInfo(Declared).@"struct".field_names;
 
@@ -7400,6 +7692,9 @@ fn Group(comptime Spec: type) type {
         memo: Records(Stored) = .{},
         memo_version: usize = 0,
 
+        // The memo an Oracle check fills from nothing, in the memo's place
+        shadow: if (lp.IS_DEBUG) Records(Stored) else void = if (lp.IS_DEBUG) .{} else {},
+
         // Entries put, ever: see StyleManager.dropped
         fills: usize = 0,
 
@@ -7427,6 +7722,9 @@ fn Group(comptime Spec: type) type {
 
         fn reset(self: *Self, allocator: Allocator, caps: Capacities) !void {
             self.memo = .{};
+            if (comptime lp.IS_DEBUG) {
+                self.shadow = .{};
+            }
             self.path = .empty;
 
             try self.document.parent.reset(allocator, caps.parent);
@@ -8896,7 +9194,7 @@ const Box = enum(u3) {
     block_level,
     // A plain inline box: not a block container, so not a containing block
     inline_level,
-    // inline-block, inline-flex, ...: inline outside, block container inside
+    // inline outside, block container inside (inline-block, inline-flex, ...)
     atomic_inline,
     contents,
     table,
@@ -9626,6 +9924,12 @@ const Visibility = struct {
         // A shorthand comes before its longhands, so a later longhand wins
         const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float", "content-visibility" };
 
+        const reaches = [_]Reach.Field{
+            .{ .field = "visibility_hidden", .reach = .none, .properties = &.{"visibility"} },
+            .{ .field = "opacity_zero", .computed = "in_opacity_zero", .reach = .none, .properties = &.{"opacity"} },
+            .{ .field = "pointer_events_none", .reach = .none, .properties = &.{"pointer-events"} },
+        };
+
         // Null for an invalid value: the declaration is dropped
         keyword: ?DisplayKeyword = null,
         flex_column: ?bool = null,
@@ -9885,10 +10189,93 @@ const Visibility = struct {
     }
 };
 
+/// The margins and paddings the UA stylesheet gives el (Chrome 159's
+/// html.css), top, right, bottom, left; null when they're all 0. Headings
+/// and pre are in px: layout reads font-size from inline styles only, so
+/// their em would resolve at 16px, not at the UA's own font sizes.
+pub const UaEdges = struct {
+    margin: [4]Length = @splat(.{ .unit = .px }),
+    padding: [4]Length = @splat(.{}),
+};
+
+pub fn uaEdges(el: *Element, frame: *const Frame) ?UaEdges {
+    // getTag is namespace-blind: an svg <p> gets nothing
+    if (el._type != .html) {
+        return null;
+    }
+    const zero: Length = .{ .unit = .px };
+    const em: Length = .{ .value = 1, .unit = .em };
+    return switch (el.getTag()) {
+        .body => .{ .margin = @splat(.{ .value = 8, .unit = .px }) },
+        .p => .{ .margin = .{ em, zero, em, zero } },
+        .h1 => blockMargin(21.44),
+        .h2 => blockMargin(19.92),
+        .h3 => blockMargin(18.72),
+        .h4 => blockMargin(21.28),
+        .h5 => blockMargin(22.1776),
+        .h6 => blockMargin(24.9776),
+        .pre, .plaintext => blockMargin(13),
+        .unknown => {
+            const name = el.getTagNameLower();
+            return if (std.mem.eql(u8, name, "xmp") or std.mem.eql(u8, name, "listing")) blockMargin(13) else null;
+        },
+        .ul, .ol, .menu, .dir => .{
+            .margin = if (inList(el)) @splat(zero) else .{ em, zero, em, zero },
+            .padding = .{ .{}, .{}, .{}, .{ .value = 40, .unit = .px } },
+        },
+        .dl => if (inList(el)) null else .{ .margin = .{ em, zero, em, zero } },
+        .dd => .{ .margin = .{ zero, zero, zero, .{ .value = 40, .unit = .px } } },
+        .blockquote, .figure => .{ .margin = .{ em, .{ .value = 40, .unit = .px }, em, .{ .value = 40, .unit = .px } } },
+        .hr => .{ .margin = .{ .{ .value = 0.5, .unit = .em }, .{}, .{ .value = 0.5, .unit = .em }, .{} } },
+        .fieldset => .{
+            .margin = .{ zero, .{ .value = 2, .unit = .px }, zero, .{ .value = 2, .unit = .px } },
+            .padding = .{ .{ .value = 0.35, .unit = .em }, .{ .value = 0.75, .unit = .em }, .{ .value = 0.625, .unit = .em }, .{ .value = 0.75, .unit = .em } },
+        },
+        .legend => .{ .padding = .{ .{}, .{ .value = 2, .unit = .px }, .{}, .{ .value = 2, .unit = .px } } },
+        // Quirks mode only (HTML Rendering §15.3.3 "Flow content")
+        .form => if (el.asNode().getDocument(frame).isQuirksMode()) .{ .margin = .{ zero, zero, em, zero } } else null,
+        else => null,
+    };
+}
+
+fn blockMargin(px: f32) UaEdges {
+    const length: Length = .{ .value = px, .unit = .px };
+    return .{ .margin = .{ length, .{ .unit = .px }, length, .{ .unit = .px } } };
+}
+
+// A list inside another loses its block margins: :is(dir, dl, menu, ol, ul)
+// :is(dir, dl, menu, ol, ul) { margin-block: 0 }
+fn inList(el: *Element) bool {
+    var current = el.asNode().parentElement();
+    while (current) |ancestor| : (current = ancestor.asNode().parentElement()) {
+        if (ancestor._type != .html) {
+            continue;
+        }
+        switch (ancestor.getTag()) {
+            .ul, .ol, .menu, .dir, .dl => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
 /// An element's box: its size and how it scrolls.
 const Geometry = struct {
     const Declared = struct {
         const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "min-height", "max-height", "flex", "flex-grow", "flex-shrink", "flex-basis", "margin", "margin-inline", "margin-block", "margin-left", "margin-right", "margin-top", "margin-bottom", "margin-inline-start", "margin-inline-end", "margin-block-start", "margin-block-end", "inset", "inset-inline", "left", "right", "inset-inline-start", "inset-inline-end", "inset-block", "top", "bottom", "inset-block-start", "inset-block-end", "z-index", "padding", "padding-inline", "padding-block", "padding-top", "padding-right", "padding-bottom", "padding-left", "padding-inline-start", "padding-inline-end", "padding-block-start", "padding-block-end", "box-sizing", "aspect-ratio", "clear" };
+
+        // z-index only orders a hit. A left or a right is cached when the
+        // other side pins the box too (see insetOnlyMoves).
+        const reaches = [_]Reach.Field{
+            .{ .field = "overscroll_x_contains", .reach = .none, .properties = &.{"overscroll-behavior-x"} },
+            .{ .field = "overscroll_y_contains", .reach = .none, .properties = &.{"overscroll-behavior-y"} },
+            .{ .field = "z_index", .reach = .none, .properties = &.{"z-index"} },
+            .{ .field = "top", .reach = .hit, .properties = &.{ "top", "inset-block", "inset-block-start" } },
+            .{ .field = "bottom", .reach = .hit, .properties = &.{ "bottom", "inset-block", "inset-block-end" } },
+            .{ .field = "height", .reach = .heights, .properties = &.{"height"} },
+            .{ .field = "min_height", .reach = .heights, .properties = &.{"min-height"} },
+            .{ .field = "max_height", .reach = .heights, .properties = &.{"max-height"} },
+        };
 
         overflow_x_scrolls: ?bool = null,
         overflow_x_clips: ?bool = null,
@@ -10271,9 +10658,20 @@ const Geometry = struct {
         }
     };
 
-    // Presentational width and height attributes: author-level hints that
-    // any declaration beats, `height: auto` included.
-    pub fn finish(p: *Computed, el: *Element, _: *Frame, priorities: *const Priorities(Declared)) void {
+    // The UA's margins and paddings, and presentational width and height
+    // attributes: author-level hints. Any declaration beats both, `height:
+    // auto` included.
+    pub fn finish(p: *Computed, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
+        if (uaEdges(el, frame)) |ua| {
+            inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| {
+                if (priorities.get(@field(Field, "margin_" ++ side)) == 0) {
+                    @field(p, "margin_" ++ side) = ua.margin[i];
+                }
+                if (priorities.get(@field(Field, "padding_" ++ side)) == 0) {
+                    @field(p, "padding_" ++ side) = ua.padding[i];
+                }
+            }
+        }
         switch (el.getTag()) {
             // HTML Rendering §15.3.10 "Tables": td and th ignore a zero
             // height, table and tr don't
@@ -10323,6 +10721,8 @@ const Geometry = struct {
             else => {},
         }
     }
+
+    const Field = std.meta.FieldEnum(Declared);
 
     const DimensionHints = struct {
         width: bool,
@@ -10491,6 +10891,11 @@ const TouchAction = struct {
     const Declared = struct {
         const names = [_][]const u8{"touch-action"};
 
+        const reaches = [_]Reach.Field{
+            .{ .field = "pan_x_blocked", .reach = .none, .properties = &.{"touch-action"} },
+            .{ .field = "pan_y_blocked", .reach = .none, .properties = &.{"touch-action"} },
+        };
+
         pan_x_blocked: ?bool = null,
         pan_y_blocked: ?bool = null,
 
@@ -10548,6 +10953,7 @@ const TouchAction = struct {
 const Text = struct {
     const Declared = struct {
         const names = [_][]const u8{"text-transform"};
+        const reaches = [_]Reach.Field{};
 
         text_transform: ?TextTransform = null,
 
@@ -10575,6 +10981,7 @@ const Text = struct {
 const TextWrap = struct {
     const Declared = struct {
         const names = [_][]const u8{ "white-space", "white-space-collapse", "text-wrap-mode", "text-wrap" };
+        const reaches = [_]Reach.Field{};
 
         text_wrap_mode: ?WrapMode = null,
         white_space_collapse: ?SpaceCollapse = null,
@@ -10734,6 +11141,7 @@ const Enclosure = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
         const names = [_][]const u8{ "contain", "columns", "column-count", "column-width" };
+        const reaches = [_]Reach.Field{};
 
         contained: ?bool = null,
         column_count: ?bool = null,
@@ -10790,6 +11198,13 @@ const Enclosure = struct {
 const Transform = struct {
     const Declared = struct {
         const names = [_][]const u8{ "transform", "translate" };
+
+        const reaches = [_]Reach.Field{
+            .{ .field = "transform_x", .reach = .hit, .properties = &.{"transform"} },
+            .{ .field = "transform_y", .reach = .hit, .properties = &.{"transform"} },
+            .{ .field = "translate_x", .reach = .hit, .properties = &.{"translate"} },
+            .{ .field = "translate_y", .reach = .hit, .properties = &.{"translate"} },
+        };
 
         transform_x: ?Length = null,
         transform_y: ?Length = null,
@@ -10931,6 +11346,7 @@ pub const Container = struct {
     pub const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
         const names = [_][]const u8{ "container", "container-type", "container-name" };
+        const reaches = [_]Reach.Field{};
 
         kind: ?Kind = null,
         named: ?Names = null,
@@ -11062,6 +11478,7 @@ const Grid = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
         const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-auto-flow", "grid-area", "grid-column", "grid-column-start", "grid-column-end", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap", "grid-column-gap", "justify-items", "justify-self" };
+        const reaches = [_]Reach.Field{};
 
         tracks: ?u8 = null,
         fill_px: ?u16 = null,
@@ -13938,10 +14355,11 @@ test "StyleManager: hit bands: a hit test skips the subtrees the point is outsid
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     try Frame.parse.htmlAsChildren(frame, body,
         \\<div style="height: 100px"><i style="display: block; height: 10px"></i></div>
         \\<div style="height: 100px"><b style="display: block; position: absolute; top: 10px; height: 20px"></b></div>
-        \\<div style="height: 100px" inert><p style="height: 50px"></p></div>
+        \\<div style="height: 100px" inert><p style="margin: 0; height: 50px"></p></div>
     );
     const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
     try style_el.asNode().setTextContent(".low { position: absolute; top: 340px }", frame);
@@ -13995,7 +14413,8 @@ test "StyleManager: hit bands: the same point again doesn't walk" {
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
-    try Frame.parse.htmlAsChildren(frame, body, "<div style='width: 100px; height: 50px'></div><p style='height: 50px'></p>");
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<div style='width: 100px; height: 50px'></div><p style='margin: 0; height: 50px'></p>");
     const div = body.firstChild().?.as(Element);
     const p = body.lastChild().?.as(Element);
 
@@ -14262,12 +14681,13 @@ test "StyleManager: hit bands: a class no rule moves a box with keeps the layout
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
     try style_el.asNode().setTextContent(".off { pointer-events: none; opacity: 0.5 } .gone { visibility: hidden } .gone i { z-index: 2 }" ++
         " .down { position: relative; top: 30px } .tall { height: 80px !important } .mixed { opacity: 0 } p.mixed { width: 40px }", frame);
     _ = try html.insertBefore(style_el.asNode(), body, frame);
     try Frame.parse.htmlAsChildren(frame, body, "<div style='width: 100px; height: 50px'><i></i></div>" ++
-        "<p style='width: 100px; height: 50px'></p>");
+        "<p style='margin: 0; width: 100px; height: 50px'></p>");
     const div = body.firstChild().?.as(Element);
     const p = body.lastChild().?.as(Element);
     const class: String = comptime .wrap("class");
@@ -14323,11 +14743,12 @@ test "StyleManager: memo: a class change keeps what its values didn't change" {
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
     try style_el.asNode().setTextContent(".a { height: 50px } .b { height: 50px } .flat { margin-top: 0 } .c { height: 60px }" ++
         " .w { height: 60px; width: 40px } .faded { opacity: 0 } .k i { height: 5px }", frame);
     _ = try html.insertBefore(style_el.asNode(), body, frame);
-    try Frame.parse.htmlAsChildren(frame, body, "<div class=a><i></i></div><p></p>");
+    try Frame.parse.htmlAsChildren(frame, body, "<div class=a><i></i></div><p style='margin: 0'></p>");
     const div = body.firstChild().?.as(Element);
     const p = body.lastChild().?.as(Element);
     const class: String = comptime .wrap("class");
@@ -14382,7 +14803,8 @@ test "StyleManager: a viewport change drops the layout" {
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
-    try Frame.parse.htmlAsChildren(frame, body, "<div style='height: 50vh'></div><p style='height: 10px'></p>");
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<div style='height: 50vh'></div><p style='margin: 0; height: 10px'></p>");
     const p = body.lastChild().?.as(Element);
 
     browser.setViewportOverride(.{ .width = 400, .height = 800, .scale = 1 });
@@ -14513,18 +14935,19 @@ test "StyleManager: the root's width follows the viewport" {
     const div = body.firstChild().?.as(Element);
     const p = div.asNode().firstChild().?.as(Element);
 
-    try testing.expectEqual(1920, layout.boxWidth(body.as(Element), frame));
+    // Less body's 8px margins
+    try testing.expectEqual(1904, layout.boxWidth(body.as(Element), frame));
 
     browser.setViewportOverride(.{ .width = 400, .height = 800, .scale = 1 });
     defer browser.setViewportOverride(null);
     try testing.expectEqual(400, layout.boxWidth(html.as(Element), frame));
-    try testing.expectEqual(400, layout.boxWidth(body.as(Element), frame));
-    try testing.expectEqual(400, layout.boxWidth(div, frame));
-    try testing.expectEqual(200, layout.boxWidth(p, frame));
+    try testing.expectEqual(384, layout.boxWidth(body.as(Element), frame));
+    try testing.expectEqual(384, layout.boxWidth(div, frame));
+    try testing.expectEqual(192, layout.boxWidth(p, frame));
 
     browser.setViewportOverride(.{ .width = 300, .height = 800, .scale = 1 });
-    try testing.expectEqual(300, layout.boxWidth(body.as(Element), frame));
-    try testing.expectEqual(150, layout.boxWidth(p, frame));
+    try testing.expectEqual(284, layout.boxWidth(body.as(Element), frame));
+    try testing.expectEqual(142, layout.boxWidth(p, frame));
 }
 
 test "StyleManager: hit bands: a scoped change drops them" {
@@ -14932,6 +15355,7 @@ test "StyleManager: memo: a sibling's own match changing keeps the styles under 
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     try Frame.parse.htmlAsChildren(frame, body, "<div><p><i></i></p><p><i></i></p></div>");
     const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
     try style_el.asNode().setTextContent("p:first-child { margin-top: 5px } i { width: 7px }", frame);
@@ -14950,7 +15374,8 @@ test "StyleManager: memo: a sibling's own match changing keeps the styles under 
     try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(false, sm.geometry.memo.contains(first));
     try testing.expectEqual(true, sm.geometry.memo.contains(inner));
-    try testing.expectEqual(Length{ .unit = .px }, sm.geometryProps(first).margin_top);
+    // The UA's, now that the rule doesn't match
+    try testing.expectEqual(Length{ .value = 1, .unit = .em }, sm.geometryProps(first).margin_top);
 
     // A match under the sibling reads across the gap: its subtree goes
     try style_el.asNode().setTextContent("p:first-child i { width: 7px }", frame);
@@ -15503,7 +15928,8 @@ test "StyleManager: memo: a kept origin moves with the scroll under a fixed box"
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
-    try Frame.parse.htmlAsChildren(frame, body, "<div style='height: 5000px'></div><div style='position: fixed; top: 10px; left: 5px'><p id=a style='height: 20px'></p><p id=b style='height: 20px'></p></div>");
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<div style='height: 5000px'></div><div style='position: fixed; top: 10px; left: 5px'><p id=a style='margin: 0; height: 20px'></p><p id=b style='margin: 0; height: 20px'></p></div>");
     const a = doc.getElementById("a").?;
     const b = doc.getElementById("b").?;
 
@@ -15578,6 +16004,12 @@ test "StyleManager: memo: a height read stops at layout's depth" {
 
     // Cut, not a stack overflow, and not kept
     testing.expectLog(&.{.browser});
+    if (comptime lp.IS_DEBUG) {
+        if (sm.oracle.enabled) {
+            // its answer from nothing is cut too
+            testing.expectLog(&.{.browser});
+        }
+    }
     _ = layout.boxHeight(deep, frame);
     try testing.expectEqual(0, sm.height_depth);
     try testing.expectEqual(false, sm.height_cut);
@@ -15598,6 +16030,7 @@ test "StyleManager: memo: reading a grid's tops in order replays one row at most
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     try Frame.parse.htmlAsChildren(frame, body, "<div id=g style='display:grid; grid-template-columns: repeat(3, 1fr)'></div>");
     const grid = doc.getElementById("g").?;
     var els: [30]*Element = undefined;
@@ -15647,6 +16080,7 @@ test "StyleManager: memo: reading tops in order stacks each sibling once" {
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     // blocks, a line of inline boxes (as tall as its tallest), a hidden block
     // and an out-of-flow box, with text between
     try Frame.parse.htmlAsChildren(frame, body,
@@ -15718,6 +16152,7 @@ test "StyleManager: memo: reading lefts in order measures each sibling once" {
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
     try style_el.asNode().setTextContent("i { display: inline-block; width: 10px } .w { width: 25px }", frame);
     _ = try body.appendChild(style_el.asNode(), frame);
@@ -15784,7 +16219,8 @@ test "StyleManager: memo: an offset cut from the placed ones doesn't come back" 
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
-    try Frame.parse.htmlAsChildren(frame, body, "<div><p style='height: 10px'></p><section></section><p style='height: 10px'></p></div>");
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<div><p style='margin: 0; height: 10px'></p><section></section><p style='margin: 0; height: 10px'></p></div>");
     const box = body.firstChild().?;
     const first = box.firstChild().?;
     const middle = first.nextSibling().?;
@@ -15821,6 +16257,7 @@ test "StyleManager: margins: a chain of first children deeper than the stack" {
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
 
     const outer = try doc.createElement("div", null, frame);
     var inner = outer;
@@ -15891,8 +16328,24 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
         \\.abs { display: flow-root; margin: 3px 0 } .hid { display: none } :empty { margin-top: 11px }
         \\div:focus-within > .blk { margin-top: 40px } .on span { display: block; margin: 6px 0 }
         ,
+        // Floats in and around display: contents boxes
+        \\.blk { height: 10px } .tall { height: 30px; clear: left } .box { display: flow-root; width: 300px }
+        \\.row { display: contents } .same { display: contents } .ib { float: left; width: 50px; height: 12px }
+        \\.wide { float: right; width: 200px; height: 20px } .on { clear: both; height: 6px }
+        \\.abs { position: absolute; top: 3px } .hid { display: none } .row > span { display: block; height: 4px }
+        ,
+        // The UA's margins and paddings (see ua_tags), and declarations that
+        // beat them
+        \\.blk { height: 10px } .tall { height: 30px; margin-top: 0 } .box { padding: 1px 0 }
+        \\.on { margin: 0 } .same { padding-left: 0 } .wide { width: 200px; margin-left: auto }
+        \\.row { display: flex } .ib { display: inline-block; height: 12px } .abs { position: absolute }
+        \\.hid { display: none } .on + .blk { margin-bottom: 0 }
+        ,
     };
     const classes = [_][]const u8{ "blk", "tall", "box", "hid", "ib", "abs", "wide", "on", "row", "same" };
+    // New elements on the last sheet: these have UA margins or paddings,
+    // lists inside lists lose theirs
+    const ua_tags = [_][]const u8{ "div", "span", "p", "ul", "ol", "li", "dl", "dd", "h1", "blockquote", "hr", "pre" };
 
     for (sheets, 0..) |sheet, seed| {
         const frame = try testing.createFrame();
@@ -15952,7 +16405,8 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
             switch (random.uintLessThan(u8, 11)) {
                 // A new element, appended or inserted before a child
                 0, 1, 2 => if (node.isConnected() and els.items.len < 120) {
-                    const el = try doc.createElement(if (random.boolean()) "div" else "span", null, frame);
+                    const tag = if (seed == sheets.len - 1) ua_tags[random.uintLessThan(usize, ua_tags.len)] else if (random.boolean()) "div" else "span";
+                    const el = try doc.createElement(tag, null, frame);
                     if (random.boolean()) {
                         const class = classes[random.uintLessThan(usize, classes.len)];
                         try el.setAttribute(comptime .wrap("class"), try String.init(arena, class, .{}), frame);
@@ -16119,6 +16573,68 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
     }
 }
 
+test "StyleManager: memo: a box turned display: contents holds no place of its parent's flow" {
+    const layout = @import("layout.zig");
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const body = (try doc.createElement("body", null, frame)).asNode();
+    _ = try html.appendChild(body, frame);
+    const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
+    try style_el.asNode().setTextContent(".c { display: contents }", frame);
+    _ = try body.appendChild(style_el.asNode(), frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<div><span class=c><span id=inner><div style='margin-top: 11px'></div></span></span><div id=after></div></div>");
+    const inner = doc.getElementById("inner").?;
+    const after = doc.getElementById("after").?;
+
+    // The walk places after at position 2 of the div's flow, the span's
+    // child being inside inner's box
+    _ = try doc.hitTestVertical(0, frame);
+    // Now that child is the div's at position 2, and after moves to 3:
+    // dropping the offsets from the contents span on, inner's child mustn't
+    // count as one of the placed ones
+    try inner.setAttribute(comptime .wrap("class"), try String.init(testing.arena_allocator, "c", .{}), frame);
+    _ = try doc.hitTestVertical(0, frame);
+    const kept = layout.boxTop(after, frame);
+    frame.page_group.style_version += 1;
+    try testing.expectEqual(layout.boxTop(after, frame), kept);
+}
+
+test "StyleManager: memo: a change after a display: contents child drops the places of its children" {
+    const layout = @import("layout.zig");
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const body = (try doc.createElement("body", null, frame)).asNode();
+    _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<div><div><span style='display: contents' id=wrap><div id=child></div></span><b id=gone></b></div></div>");
+    const wrap = doc.getElementById("wrap").?;
+    const child = doc.getElementById("child").?;
+
+    // The flow is wrap, child, gone at positions 0, 1, 2
+    try testing.expectEqual(0, layout.boxTop(child, frame));
+    _ = layout.boxTop(doc.getElementById("gone").?, frame);
+    // The places from 1 on go: that's child's, inside wrap, not the next
+    // sibling's
+    doc.getElementById("gone").?.remove(frame);
+    // An element before child takes position 1, which its read places:
+    // child, now at 2, mustn't hold the offset it had at 1
+    const line = try doc.createElement("b", null, frame);
+    _ = try wrap.asNode().insertBefore(line.asNode(), child.asNode(), frame);
+    _ = layout.boxTop(line, frame);
+    const kept = layout.boxTop(child, frame);
+    frame.page_group.style_version += 1;
+    try testing.expectEqual(layout.boxTop(child, frame), kept);
+    try testing.expect(kept > 0);
+}
+
 test "StyleManager: memo: a height write moves only what's stacked below it" {
     const layout = @import("layout.zig");
     const frame = try testing.createFrame();
@@ -16130,6 +16646,7 @@ test "StyleManager: memo: a height write moves only what's stacked below it" {
     _ = try doc.asNode().appendChild(html, frame);
     const body = (try doc.createElement("body", null, frame)).asNode();
     _ = try html.appendChild(body, frame);
+    try body.as(Element).setAttribute(comptime .wrap("style"), comptime .wrap("margin: 0"), frame);
     try Frame.parse.htmlAsChildren(frame, body,
         \\<div id=a><div id=b><div id=c><div id=d style="height:10px"></div> <div id=e style="height:20px"></div></div><div id=f><div id=g style="height:30px"></div></div><div id=h style="height:40px"></div></div><div id=i style="height:50px"><div id=k style="position:absolute"></div></div></div>
     );

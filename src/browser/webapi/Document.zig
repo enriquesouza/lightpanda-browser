@@ -540,8 +540,8 @@ pub fn extent(self: *Document) Extent {
         if (facts.position == .fixed and !facts.contents) {
             size.height = html_declared;
         } else {
-            // From html's top: a margin above body moves it down
-            size.height = @max(layout.bodyOffset(body, frame) + self.bodyHeight(body), html_declared);
+            // From html's top: the margins above and below body count
+            size.height = @max(layout.bodyOffset(body, frame) + self.bodyHeight(body) + layout.bodyBottomMargin(body, frame), html_declared);
             size.width = style_manager.inlineSize(body, .width) orelse 0;
             var children: TreeWalker.FlatChildren = .init(body.asNode(), .{ .frame = frame });
             while (children.next()) |node| {
@@ -569,7 +569,7 @@ pub fn bodyHeight(self: *Document, body: *Element) f64 {
     const frame = self._frame orelse return 0;
     const style_manager = &frame._style_manager;
     const declared = @max(style_manager.rootHeight(body) orelse 0, style_manager.rootMinHeight(body));
-    return @ceil(@max(layout.contentHeight(body, frame), declared));
+    return @max(layout.contentHeight(body, frame), declared);
 }
 
 /// What the viewport scrolls over: the document, at least viewport-sized.
@@ -1098,6 +1098,11 @@ pub fn hitTestVertical(self: *Document, y: f64, frame: *Frame) !?*Element {
 
 fn hitTestImpl(self: *Document, viewport_x: f64, viewport_y: f64, ignore_x: bool, frame: *Frame) !?*Element {
     const owner = self.asNode().ownerFrame(frame) orelse return null;
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("hitTest", null, hitTestImpl, .{ self, viewport_x, viewport_y, ignore_x, frame });
+        }
+    }
     // The elements whose scroll moves their content, compared with each box
     // the walk opens. Null: too many to compare, each box is looked up.
     var scroller_buf: [layout.max_scrollers]layout.Scroller = undefined;
@@ -1829,7 +1834,7 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
     frame._parse_mode = .document_write;
     defer frame._parse_mode = previous_parse_mode;
 
-    const arena = try frame.getArena(.medium, "Document.write");
+    const arena = try frame.getArena("Document.write");
     defer arena.release();
 
     var parser = Parser.init(arena.allocator(), fragment_node, frame, .{ .allow_declarative_shadow = true });
@@ -2497,10 +2502,10 @@ pub const JsApi = struct {
     pub const getElementsByName = bridge.function(Document.getElementsByName, .{});
     pub const adoptNode = bridge.function(Document.adoptNode, .{ .ce_reactions = true });
     pub const importNode = bridge.function(Document.importNode, .{ .ce_reactions = true });
-    pub const append = bridge.function(Document.append, .{ .ce_reactions = true });
-    pub const prepend = bridge.function(Document.prepend, .{ .ce_reactions = true });
+    pub const append = bridge.function(Document.append, .{ .ce_reactions = true, .unscopable = true });
+    pub const prepend = bridge.function(Document.prepend, .{ .ce_reactions = true, .unscopable = true });
     pub const moveBefore = bridge.function(Document.moveBefore, .{ .ce_reactions = true });
-    pub const replaceChildren = bridge.function(Document.replaceChildren, .{ .ce_reactions = true });
+    pub const replaceChildren = bridge.function(Document.replaceChildren, .{ .ce_reactions = true, .unscopable = true });
     pub const elementFromPoint = bridge.function(Document.elementFromPoint, .{});
     pub const elementsFromPoint = bridge.function(Document.elementsFromPoint, .{});
     pub const write = bridge.function(Document.write, .{ .ce_reactions = true });
@@ -2564,7 +2569,7 @@ pub const JsApi = struct {
     }.defaultView, null, .{});
     pub const hasFocus = bridge.function(Document.hasFocus, .{});
     pub const fullscreenEnabled = bridge.property(false, .{ .template = false, .readonly = true });
-    pub const fullscreen = bridge.property(false, .{ .template = false, .readonly = true });
+    pub const fullscreen = bridge.property(false, .{ .template = false, .readonly = true, .unscopable = true });
     pub const fullscreenElement = bridge.accessor(Document.getFullscreenElement, null, .{});
     pub const exitFullscreen = bridge.function(Document.exitFullscreen, .{});
     pub const execCommand = bridge.function(Document.execCommand, .{});

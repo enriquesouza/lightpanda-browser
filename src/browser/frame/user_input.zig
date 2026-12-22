@@ -1766,7 +1766,7 @@ pub fn findClickActivationTarget(target: *Node, event: *Event) ?*Node {
 // Runs a javascript: URL's script, `source` being the URL without its scheme.
 // It is percent-decoded first, as the "evaluate a javascript: URL" steps do.
 pub fn runJavascriptUrl(frame: *Frame, source: []const u8) !void {
-    const arena = try frame.getArena(.tiny, "javascript-url");
+    const arena = try frame.getArena("javascript-url");
     errdefer arena.release();
 
     const task = try arena.create(JavascriptUrlTask);
@@ -1910,11 +1910,9 @@ pub fn handleClick(frame: *Frame, target: *Node, event_target: *Node, user_initi
 }
 
 // Follow a link on activation. Shared by HTML <a> and SVG <a>.
+// An empty href resolves to the document's URL without its fragment and reloads
+// the page.
 fn followLink(frame: *Frame, target: *Node, element: *Element, href: []const u8, target_name: []const u8, user_initiated: bool) !void {
-    if (href.len == 0) {
-        return;
-    }
-
     // The link's document initiates the navigation, which isn't `frame` when
     // a script clicks a link in another frame.
     const owner = target.ownerFrame(frame) orelse return;

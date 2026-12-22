@@ -127,7 +127,7 @@ pub const Writer = struct {
     }
 
     fn toJSON(self: *const Writer, w: anytype) !void {
-        const cache_arena = try self.frame.getArena(.medium, "AXNode.IgnoreCache");
+        const cache_arena = try self.frame.getArena("AXNode.IgnoreCache");
         defer cache_arena.release();
         var ignore_cache: IgnoreCache = .{ .allocator = cache_arena.allocator() };
 
@@ -1391,6 +1391,12 @@ fn writeName(
 fn writeAccessibleNameFallback(node: *DOMNode, writer: *std.Io.Writer, frame: *const Frame) !void {
     var tw: TreeWalker.FlatExcludeSelf = .init(node, .{ .frame = frame });
     while (tw.next()) |child| {
+        if (child.is(DOMNode.Element)) |el| {
+            if (isAriaHidden(el)) {
+                tw.skipChildren();
+                continue;
+            }
+        }
         const parent = child.flatParent(frame).?;
         const in_svg = if (parent.is(DOMNode.Element)) |p| p.getTag() == .svg else false;
         if (in_svg and parent != node) {
@@ -2026,7 +2032,7 @@ test "AXNode: writer" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2099,7 +2105,7 @@ test "AXNode: writer prunes hidden and resolves labels" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2182,7 +2188,7 @@ test "AXNode: Writer query filters by role" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2285,7 +2291,7 @@ test "AXNode: writer maps password input to textbox" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2336,7 +2342,7 @@ test "AXNode: writer reports the current checked state, not the attribute" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = node,
@@ -2367,7 +2373,7 @@ test "AXNode: Writer query filters by accessible name" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2401,7 +2407,7 @@ test "AXNode: Writer query and subtree root see a hiding ancestor" {
 
     const frame = page.frame().?;
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     var writer: Writer = .{
@@ -2446,7 +2452,7 @@ test "AXNode: Writer query combined role+name filter promotes hidden-input label
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     // Fixture has a CSS-hidden checkbox `<input id="toggle-switch" ...>` plus
@@ -2495,7 +2501,7 @@ test "AXNode: Writer query no match returns empty array" {
 
     const node = try registry.register(doc.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2569,7 +2575,7 @@ test "AXNode: writer prunes children when root is hidden" {
     const el = (try frame.window._document.querySelector(.wrap("#d-none"), frame)).?;
     const node = try registry.register(el.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2594,7 +2600,7 @@ test "AXNode: writer depth cuts every branch at the same level" {
     const frame = page.frame().?;
     const node = try registry.register(frame.window._document.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     // document(0) > html(1) > body(2) > div, ul, button(3) > p, li, text(4) > text(5)
@@ -2692,7 +2698,7 @@ test "AXNode: aria-hidden is case-insensitive" {
 
     const node = try registry.register(root.asNode());
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
@@ -2717,7 +2723,7 @@ test "AXNode: custom ARIA states and tabindex focusability" {
 
     const frame = page.frame().?;
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
 
     const node = try registry.register(frame.window._document.asNode());
@@ -2825,7 +2831,7 @@ test "AXNode: writer walks the flat tree" {
     const doc = frame.window._document;
 
     var label_index: Label.LabelByForIndex = .{};
-    const temp_arena = try frame.getArena(.medium, "AXNode");
+    const temp_arena = try frame.getArena("AXNode");
     defer temp_arena.release();
     const json = try std.json.Stringify.valueAlloc(testing.arena_allocator, Writer{
         .root = try registry.register(doc.asNode()),

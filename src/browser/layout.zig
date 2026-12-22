@@ -32,6 +32,11 @@ const isAllWhitespace = @import("../string.zig").isAllWhitespace;
 // Width flows down (height flows up): a block in normal flow is as wide as
 // its containing block.
 pub fn boxWidth(self: *Element, owner: *Frame) f64 {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("boxWidth", self, boxWidth, .{ self, owner });
+        }
+    }
     const style_manager = &owner._style_manager;
     if (style_manager.getCachedLayout(self, .box_width)) |width| {
         return width;
@@ -42,8 +47,9 @@ pub fn boxWidth(self: *Element, owner: *Frame) f64 {
     const own = self.getElementAxis(owner, .width);
     const width = blk: {
         if (self.isRootContainer()) {
-            // html/body return their set value regardless of children.
-            break :blk own.value;
+            // html/body take their set value regardless of children, or
+            // else fill the viewport, less margins: body's UA 8px
+            break :blk if (own.explicit) own.value else fillWidth(self, owner);
         }
         const sizing = style_manager.widthSizing(self);
         if (sizing == .contents) {
@@ -311,8 +317,8 @@ noinline fn findEscapingChild(self: *Element, comptime edge: StyleManager.Edge, 
             style_manager.setMarginEscape(inner, edge, if (style_manager.hasDisplayContents(inner)) .none else .never);
             break;
         }
-        // body's height is the document's: it holds its last margin
-        const child = if (edge == .bottom and inner.isRootContainer()) null else edgeChild(inner, edge, owner);
+        // The document ends below html's last margin: html holds it
+        const child = if (edge == .bottom and inner.getTag() == .html and inner.isRootContainer()) null else edgeChild(inner, edge, owner);
         if (child == null) {
             style_manager.setMarginEscape(inner, edge, .none);
             break;
@@ -1332,6 +1338,11 @@ fn rowGrowShare(row: *Element, owner: *Frame) f64 {
 // no line breaking, which keeps the "append until the lane outgrows its
 // shell" idiom terminating); only text does.
 pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f64 {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("contentWidth", self, contentWidth, .{ self, mode, owner });
+        }
+    }
     const kind: StyleManager.LayoutKind = switch (mode) {
         .full => .full_content_width,
         .clipped => .content_width,
@@ -1540,6 +1551,11 @@ pub fn LineText(comptime mode: ContentMode) type {
 /// StyleManager.heightWritten). A positioned box then moves from there (see
 /// Anchor), along with its subtree.
 pub fn boxTop(self: *Element, owner: *Frame) f64 {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("boxTop", self, boxTop, .{ self, owner });
+        }
+    }
     var top: f64 = 0;
     var el = self;
     while (true) {
@@ -1560,6 +1576,12 @@ pub fn boxTop(self: *Element, owner: *Frame) f64 {
 pub fn bodyOffset(body: *Element, owner: *Frame) f64 {
     const html = body.asNode().flatTreeParentElement(owner) orelse return 0;
     return boxOffset(body, html, owner);
+}
+
+/// The margin below body in html: its own, its last child's included when
+/// that one goes out of it
+pub fn bodyBottomMargin(body: *Element, owner: *Frame) f64 {
+    return outerMargin(body, .bottom, owner).size();
 }
 
 /// The box's top, given its flat-tree parent and the parent's top (for walks
@@ -1652,6 +1674,11 @@ pub fn scrollShift(self: *Element, owner: *Frame) Origin {
 
 // scrollWidth or scrollHeight of a box that isn't the root.
 pub fn scrollSize(self: *Element, comptime axis: Element.Axis, owner: *Frame) f64 {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("scrollSize", self, scrollSize, .{ self, axis, owner });
+        }
+    }
     const padding = Edges.of(self, axis, true, owner).padding;
     const reach = positionedReach(self, owner);
     return switch (axis) {
@@ -1806,12 +1833,22 @@ pub fn placingBox(el: *Element, position: StyleManager.Position, owner: *Frame) 
 /// Its parent's origin is kept (StyleManager.originMemo), so reading every
 /// child of one parent walks the ancestors once.
 pub fn boxOrigin(self: *Element, owner: *Frame, frame: *Frame) Origin {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("boxOrigin", self, boxOrigin, .{ self, owner, frame });
+        }
+    }
     return placedOrigin(self, owner, frame).origin;
 }
 
 /// boxOrigin without what transforms moved it by, its ancestors' included:
 /// offsetTop and offsetLeft ignore them (CSSOM View §7).
 pub fn untransformedOrigin(self: *Element, owner: *Frame, frame: *Frame) Origin {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("untransformedOrigin", self, untransformedOrigin, .{ self, owner, frame });
+        }
+    }
     const placed = placedOrigin(self, owner, frame);
     return placed.origin.minus(placed.moved);
 }
@@ -2303,6 +2340,12 @@ fn flowPrevious(node: *Node, parent: *Element) ?FlowStep {
 /// A float's left edge, its margin's, from its parent's content left (see
 /// Floats). Not cached: the walk to it places the floats before it.
 pub fn floatLeft(self: *Element, parent: *Element, owner: *Frame) f64 {
+    if (throughBox(parent, owner)) |box| {
+        // The box's flow places it, beside the floats there (see
+        // placeOffset): from where the display: contents parent sits in it
+        const parent_left = parent.horizontalPositionIn(box, owner) - contentStart(box, .width, owner);
+        return placeChild(self, box, owner).left - parent_left;
+    }
     return placeChild(self, parent, owner).left;
 }
 
@@ -2654,6 +2697,11 @@ fn gridResumePoint(self: *Element, parent: *Element, owner: *Frame) ?ResumePoint
 /// flex column's sizing), else the content's (within min-height and
 /// max-height). A wrapping row's item stretches to its line's.
 pub fn boxHeight(self: *Element, owner: *Frame) f64 {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("boxHeight", self, boxHeight, .{ self, owner });
+        }
+    }
     const style_manager = &owner._style_manager;
     const cached = style_manager.getCachedHeights(self);
     const flex = flexOf(self, cached, owner);
@@ -2711,6 +2759,9 @@ fn naturalHeight(self: *Element, cached: StyleManager.CachedHeights, flex: Style
     if (style_manager.height_cut or style_manager.height_depth == max_height_depth) {
         if (style_manager.height_cut == false) {
             style_manager.height_cut = true;
+            if (comptime lp.IS_DEBUG) {
+                style_manager.oracle.cut = true;
+            }
             log.warn(.browser, "layout height depth", .{ .depth = max_height_depth });
         }
         return 0;
@@ -3108,6 +3159,11 @@ fn clampHeight(self: *Element, height: f64, edges: Edges, owner: *Frame) f64 {
 
 /// The height the children take
 pub fn contentHeight(self: *Element, owner: *Frame) f64 {
+    if (comptime lp.IS_DEBUG) {
+        if (StyleManager.Oracle.top(owner)) |oracle| {
+            return oracle.check("contentHeight", self, contentHeight, .{ self, owner });
+        }
+    }
     const style_manager = &owner._style_manager;
     if (style_manager.getCachedLayout(self, .content_height)) |height| {
         return height;
@@ -3780,6 +3836,9 @@ fn gridColumnByWalk(item: *Element, grid: *Element, tracks: u32, owner: *Frame) 
     return 0;
 }
 
+// Chrome's limit. Column arithmetic relies on it to fit a u32.
+const max_grid_tracks = 10_000_000;
+
 // A wrapping grid's columns: its fixed tracks, and as many repeat(auto-fill)
 // ones as its width holds with a gap between each.
 fn gridTrackCount(grid: *Element, owner: *Frame) u32 {
@@ -3789,7 +3848,8 @@ fn gridTrackCount(grid: *Element, owner: *Frame) u32 {
     if (tracks.fill_px > 0) {
         const fill: f64 = @floatFromInt(tracks.fill_px);
         const gap = style_manager.gap(grid, .width);
-        count += @intFromFloat(@max(1, @floor((innerWidth(grid, owner) + gap) / (fill + gap))));
+        const fits = @floor((innerWidth(grid, owner) + gap) / (fill + gap));
+        count += @intFromFloat(std.math.clamp(fits, 1, max_grid_tracks));
     }
     return @max(count, 1);
 }
