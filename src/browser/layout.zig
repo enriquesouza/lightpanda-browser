@@ -1672,8 +1672,9 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
     // A wrapping grid's columns aren't counted: its items are summed as one
     // line, already more than it takes
     const gap = if (child_flow == .row) style_manager.gap(row_box, .width) else 0;
-    // At its least, a wrapping flex row has each item on its own line
-    const item_per_line = if (comptime mode == .min) style_manager.flexWraps(row_box) else false;
+    // At its least, or when computing scrollWidth of a wrapping flex row,
+    // items wrap onto separate lines rather than summing onto one line.
+    const item_per_line = if (comptime mode == .min or mode == .scrollable) style_manager.flexWraps(row_box) else false;
     var widest: f64 = 0;
     var line: f64 = 0;
     var text: LineText(mode) = .{ .parent = self };
@@ -2696,7 +2697,21 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
         return .{ .offset = start + blockMargins(self, owner)[0] + crossShift(self, owner) };
     }
 
-    var next = parent.asNode().flatFirstChild(owner);
+    const ordered_items: ?[]*Node = blk: {
+        if ((flow.mode == .grid or (flow.mode == .block and flow.collapses == false)) and style_manager.hasOrderedChildren(parent)) {
+            var list: std.ArrayList(WrapWalk.OrderedNode) = .empty;
+            WrapWalk.collectOrdered(parent, &list, owner);
+            std.sort.insertion(WrapWalk.OrderedNode, list.items, {}, WrapWalk.orderLessThan);
+            if (owner.local_arena.alloc(*Node, list.items.len)) |nodes| {
+                for (list.items, nodes) |item, *dst| dst.* = item.node;
+                break :blk nodes;
+            } else |_| {}
+        }
+        break :blk null;
+    };
+    var ordered_idx: usize = 0;
+
+    var next = if (ordered_items) |items| (if (items.len > 0) items[0] else null) else parent.asNode().flatFirstChild(owner);
     // How many children, from the first, have their offset cached. A failed
     // cache ends it, so a cached prefix never has a hole.
     var position: u32 = 0;
@@ -2708,7 +2723,7 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
     var auto_above = false;
     // Whether the walk started within a line: it doesn't know its height
     var within_line = false;
-    const resume_point = switch (flow.mode) {
+    const resume_point = if (ordered_items != null) null else switch (flow.mode) {
         .grid => gridResumePoint(self, parent, owner),
         else => resumePoint(self, parent, flow.gap, owner),
     };
@@ -2728,13 +2743,15 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
             }
         }
     }
-    if (style_manager.layout_memo.flowResume(parent)) |saved| {
-        if (saved.position > position and saved.reaches(self, parent, owner)) {
-            within_line = false;
-            flow = saved.flow;
-            next = saved.el.asNode();
-            position = saved.position;
-            placed = style_manager.layout_memo.getCachedPlaced(parent);
+    if (ordered_items == null) {
+        if (style_manager.layout_memo.flowResume(parent)) |saved| {
+            if (saved.position > position and saved.reaches(self, parent, owner)) {
+                within_line = false;
+                flow = saved.flow;
+                next = saved.el.asNode();
+                position = saved.position;
+                placed = style_manager.layout_memo.getCachedPlaced(parent);
+            }
         }
     }
     defer style_manager.layout_memo.setCachePlaced(parent, placed);
@@ -2744,7 +2761,10 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
     const walks_through = flow.mode == .block or flow.mode == .grid;
     // Whether next goes into the node (see flowNext)
     var through = false;
-    while (next) |node| : (next = if (walks_through) flowNext(node, parent, through, owner) else node.flatNextSibling(owner)) {
+    while (next) |node| : (next = if (ordered_items) |items| blk: {
+        ordered_idx += 1;
+        break :blk if (ordered_idx < items.len) items[ordered_idx] else null;
+    } else if (walks_through) flowNext(node, parent, through, owner) else node.flatNextSibling(owner)) {
         through = false;
         const el = node.is(Element) orelse {
             if (flow.mode == .block) {
@@ -2851,8 +2871,8 @@ fn resumePoint(self: *Element, parent: *Element, gap: f64, owner: *Frame) ?Resum
     }
 
     const self_node = self.asNode();
-    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree()) {
-        // Slotted nodes aren't direct DOM siblings
+    if (style_manager.hasOrderedChildren(parent) or self_node._flags.assigned_slot or self_node.isOutsideFlatTree()) {
+        // Slotted nodes or ordered flex/grid items aren't direct DOM siblings
         return null;
     }
 
@@ -2986,8 +3006,8 @@ fn gridResumePoint(self: *Element, parent: *Element, owner: *Frame) ?ResumePoint
         return null;
     }
     const self_node = self.asNode();
-    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != parent.asNode() or style_manager.layout_memo.walksThrough(parent)) {
-        // Slotted nodes or display: contents descendants aren't direct DOM siblings
+    if (style_manager.hasOrderedChildren(parent) or self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != parent.asNode() or style_manager.layout_memo.walksThrough(parent)) {
+        // Slotted nodes, ordered grid items, or display: contents descendants aren't direct DOM siblings
         return null;
     }
 
@@ -4322,12 +4342,30 @@ fn gridColumnContent(grid: *Element, column: u32, tracks: u32, min: bool, owner:
 fn gridColumnByWalk(item: *Element, grid: *Element, tracks: u32, owner: *Frame) u32 {
     const style_manager = &owner._style_manager;
     var flow: Flow = .{ .mode = .{ .grid = tracks } };
-    var next = grid.asNode().flatFirstChild(owner);
-    if (gridResumePoint(item, grid, owner)) |point| {
-        next = point.next;
+    const ordered_items: ?[]*Node = blk: {
+        if (style_manager.hasOrderedChildren(grid)) {
+            var list: std.ArrayList(WrapWalk.OrderedNode) = .empty;
+            WrapWalk.collectOrdered(grid, &list, owner);
+            std.sort.insertion(WrapWalk.OrderedNode, list.items, {}, WrapWalk.orderLessThan);
+            if (owner.local_arena.alloc(*Node, list.items.len)) |nodes| {
+                for (list.items, nodes) |it, *dst| dst.* = it.node;
+                break :blk nodes;
+            } else |_| {}
+        }
+        break :blk null;
+    };
+    var ordered_idx: usize = 0;
+    var next = if (ordered_items) |items| (if (items.len > 0) items[0] else null) else grid.asNode().flatFirstChild(owner);
+    if (ordered_items == null) {
+        if (gridResumePoint(item, grid, owner)) |point| {
+            next = point.next;
+        }
     }
     var through = false;
-    while (next) |node| : (next = flowNext(node, grid, through, owner)) {
+    while (next) |node| : (next = if (ordered_items) |items| blk: {
+        ordered_idx += 1;
+        break :blk if (ordered_idx < items.len) items[ordered_idx] else null;
+    } else flowNext(node, grid, through, owner)) {
         through = false;
         const el = node.is(Element) orelse continue;
         const role = style_manager.flowRole(el);
