@@ -426,7 +426,7 @@ fn writeInner(self: *IDBObjectStore, request: *IDBRequest, kind: WriteKind, stor
         },
         .generate_out_of_line => blk: {
             const n = try self._engine.nextGeneratedKey(self._store_id);
-            break :blk try Key.encodeValue(exec.call_arena, try local.newNumber(@floatFromInt(n)));
+            break :blk try Key.encodeValue(exec.local_arena, try local.newNumber(@floatFromInt(n)));
         },
         .generate_in_line => blk: {
             const n = try self._engine.nextGeneratedKey(self._store_id);
@@ -436,9 +436,9 @@ fn writeInner(self: *IDBObjectStore, request: *IDBRequest, kind: WriteKind, stor
             try Key.injectKey(local, v, self._key_path.?.string, k);
             const reserialized = try v.serialize();
             defer reserialized.deinit();
-            bytes = try exec.call_arena.dupe(u8, reserialized.bytes());
+            bytes = try exec.local_arena.dupe(u8, reserialized.bytes());
             clone = v;
-            break :blk try Key.encodeValue(exec.call_arena, k);
+            break :blk try Key.encodeValue(exec.local_arena, k);
         },
     };
 
@@ -467,7 +467,7 @@ fn writeInner(self: *IDBObjectStore, request: *IDBRequest, kind: WriteKind, stor
     }
 
     // The request result is the record's key (decoded back from the encoded bytes).
-    try request.setValue(try Key.decodeToJs(exec.call_arena, local, encoded));
+    try request.setValue(try Key.decodeToJs(exec.local_arena, local, encoded));
 }
 
 fn getIndexes(self: *IDBObjectStore) ![]Engine.IndexInfo {
@@ -511,7 +511,7 @@ pub fn deleteAt(self: *IDBObjectStore, key: []const u8) !void {
 // Index keys are extracted from the stored clone (`bytes`), which the caller
 // passes already-deserialized as `clone` when it has it.
 fn reindex(self: *IDBObjectStore, bytes: []const u8, clone: ?js.Value, primary_key: []const u8, is_overwrite: bool, indexes: []Engine.IndexInfo, exec: *Execution) !void {
-    const arena = exec.call_arena;
+    const arena = exec.local_arena;
     if (indexes.len == 0) {
         return;
     }

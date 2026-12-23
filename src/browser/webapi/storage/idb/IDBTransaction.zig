@@ -794,9 +794,7 @@ fn deliverBatch(self: *IDBTransaction, exec: *Execution) void {
             };
         }
         if (exec.js.call_depth == 0) {
-            const ArenaAllocator = @import("../../../../ArenaAllocator.zig");
-            const arena: *ArenaAllocator = @ptrCast(@alignCast(exec.js.call_arena.ptr));
-            _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
+            exec.js.env.resetLocalArena();
         }
         request.deliver(exec) catch |err| {
             log.debug(.storage, "idb request deliver", .{ .err = err });
