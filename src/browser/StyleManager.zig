@@ -9430,6 +9430,7 @@ const Geometry = struct {
         overscroll_y_contains: ?bool = null,
         z_index: ?ZIndex = null,
         border_box: ?bool = null,
+        box_sizing_inherit: ?bool = null,
         width: ?Length = null,
         height: ?Length = null,
         min_width: ?Length = null,
@@ -9602,7 +9603,9 @@ const Geometry = struct {
                     self.padding_left = Length.parseEdge(value);
                 },
                 .@"box-sizing" => {
-                    self.border_box = std.ascii.eqlIgnoreCase(value, "border-box");
+                    const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+                    self.border_box = std.ascii.eqlIgnoreCase(trimmed, "border-box");
+                    self.box_sizing_inherit = std.ascii.eqlIgnoreCase(trimmed, "inherit");
                 },
                 .@"aspect-ratio" => {
                     const parsed = AspectRatio.parse(value) orelse return;
@@ -9806,6 +9809,15 @@ const Geometry = struct {
     // attributes: author-level hints. Any declaration beats both, `height:
     // auto` included.
     pub fn finish(p: *Computed, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
+        // The parent's, which is memoized resolved: a page's
+        // `* { box-sizing: inherit }` costs one lookup per element
+        if (p.box_sizing_inherit) {
+            const sm = &frame._style_manager;
+            p.border_box = if (el.asNode().flatTreeParentElement(frame)) |parent|
+                sm.geometry.ownProp(sm.arena.allocator(), parent, "border_box", frame)
+            else
+                false;
+        }
         if (uaEdges(el, frame)) |ua| {
             inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| {
                 if (priorities.get(@field(Field, "margin_" ++ side)) == 0) {
@@ -9918,7 +9930,7 @@ const Geometry = struct {
         return .{ .value = value, .unit = if (percent) .percent else .px };
     }
 
-    const Computed = packed struct(u760) {
+    const Computed = packed struct(u761) {
         overflow_x_scrolls: bool = false,
         overflow_x_clips: bool = false,
         overflow_y_clips: bool = false,
@@ -9934,6 +9946,9 @@ const Geometry = struct {
         z_index: ZIndex = .auto,
         // box-sizing: width and height are the border box's
         border_box: bool = false,
+        // `box-sizing: inherit`, resolved into border_box by finish, so
+        // not stored
+        box_sizing_inherit: bool = false,
         width: Length = .{},
         height: Length = .{},
         // auto, none and the intrinsic keywords don't limit
@@ -9990,7 +10005,12 @@ const Geometry = struct {
 
         comptime {
             std.debug.assert(@bitSizeOf(Length.Unit) == 4);
-            std.debug.assert(names.len - length_count - 2 <= @bitSizeOf(Flags));
+            std.debug.assert(names.len - length_count - 3 <= @bitSizeOf(Flags));
+        }
+
+        // box_sizing_inherit is resolved into border_box by finish: not stored
+        fn isFlag(comptime name: []const u8, comptime T: type) bool {
+            return T == bool and !std.mem.eql(u8, name, "box_sizing_inherit");
         }
 
         fn pack(computed: Computed) Stored {
@@ -10003,7 +10023,7 @@ const Geometry = struct {
                     stored.values[length] = value.value;
                     stored.units[length / 2] |= @as(u8, @backingInt(value.unit)) << (length % 2 * 4);
                     length += 1;
-                } else if (T != ZIndex and T != Ratio) {
+                } else if (comptime isFlag(name, T)) {
                     stored.flags |= @as(Flags, @intFromBool(value)) << flag;
                     flag += 1;
                 }
@@ -10020,7 +10040,7 @@ const Geometry = struct {
                     const unit: std.meta.Tag(Length.Unit) = @truncate(self.units[length / 2] >> (length % 2 * 4));
                     @field(computed, name) = .{ .value = self.values[length], .unit = @fromBackingInt(unit) };
                     length += 1;
-                } else if (T != ZIndex and T != Ratio) {
+                } else if (comptime isFlag(name, T)) {
                     @field(computed, name) = (self.flags >> flag) & 1 == 1;
                     flag += 1;
                 }
@@ -15113,7 +15133,7 @@ test "StyleManager: records: geometry packs its lengths' units with the flags" {
             @field(computed, name) = .of(-@as(i64, n));
         } else if (T == Ratio) {
             @field(computed, name) = .{ .width = @floatFromInt(n + 1), .height = 3 };
-        } else {
+        } else if (comptime Geometry.Stored.isFlag(name, T)) {
             @field(computed, name) = true;
         }
         try testing.expectEqual(computed, Geometry.Stored.pack(computed).unpack());
@@ -15129,7 +15149,7 @@ test "StyleManager: records: geometry packs its lengths' units with the flags" {
             @field(computed, name) = .of(n);
         } else if (T == Ratio) {
             @field(computed, name) = .{ .width = @as(f32, @floatFromInt(n)) / 7, .height = 2 };
-        } else {
+        } else if (comptime Geometry.Stored.isFlag(name, T)) {
             @field(computed, name) = n % 2 == 0;
         }
     }
