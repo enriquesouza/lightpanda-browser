@@ -25,6 +25,16 @@ scale: f32 = 1.0, // CSS px to device px
 screen_width: ?u32 = null,
 screen_height: ?u32 = null,
 orientation: ?Orientation = null,
+media_type: MediaType = .screen,
+color_scheme: ColorScheme = .light,
+reduced_motion: ReducedMotion = .no_preference,
+contrast: Contrast = .no_preference,
+coarse_pointer: bool = false,
+
+pub const MediaType = enum { screen, print };
+pub const ColorScheme = enum { light, dark };
+pub const ReducedMotion = enum { no_preference, reduce };
+pub const Contrast = enum { no_preference, more, less, custom };
 
 pub const Orientation = struct {
     type: Type,

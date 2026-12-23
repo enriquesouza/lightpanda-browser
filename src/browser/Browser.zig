@@ -81,6 +81,10 @@ renderer: ?*lp.screenshot.Renderer = null,
 // Runtime geolocation override
 geolocation_override: ?Geolocation.Override = null,
 
+// Runtime navigator.platform and navigator.maxTouchPoints overrides (CDP Emulation)
+platform_override: ?[]u8 = null,
+max_touch_points: u32 = 0,
+
 // Set while Emulation.setTimezoneOverride has moved ICU's default time zone,
 // so closing the session knows to put the host's zone back.
 timezone_overridden: bool = false,
@@ -289,6 +293,25 @@ pub fn newSession(self: *Browser, notification: *Notification) !*Session {
     return session;
 }
 
+pub fn setPlatformOverride(self: *Browser, platform: ?[]const u8) !void {
+    if (self.platform_override) |old| {
+        self.allocator.free(old);
+        self.platform_override = null;
+    }
+    if (platform) |p| {
+        if (p.len > 0) {
+            self.platform_override = try self.allocator.dupe(u8, p);
+        }
+    }
+}
+
+pub fn clearPlatformOverride(self: *Browser) void {
+    if (self.platform_override) |old| {
+        self.allocator.free(old);
+        self.platform_override = null;
+    }
+}
+
 pub fn closeSession(self: *Browser) void {
     if (self.session) |*session| {
         session.deinit();
@@ -296,6 +319,8 @@ pub fn closeSession(self: *Browser) void {
         self.viewport_override = null;
         self.geolocation_override = null;
     }
+    self.clearPlatformOverride();
+    self.max_touch_points = 0;
     self.clearTimezoneOverride();
     self.flushArenaMemory();
 }

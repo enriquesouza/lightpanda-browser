@@ -4531,7 +4531,7 @@ pub const Transfer = struct {
     }
 
     fn putHeader(self: *Transfer, name: []const u8, value: []const u8, source: HeaderSource, mode: enum { set, append }) !void {
-        if (verifyHeader(name, value) == false) {
+        if (verifyHeader(name, value, source) == false) {
             return;
         }
 
@@ -4571,12 +4571,18 @@ pub const Transfer = struct {
 
     // Central gate for every header entering req_headers; name-keyed
     // restrictions live here so entry points don't need their own checks.
-    fn verifyHeader(name: []const u8, value: []const u8) bool {
+    fn verifyHeader(name: []const u8, value: []const u8, source: HeaderSource) bool {
         if (std.ascii.eqlIgnoreCase(name, "user-agent")) {
-            lp.Config.validateUserAgent(value) catch |err| {
-                log.debug(.http, "invalid header dropped", .{ .name = name, .err = err });
-                return false;
-            };
+            if (lp.Config.validateUserAgent(value)) {} else |err| switch (err) {
+                error.Reserved => if (source != .cdp) {
+                    log.debug(.http, "invalid header dropped", .{ .name = name, .err = err });
+                    return false;
+                },
+                error.NonPrintable => {
+                    log.debug(.http, "invalid header dropped", .{ .name = name, .err = err });
+                    return false;
+                },
+            }
         }
         return true;
     }

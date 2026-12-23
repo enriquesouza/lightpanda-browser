@@ -259,8 +259,10 @@ fn matchesSingle(query: []const u8, viewport: Viewport) bool {
 
     const type_matches = if (type_set) |t|
         switch (t) {
-            .all, .screen => true,
-            .print, .speech, .tv => false,
+            .all => true,
+            .screen => viewport.media_type == .screen,
+            .print => viewport.media_type == .print,
+            .speech, .tv => false,
         }
     else
         true;
@@ -362,6 +364,8 @@ const Feature = enum {
     prefers_color_scheme,
     prefers_reduced_motion,
     prefers_contrast,
+    pointer,
+    any_pointer,
 };
 
 // The deprecated `device-*` features map onto their viewport counterparts.
@@ -385,6 +389,8 @@ const features = std.StaticStringMapWithEql(Feature, std.static_string_map.eqlAs
     .{ "prefers-color-scheme", .prefers_color_scheme },
     .{ "prefers-reduced-motion", .prefers_reduced_motion },
     .{ "prefers-contrast", .prefers_contrast },
+    .{ "pointer", .pointer },
+    .{ "any-pointer", .any_pointer },
 });
 
 // User preferences report the values of a browser whose user has set none,
@@ -404,8 +410,24 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) bool {
             if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
             return false;
         },
-        .prefers_color_scheme => std.ascii.eqlIgnoreCase(value, "light"),
-        .prefers_reduced_motion, .prefers_contrast => std.ascii.eqlIgnoreCase(value, "no-preference"),
+        .prefers_color_scheme => switch (viewport.color_scheme) {
+            .light => std.ascii.eqlIgnoreCase(value, "light"),
+            .dark => std.ascii.eqlIgnoreCase(value, "dark"),
+        },
+        .prefers_reduced_motion => switch (viewport.reduced_motion) {
+            .no_preference => std.ascii.eqlIgnoreCase(value, "no-preference"),
+            .reduce => std.ascii.eqlIgnoreCase(value, "reduce"),
+        },
+        .prefers_contrast => switch (viewport.contrast) {
+            .no_preference => std.ascii.eqlIgnoreCase(value, "no-preference"),
+            .more => std.ascii.eqlIgnoreCase(value, "more"),
+            .less => std.ascii.eqlIgnoreCase(value, "less"),
+            .custom => std.ascii.eqlIgnoreCase(value, "custom"),
+        },
+        .pointer, .any_pointer => if (viewport.coarse_pointer)
+            std.ascii.eqlIgnoreCase(value, "coarse")
+        else
+            std.ascii.eqlIgnoreCase(value, "fine"),
     };
 }
 
@@ -413,10 +435,11 @@ fn evalBoolean(name: []const u8, viewport: Viewport) bool {
     return switch (features.get(name) orelse return false) {
         .width => viewport.width > 0,
         .height => viewport.height > 0,
-        .orientation, .prefers_color_scheme => true,
+        .orientation, .prefers_color_scheme, .pointer, .any_pointer => true,
         // `no-preference` is the false value of these features in a boolean
         // context (Media Queries 5 §12).
-        .prefers_reduced_motion, .prefers_contrast => false,
+        .prefers_reduced_motion => viewport.reduced_motion != .no_preference,
+        .prefers_contrast => viewport.contrast != .no_preference,
         // A range prefix needs a value.
         .min_width, .max_width, .min_height, .max_height => false,
     };

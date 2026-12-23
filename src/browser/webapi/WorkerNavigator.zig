@@ -92,8 +92,8 @@ fn getGlobalPrivacyControl(_: *const WorkerNavigator) bool {
     return Navigator.getGlobalPrivacyControl(&Navigator.init);
 }
 
-fn getPlatform(_: *const WorkerNavigator) []const u8 {
-    return Navigator.getPlatform(&Navigator.init);
+fn getPlatform(_: *const WorkerNavigator, exec: *const Execution) []const u8 {
+    return Navigator.getPlatform(&Navigator.init, exec);
 }
 
 fn getPermissions(self: *WorkerNavigator) *Permissions {

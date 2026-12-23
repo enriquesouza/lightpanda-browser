@@ -61,16 +61,60 @@ pub fn processMessage(cmd: *CDP.Command) !void {
     }
 }
 
-// TODO: noop method
 fn setEmulatedMedia(cmd: *CDP.Command) !void {
-    // const input = (try const incoming.params(struct {
-    //     media: ?[]const u8 = null,
-    //     features: ?[]struct{
-    //         name: []const u8,
-    //         value: [] const u8
-    //     } = null,
-    // })) orelse return error.InvalidParams;
+    const FeatureParam = struct {
+        name: []const u8,
+        value: []const u8,
+    };
+    const Params = struct {
+        media: ?[]const u8 = null,
+        features: ?[]const FeatureParam = null,
+    };
+    const params = (try cmd.params(Params)) orelse Params{};
 
+    const browser = &cmd.cdp.browser;
+    var vp = browser.getViewport();
+
+    if (params.media) |media| {
+        if (media.len == 0 or std.ascii.eqlIgnoreCase(media, "screen")) {
+            vp.media_type = .screen;
+        } else if (std.ascii.eqlIgnoreCase(media, "print")) {
+            vp.media_type = .print;
+        }
+    }
+
+    if (params.features) |feats| {
+        vp.color_scheme = .light;
+        vp.reduced_motion = .no_preference;
+        vp.contrast = .no_preference;
+        for (feats) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, "prefers-color-scheme")) {
+                if (std.ascii.eqlIgnoreCase(f.value, "dark")) {
+                    vp.color_scheme = .dark;
+                } else if (std.ascii.eqlIgnoreCase(f.value, "light")) {
+                    vp.color_scheme = .light;
+                }
+            } else if (std.ascii.eqlIgnoreCase(f.name, "prefers-reduced-motion")) {
+                if (std.ascii.eqlIgnoreCase(f.value, "reduce")) {
+                    vp.reduced_motion = .reduce;
+                } else {
+                    vp.reduced_motion = .no_preference;
+                }
+            } else if (std.ascii.eqlIgnoreCase(f.name, "prefers-contrast")) {
+                if (std.ascii.eqlIgnoreCase(f.value, "more")) {
+                    vp.contrast = .more;
+                } else if (std.ascii.eqlIgnoreCase(f.value, "less")) {
+                    vp.contrast = .less;
+                } else if (std.ascii.eqlIgnoreCase(f.value, "custom")) {
+                    vp.contrast = .custom;
+                } else {
+                    vp.contrast = .no_preference;
+                }
+            }
+        }
+    }
+
+    browser.setViewportOverride(vp);
     return cmd.sendResult(null, .{});
 }
 
@@ -125,6 +169,12 @@ fn setDeviceMetricsOverride(cmd: *CDP.Command) !void {
         .scale = if (dsf > 0) dsf else current.scale,
         .screen_width = if (params.screenWidth orelse 0 > 0) params.screenWidth else current.screen_width,
         .screen_height = if (params.screenHeight orelse 0 > 0) params.screenHeight else current.screen_height,
+        .orientation = current.orientation,
+        .media_type = current.media_type,
+        .color_scheme = current.color_scheme,
+        .reduced_motion = current.reduced_motion,
+        .contrast = current.contrast,
+        .coarse_pointer = params.mobile orelse current.coarse_pointer,
     });
 
     return cmd.sendResult(null, .{});
@@ -135,8 +185,19 @@ fn clearDeviceMetricsOverride(cmd: *CDP.Command) !void {
     return cmd.sendResult(null, .{});
 }
 
-// TODO: noop method
 fn setTouchEmulationEnabled(cmd: *CDP.Command) !void {
+    const params = (try cmd.params(struct {
+        enabled: bool,
+        maxTouchPoints: ?u32 = null,
+    })) orelse return error.InvalidParams;
+
+    const browser = &cmd.cdp.browser;
+    browser.max_touch_points = if (params.enabled) (params.maxTouchPoints orelse 1) else 0;
+    var vp = browser.getViewport();
+    if (vp.coarse_pointer != params.enabled) {
+        vp.coarse_pointer = params.enabled;
+        browser.setViewportOverride(vp);
+    }
     return cmd.sendResult(null, .{});
 }
 
@@ -148,21 +209,22 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
         platform: ?[]const u8 = null,
     })) orelse return error.InvalidParams;
 
-    if (params.platform) |v| {
-        log.debug(.not_implemented, "Emulation.setUserAgentOverride", .{ .param = "platform", .value = v });
+    const ua = params.userAgent;
+    if (Config.validateUserAgent(ua)) {} else |err| switch (err) {
+        error.NonPrintable => return cmd.sendError(-32602, "User agent contains non-printable characters", .{}),
+        error.Reserved => {},
     }
 
-    const ua = params.userAgent;
-    const reserved = if (Config.validateUserAgent(ua)) false else |err| switch (err) {
-        error.NonPrintable => return cmd.sendError(-32602, "User agent contains non-printable characters", .{}),
-        error.Reserved => true,
-    };
-
     const bc = cmd.browser_context orelse return error.BrowserContextNotLoaded;
-    const http_client = &cmd.cdp.browser.http_client;
+    const browser = &cmd.cdp.browser;
+    const http_client = &browser.http_client;
 
-    // Applied even when the user agent is refused below: Playwright always
-    // sends a Mozilla user agent alongside the locale it was asked for.
+    if (params.platform) |platform| {
+        try browser.setPlatformOverride(platform);
+    } else if (ua.len == 0) {
+        browser.clearPlatformOverride();
+    }
+
     if (params.acceptLanguage) |accept_language| {
         if (!Mime.isHttpHeaderValue(accept_language)) {
             return cmd.sendError(-32602, "Accept-Language contains CR, LF or NUL", .{});
@@ -174,12 +236,6 @@ pub fn setUserAgentOverride(cmd: *CDP.Command) !void {
     // Playwright sends one whenever a context has a locale and no user agent.
     if (ua.len == 0) {
         http_client.clearUserAgentOverride();
-        return cmd.sendResult(null, .{});
-    }
-
-    if (reserved) {
-        log.warn(.cdp, "Emulation.setUserAgentOverride", .{ .param = "userAgent", .value = ua, .info = "User agent must not contain Mozilla. The `userAgent` parameter was ignored." });
-        try log_domain.sendWarning(cmd, "User agent override ignored: it must not contain Mozilla.");
         return cmd.sendResult(null, .{});
     }
 

@@ -255,14 +255,14 @@ fn setExtraHTTPHeaders(cmd: *CDP.Command) !void {
         }
 
         if (std.ascii.eqlIgnoreCase(key, "user-agent")) {
-            Config.validateUserAgent(value) catch |err| {
-                log.debug(.cdp, "network.setExtraHTTPHeaders", .{ .param = "userAgent", .value = value, .err = err });
-                try @import("log.zig").sendWarning(cmd, switch (err) {
-                    error.Reserved => "User-Agent header ignored: it must not contain Mozilla.",
-                    error.NonPrintable => "User-Agent header ignored: it contains non-printable characters.",
-                });
-                continue;
-            };
+            if (Config.validateUserAgent(value)) {} else |err| switch (err) {
+                error.NonPrintable => {
+                    log.debug(.cdp, "network.setExtraHTTPHeaders", .{ .param = "userAgent", .value = value, .err = err });
+                    try @import("log.zig").sendWarning(cmd, "User-Agent header ignored: it contains non-printable characters.");
+                    continue;
+                },
+                error.Reserved => {},
+            }
         }
 
         extra_headers.appendAssumeCapacity(.{

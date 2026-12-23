@@ -113,8 +113,8 @@ pub fn getDeviceMemory(_: *const Navigator) f64 {
     return 8.0;
 }
 
-fn getMaxTouchPoints(_: *const Navigator) u32 {
-    return 0;
+fn getMaxTouchPoints(_: *const Navigator, exec: *const Execution) u32 {
+    return exec.session.browser.max_touch_points;
 }
 
 pub fn getVendor(_: *const Navigator) []const u8 {
@@ -152,7 +152,8 @@ pub fn getGlobalPrivacyControl(_: *const Navigator) bool {
     return false;
 }
 
-pub fn getPlatform(_: *const Navigator) []const u8 {
+pub fn getPlatform(_: *const Navigator, exec: *const Execution) []const u8 {
+    if (exec.session.browser.platform_override) |p| return p;
     return switch (builtin.target.os.tag) {
         .macos => "MacIntel",
         .windows => "Win32",

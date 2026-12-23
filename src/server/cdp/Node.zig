@@ -189,7 +189,7 @@ pub const Writer = struct {
     }
 
     fn isFull(self: *const Writer, depth: usize) bool {
-        return self.depth < 0 or self.depth < depth;
+        return self.depth < 0 or depth < @as(usize, @intCast(self.depth));
     }
 
     fn writeChildren(self: *const Writer, node: *const NodeRegistry.Node, depth: usize, w: anytype) anyerror!usize {
