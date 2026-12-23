@@ -182,7 +182,7 @@ pub const BrowserFetch = struct {
         self.enabled = true;
         self.session_id = session_id;
         self.handle_auth = handle_auth;
-        if (self.cdp().browser_context) |*bc| {
+        for (self.cdp().browser_contexts.items) |bc| {
             try self.register(bc.notification);
         }
     }
@@ -199,13 +199,20 @@ pub const BrowserFetch = struct {
         }
     }
 
-    pub fn contextClosing(self: *BrowserFetch, notification: *Notification) void {
-        const client = &self.cdp().browser.http_client;
-        while (self.intercept_state.waiting.pop()) |entry| {
-            const transfer = pausedTransfer(client, entry.value) orelse continue;
+    pub fn contextClosing(self: *BrowserFetch, bc: *CDP.BrowserContext) void {
+        const client = bc.session.http_client;
+        var i: usize = 0;
+        while (i < self.intercept_state.waiting.count()) {
+            const entry = self.intercept_state.waiting.values()[i];
+            if (entry.client != client) {
+                i += 1;
+                continue;
+            }
+            self.intercept_state.waiting.swapRemoveAt(i);
+            const transfer = pausedTransfer(entry.client, entry.transfer_id) orelse continue;
             transfer.abortParked(error.ClientDisconnect);
         }
-        notification.unregisterAll(self);
+        bc.notification.unregisterAll(self);
     }
 
     // `session_id` null: the connection's own session.
@@ -221,7 +228,7 @@ pub const BrowserFetch = struct {
     }
 
     fn disable(self: *BrowserFetch) void {
-        if (self.cdp().browser_context) |*bc| {
+        for (self.cdp().browser_contexts.items) |bc| {
             bc.notification.unregister(.http_request_intercept, self);
             bc.notification.unregister(.http_response_intercept, self);
             bc.notification.unregister(.http_request_auth_required, self);
@@ -237,6 +244,8 @@ pub const BrowserFetch = struct {
         const c = self.cdp();
         const layer = Layer.ofBrowser(c) orelse return;
         const transfer = intercept.transfer;
+        const bc = c.contextForHttpClient(transfer.client) orelse return;
+        if (!bc.active) return;
         if (!layer.pausesRequest(transfer)) {
             return;
         }
@@ -246,7 +255,6 @@ pub const BrowserFetch = struct {
                 return;
             }
         }
-        const bc = &c.browser_context.?;
         const arena = bc.acquireNotificationArena();
         defer bc.releaseNotificationArena();
         try pauseRequest(arena, c, layer, transfer);
@@ -257,13 +265,15 @@ pub const BrowserFetch = struct {
         const self: *BrowserFetch = @ptrCast(@alignCast(ctx));
         const c = self.cdp();
         const layer = Layer.ofBrowser(c) orelse return;
-        if (!layer.pausesResponse(intercept.transfer)) {
+        const transfer = intercept.transfer;
+        const bc = c.contextForHttpClient(transfer.client) orelse return;
+        if (!bc.active) return;
+        if (!layer.pausesResponse(transfer)) {
             return;
         }
-        const bc = &c.browser_context.?;
         const arena = bc.acquireNotificationArena();
         defer bc.releaseNotificationArena();
-        try pauseResponse(arena, c, layer, intercept.transfer);
+        try pauseResponse(arena, c, layer, transfer);
         intercept.wait_for_interception.* = true;
     }
 
@@ -273,6 +283,8 @@ pub const BrowserFetch = struct {
         const c = self.cdp();
         const layer = Layer.ofBrowser(c) orelse return;
         const transfer = intercept.transfer;
+        const bc = c.contextForHttpClient(transfer.client) orelse return;
+        if (!bc.active) return;
         if (!layer.pausesRequest(transfer)) {
             return;
         }
@@ -281,7 +293,6 @@ pub const BrowserFetch = struct {
                 return;
             }
         }
-        const bc = &c.browser_context.?;
         const arena = bc.acquireNotificationArena();
         defer bc.releaseNotificationArena();
         try pauseAuth(arena, c, layer, transfer);
@@ -339,7 +350,8 @@ const Layer = struct {
 
 // The Fetch layer of the target the transfer belongs to, if it enabled one.
 fn ownerLayer(cdp: *CDP, transfer: *const HttpClient.Transfer) ?Layer {
-    const bc = &(cdp.browser_context orelse return null);
+    const bc = cdp.contextForHttpClient(transfer.client) orelse return null;
+    if (!bc.active) return null;
     for (bc.targets.items) |target| {
         if (target.ownsTransfer(transfer)) {
             return Layer.ofTarget(target);
@@ -358,7 +370,7 @@ fn passRequest(arena: Allocator, cdp: *CDP, from: ?*CDP.Target, transfer: *HttpC
             }
         }
     }
-    return cdp.browser.http_client.continueIntercepted(transfer);
+    return transfer.client.continueIntercepted(transfer);
 }
 
 // The layer `from` is done with a paused response: the target's pauses it
@@ -371,7 +383,7 @@ fn passResponse(arena: Allocator, cdp: *CDP, from: ?*CDP.Target, transfer: *Http
             }
         }
     }
-    return cdp.browser.http_client.continueInterceptedResponse(transfer);
+    return transfer.client.continueInterceptedResponse(transfer);
 }
 
 pub fn requestIntercept(arena: Allocator, target: *CDP.Target, intercept: *const Notification.RequestIntercept) !void {
@@ -388,7 +400,7 @@ pub fn requestIntercept(arena: Allocator, target: *CDP.Target, intercept: *const
 // We keep it around to wait for modifications to the request.
 // TODO: What to do when receiving replies for a previous frame's requests?
 fn pauseRequest(arena: Allocator, cdp: *CDP, layer: Layer, transfer: *HttpClient.Transfer) !void {
-    const intercept_id = try layer.state.put(transfer.id);
+    const intercept_id = try layer.state.put(transfer.id, transfer.client);
     errdefer _ = layer.state.remove(intercept_id);
 
     try cdp.sendEvent("Fetch.requestPaused", .{
@@ -426,7 +438,7 @@ pub fn responseIntercept(arena: Allocator, target: *CDP.Target, intercept: *cons
 }
 
 fn pauseResponse(arena: Allocator, cdp: *CDP, layer: Layer, transfer: *HttpClient.Transfer) !void {
-    const intercept_id = try layer.state.put(transfer.id);
+    const intercept_id = try layer.state.put(transfer.id, transfer.client);
     errdefer _ = layer.state.remove(intercept_id);
 
     // The stage is told by the fields present: a network failure carries
@@ -487,10 +499,10 @@ const HeaderEntriesWriter = struct {
 // The transfer a response-stage intercept id holds, left in the intercept
 // state. Null when the id is unknown, the transfer is gone, or the pause is
 // not at the response stage.
-fn pausedResponse(cdp: *CDP, intercept_state: *const InterceptState, request_id: []const u8) !?*HttpClient.Transfer {
+fn pausedResponse(intercept_state: *const InterceptState, request_id: []const u8) !?*HttpClient.Transfer {
     const intercept_id = try idFromRequestId(request_id);
-    const transfer_id = intercept_state.get(intercept_id) orelse return null;
-    const transfer = cdp.browser.http_client.findTransfer(transfer_id) orelse return null;
+    const entry = intercept_state.get(intercept_id) orelse return null;
+    const transfer = entry.client.findTransfer(entry.transfer_id) orelse return null;
     if (transfer.state != .parked or transfer.state.parked != .intercept_response) {
         return null;
     }
@@ -524,24 +536,28 @@ fn pausedTransfer(client: *HttpClient, transfer_id: u32) ?*HttpClient.Transfer {
 // This one's Fetch is already off, so none of them pauses here again.
 pub fn releaseIntercepts(cdp: *CDP, owner: ?*CDP.Target) void {
     const state = interceptState(cdp, owner);
-    const bc = &(cdp.browser_context orelse {
-        // no context, no transfers left to release
-        state.waiting.clearRetainingCapacity();
+    if (state.waiting.count() == 0) {
         return;
-    });
-    const arena = bc.acquireNotificationArena();
-    defer bc.releaseNotificationArena();
+    }
+    cdp.notification_depth += 1;
+    defer {
+        cdp.notification_depth -= 1;
+        if (cdp.notification_depth == 0) {
+            _ = cdp.notification_arena.reset(.{ .retain_with_limit = 1024 * 64 });
+        }
+    }
+    const arena = cdp.notification_arena.allocator();
 
-    const client = &cdp.browser.http_client;
-    while (state.waiting.pop()) |entry| {
-        const transfer = pausedTransfer(client, entry.value) orelse continue;
+    while (state.waiting.pop()) |kv| {
+        const entry = kv.value;
+        const transfer = pausedTransfer(entry.client, entry.transfer_id) orelse continue;
         const released = switch (transfer.state.parked) {
             .intercept_request => passRequest(arena, cdp, owner, transfer),
             .intercept_response => passResponse(arena, cdp, owner, transfer),
-            .intercept_auth => client.cancelAuthChallenge(transfer),
+            .intercept_auth => entry.client.cancelAuthChallenge(transfer),
             .cors, .robots => unreachable,
         };
-        released catch |err| log.err(.cdp, "release intercept", .{ .id = entry.value, .err = err });
+        released catch |err| log.err(.cdp, "release intercept", .{ .id = entry.transfer_id, .err = err });
     }
 }
 
@@ -561,7 +577,7 @@ fn continueResponse(cmd: *CDP.Command) !void {
         return error.NotImplemented;
     }
 
-    const transfer = (try pausedResponse(cmd.cdp, intercept_state, params.requestId)) orelse {
+    const transfer = (try pausedResponse(intercept_state, params.requestId)) orelse {
         return cmd.sendError(-32000, "Invalid InterceptionId.", .{});
     };
     _ = intercept_state.remove(try idFromRequestId(params.requestId));
@@ -583,7 +599,7 @@ fn getResponseBody(cmd: *CDP.Command) !void {
     })) orelse return error.InvalidParams;
 
     const no_body = "Can only get response body on requests captured after headers received.";
-    const transfer = (try pausedResponse(cmd.cdp, intercept_state, params.requestId)) orelse {
+    const transfer = (try pausedResponse(intercept_state, params.requestId)) orelse {
         return cmd.sendError(-32000, no_body, .{});
     };
     const body = switch (transfer._response_pause) {
@@ -615,7 +631,7 @@ fn continueRequest(cmd: *CDP.Command) !void {
         return error.NotImplemented;
     }
 
-    if (try pausedResponse(cmd.cdp, intercept_state, params.requestId)) |transfer| {
+    if (try pausedResponse(intercept_state, params.requestId)) |transfer| {
         // The request has already been sent: like Chrome, its overrides are
         // ignored, except that a url on a redirect replaces its Location.
         if (params.url) |url| switch (transfer._response_pause) {
@@ -627,15 +643,14 @@ fn continueRequest(cmd: *CDP.Command) !void {
         return cmd.sendResult(null, .{});
     }
 
-    const client = &cmd.cdp.browser.http_client;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
+    const entry = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
     // Transfer may have been destroyed out-of-band between pause and now
     // (e.g. frame shutdown). Treat as a no-op rather than an error — the CDP
     // client's view of "this request still exists" is just stale.
-    const transfer = pausedTransfer(client, transfer_id) orelse {
-        log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "continue" });
+    const transfer = pausedTransfer(entry.client, entry.transfer_id) orelse {
+        log.debug(.cdp, "intercept lookup miss", .{ .id = entry.transfer_id, .op = "continue" });
         return cmd.sendResult(null, .{});
     };
 
@@ -693,13 +708,12 @@ fn continueWithAuth(cmd: *CDP.Command) !void {
         },
     })) orelse return error.InvalidParams;
 
-    const client = &cmd.cdp.browser.http_client;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.get(intercept_id) orelse return error.RequestNotFound;
-    const transfer = client.findTransfer(transfer_id) orelse {
+    const entry = intercept_state.get(intercept_id) orelse return error.RequestNotFound;
+    const transfer = entry.client.findTransfer(entry.transfer_id) orelse {
         _ = intercept_state.remove(intercept_id);
-        log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "auth" });
+        log.debug(.cdp, "intercept lookup miss", .{ .id = entry.transfer_id, .op = "auth" });
         return cmd.sendResult(null, .{});
     };
     // Only an authRequired pause can be answered with continueWithAuth: a
@@ -722,7 +736,7 @@ fn continueWithAuth(cmd: *CDP.Command) !void {
         .{ .username = response.username, .password = response.password }
     else
         null;
-    try client.answerAuthChallenge(transfer, credentials);
+    try entry.client.answerAuthChallenge(transfer, credentials);
     return cmd.sendResult(null, .{});
 }
 
@@ -743,12 +757,11 @@ fn fulfillRequest(cmd: *CDP.Command) !void {
         return error.NotImplemented;
     }
 
-    const client = &cmd.cdp.browser.http_client;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
-    const transfer = pausedTransfer(client, transfer_id) orelse {
-        log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "fulfill" });
+    const entry = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
+    const transfer = pausedTransfer(entry.client, entry.transfer_id) orelse {
+        log.debug(.cdp, "intercept lookup miss", .{ .id = entry.transfer_id, .op = "fulfill" });
         return cmd.sendResult(null, .{});
     };
 
@@ -768,7 +781,7 @@ fn fulfillRequest(cmd: *CDP.Command) !void {
         body = buf;
     }
 
-    try client.fulfillIntercepted(transfer, params.responseCode, params.responseHeaders orelse &.{}, body);
+    try entry.client.fulfillIntercepted(transfer, params.responseCode, params.responseHeaders orelse &.{}, body);
     return cmd.sendResult(null, .{});
 }
 
@@ -779,12 +792,11 @@ fn failRequest(cmd: *CDP.Command) !void {
         errorReason: network.ErrorReason,
     })) orelse return error.InvalidParams;
 
-    const client = &cmd.cdp.browser.http_client;
     const intercept_id = try idFromRequestId(params.requestId);
 
-    const transfer_id = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
-    const transfer = pausedTransfer(client, transfer_id) orelse {
-        log.debug(.cdp, "intercept lookup miss", .{ .id = transfer_id, .op = "fail" });
+    const entry = intercept_state.remove(intercept_id) orelse return error.RequestNotFound;
+    const transfer = pausedTransfer(entry.client, entry.transfer_id) orelse {
+        log.debug(.cdp, "intercept lookup miss", .{ .id = entry.transfer_id, .op = "fail" });
         return cmd.sendResult(null, .{});
     };
 
@@ -814,7 +826,7 @@ pub fn requestAuthRequired(arena: Allocator, target: *CDP.Target, intercept: *co
 // TODO: What to do when receiving replies for a previous frame's requests?
 fn pauseAuth(arena: Allocator, cdp: *CDP, layer: Layer, transfer: *HttpClient.Transfer) !void {
     const challenge = transfer._auth_challenge orelse return error.NullAuthChallenge;
-    const intercept_id = try layer.state.put(transfer.id);
+    const intercept_id = try layer.state.put(transfer.id, transfer.client);
     errdefer _ = layer.state.remove(intercept_id);
     const request = &transfer.req;
 
@@ -868,15 +880,20 @@ fn idFromRequestId(request_id: []const u8) !u32 {
 }
 
 // Stored in a Target, and in CDP for a browser session. Holds the `Fetch.enable` patterns and maps intercept ids to
-// *transfer ids* (not *Transfer pointers) of paused transfers waiting for CDP
+// `(transfer_id, client)` entries (not *Transfer pointers) of paused transfers waiting for CDP
 // continueRequest/fulfillRequest/failRequest/continueWithAuth. Anyone resolving
-// an entry must look the transfer up via `Client.findTransfer(id)` — if the
+// an entry must look the transfer up via `entry.client.findTransfer(entry.transfer_id)` — if the
 // transfer has been destroyed out-of-band (e.g. frame shutdown), the lookup
 // returns null.
 pub const InterceptState = struct {
+    pub const Entry = struct {
+        transfer_id: u32,
+        client: *HttpClient,
+    };
+
     allocator: Allocator,
     next_id: u32 = 1,
-    waiting: std.AutoArrayHashMapUnmanaged(u32, u32),
+    waiting: std.AutoArrayHashMapUnmanaged(u32, Entry),
     patterns: []const Pattern = &.{},
 
     const Pattern = struct {
@@ -892,22 +909,25 @@ pub const InterceptState = struct {
         };
     }
 
-    pub fn put(self: *InterceptState, transfer_id: u32) !u32 {
+    pub fn put(self: *InterceptState, transfer_id: u32, client: *HttpClient) !u32 {
         const intercept_id = self.next_id;
-        try self.waiting.put(self.allocator, intercept_id, transfer_id);
+        try self.waiting.put(self.allocator, intercept_id, .{
+            .transfer_id = transfer_id,
+            .client = client,
+        });
         self.next_id +%= 1;
         return intercept_id;
     }
 
-    // The transfer id an intercept id holds, leaving the entry in place.
-    pub fn get(self: *const InterceptState, intercept_id: u32) ?u32 {
+    // The entry an intercept id holds, leaving the entry in place.
+    pub fn get(self: *const InterceptState, intercept_id: u32) ?Entry {
         return self.waiting.get(intercept_id);
     }
 
-    // Returns the transfer id if the intercept id was present and removed.
-    pub fn remove(self: *InterceptState, intercept_id: u32) ?u32 {
-        const entry = self.waiting.fetchSwapRemove(intercept_id) orelse return null;
-        return entry.value;
+    // Returns the entry if the intercept id was present and removed.
+    pub fn remove(self: *InterceptState, intercept_id: u32) ?Entry {
+        const kv = self.waiting.fetchSwapRemove(intercept_id) orelse return null;
+        return kv.value;
     }
 
     pub fn deinit(self: *InterceptState) void {
@@ -915,7 +935,7 @@ pub const InterceptState = struct {
         self.waiting.deinit(self.allocator);
     }
 
-    pub fn pendingIntercepts(self: *const InterceptState) []u32 {
+    pub fn pendingIntercepts(self: *const InterceptState) []Entry {
         return self.waiting.values();
     }
 
@@ -1084,15 +1104,21 @@ test "cdp.Fetch: InterceptState issues a fresh id per pause" {
     var state = try InterceptState.init(testing.allocator);
     defer state.deinit();
 
-    const first = try state.put(7);
-    const second = try state.put(7);
+    var client_a: HttpClient = undefined;
+    var client_b: HttpClient = undefined;
+    const expected_a: InterceptState.Entry = .{ .transfer_id = 7, .client = &client_a };
+    const expected_b: InterceptState.Entry = .{ .transfer_id = 7, .client = &client_b };
+
+    const first = try state.put(7, &client_a);
+    const second = try state.put(7, &client_b);
     try testing.expectEqual(false, first == second);
     try testing.expectEqual(2, state.pendingIntercepts().len);
-    try testing.expectEqual(7, state.pendingIntercepts()[0]);
+    try testing.expectEqual(expected_a, state.pendingIntercepts()[0]);
+    try testing.expectEqual(expected_b, state.pendingIntercepts()[1]);
 
-    try testing.expectEqual(7, state.remove(first).?);
+    try testing.expectEqual(expected_a, state.remove(first).?);
     try testing.expectEqual(null, state.remove(first));
-    try testing.expectEqual(7, state.remove(second).?);
+    try testing.expectEqual(expected_b, state.remove(second).?);
     try testing.expectEqual(null, state.remove(second));
 }
 
@@ -1254,7 +1280,7 @@ const ResponseStageProbe = struct {
 
     fn start(self: *ResponseStageProbe, bc: *CDP.BrowserContext, url: [:0]const u8) !void {
         const frame_id = if (self.ownerless) 0 else (try bc.session.createPage()).frame_id;
-        try bc.cdp.browser.http_client.request(.{
+        try bc.session.http_client.request(.{
             .frame_id = frame_id,
             .loader_id = 7,
             .method = .GET,
@@ -1275,7 +1301,7 @@ const ResponseStageProbe = struct {
 
     // Ticks the client until `count` transfers are parked for interception.
     fn tickUntilPaused(bc: *CDP.BrowserContext, count: usize) !void {
-        const client = &bc.cdp.browser.http_client;
+        const client = bc.session.http_client;
         for (0..100) |_| {
             if (client.intercepted >= count) return;
             _ = try client.tick(20);
@@ -1285,7 +1311,7 @@ const ResponseStageProbe = struct {
 
     // Ticks the client until the request's done or error callback has run.
     fn tickUntilSettled(self: *const ResponseStageProbe, bc: *CDP.BrowserContext) !void {
-        const client = &bc.cdp.browser.http_client;
+        const client = bc.session.http_client;
         for (0..100) |_| {
             if (self.done or self.err != null) return;
             _ = try client.tick(20);
@@ -1363,7 +1389,7 @@ test "cdp.Fetch: response stage pauses a final response and continueResponse del
     try testing.expectEqual(null, probe.err);
     try testing.expect(probe.done);
     try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: response stage reports a non-UTF-8 status text and headers as strings" {
@@ -1420,7 +1446,7 @@ test "cdp.Fetch: response stage failRequest fails the request without delivering
     try testing.expectEqual(error.TransferCanceled, probe.err.?);
     try testing.expectEqual(false, probe.done);
     try testing.expectEqual(0, probe.body.items.len);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: response stage fulfillRequest replaces the response" {
@@ -1450,7 +1476,7 @@ test "cdp.Fetch: response stage fulfillRequest replaces the response" {
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(null, probe.err);
     try testing.expectEqualSlices(u8, "fulfilled", probe.body.items);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: fulfillRequest stores the response's cookies" {
@@ -1564,7 +1590,7 @@ test "cdp.Fetch: response stage pauses a redirect response, then the response it
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(null, probe.err);
     try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: response stage continueRequest ignores request overrides, but a url replaces a redirect's Location" {
@@ -1599,7 +1625,7 @@ test "cdp.Fetch: response stage continueRequest ignores request overrides, but a
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(null, probe.err);
     try testing.expectEqual(@embedFile("../../../browser/tests/fixtures/images/320x240.png").len, probe.body.items.len);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: continueRequest interceptResponse pauses the response without a Response pattern" {
@@ -1632,7 +1658,7 @@ test "cdp.Fetch: continueRequest interceptResponse pauses the response without a
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(null, probe.err);
     try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: continueRequest interceptResponse covers one hop, its redirect included" {
@@ -1673,7 +1699,7 @@ test "cdp.Fetch: continueRequest interceptResponse covers one hop, its redirect 
     try testing.expectEqual(null, probe.err);
     try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
     try testing.expectEqual(error.PausedEventNotSent, sentPausedParams(&ctx, "INT-0000000004"));
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: continueRequest interceptResponse false skips a matching Response pattern" {
@@ -1697,7 +1723,7 @@ test "cdp.Fetch: continueRequest interceptResponse false skips a matching Respon
     try testing.expectEqual(null, probe.err);
     try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
     try testing.expectEqual(error.PausedEventNotSent, sentPausedParams(&ctx, "INT-0000000002"));
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: response stage pauses a network failure with responseErrorReason" {
@@ -1729,7 +1755,7 @@ test "cdp.Fetch: response stage pauses a network failure with responseErrorReaso
     try ctx.expectSentResult(null, .{ .id = 3 });
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(error.CouldntConnect, probe.err.?);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: response stage does not pause a stream it already delivered" {
@@ -1745,7 +1771,7 @@ test "cdp.Fetch: response stage does not pause a stream it already delivered" {
 
     try testing.expectEqual(null, probe.err);
     try testing.expectEqual(73, probe.body.items.len);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
     try testing.expectEqual(error.PausedEventNotSent, sentPausedParams(&ctx, "INT-0000000001"));
 }
 
@@ -1793,7 +1819,7 @@ fn expectPauseReleasedBy(command: anytype) !void {
         try probe.tickUntilSettled(bc);
         try testing.expectEqual(null, probe.err);
         try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
-        try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+        try testing.expectEqual(0, bc.session.http_client.intercepted);
     }
 }
 
@@ -1843,7 +1869,7 @@ test "cdp.Fetch: a 401 without WWW-Authenticate is delivered, not an auth challe
     try testing.expect(probe.done);
     try testing.expectEqual(401, probe.status);
     try testing.expectEqual(0, sentEventCount(&ctx, "Fetch.authRequired"));
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 fn expectAuthDeclinedDeliversResponse(decline: anytype) !void {
@@ -1877,7 +1903,7 @@ fn expectAuthDeclinedDeliversResponse(decline: anytype) !void {
     try testing.expect(probe.done);
     try testing.expectEqual(401, probe.status);
     try testing.expectEqualSlices(u8, "No", probe.body.items);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: continueWithAuth Default delivers the 401" {
@@ -1933,7 +1959,7 @@ test "cdp.Fetch: continueWithAuth ProvideCredentials retries, a declined retry d
     try testing.expect(probe.done);
     try testing.expectEqual(401, probe.status);
     try testing.expectEqualSlices(u8, "No", probe.body.items);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 // Answers the challenge on `url` with u:p and expects the redirect target to
@@ -1980,7 +2006,7 @@ fn expectConnectAuthRequired(ctx: anytype, probe: *ResponseStageProbe) !*CDP.Bro
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-AU", .session_id = "SID-AU" });
     var proxy_buf: [32]u8 = undefined;
     const proxy = try std.mem.printSentinel(&proxy_buf, "http://127.0.0.1:{d}", .{testing.base.testHttpPort()}, 0);
-    try bc.cdp.browser.http_client.changeProxy(proxy);
+    try bc.session.http_client.changeProxy(proxy);
     bc.http_proxy_changed = true;
     try enableAuthHandling(ctx);
 
@@ -2011,7 +2037,7 @@ test "cdp.Fetch: a proxy refusing the CONNECT raises authRequired, CancelAuth fa
     try ctx.expectSentResult(null, .{ .id = 3 });
     try probe.tickUntilSettled(bc);
     try testing.expect(probe.err.? == error.CouldntConnect);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: continueWithAuth ProvideCredentials sends proxy credentials on the CONNECT" {
@@ -2029,7 +2055,7 @@ test "cdp.Fetch: continueWithAuth ProvideCredentials sends proxy credentials on 
     try probe.tickUntilSettled(bc);
     try testing.expect(probe.err.? == error.CouldntConnect);
     try testing.expectEqual(1, sentEventCount(&ctx, "Fetch.authRequired"));
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: continueWithAuth proxy credentials never reach a server" {
@@ -2048,7 +2074,7 @@ test "cdp.Fetch: continueRequest headers don't change the CORS preflight" {
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-CP", .session_id = "SID-CP" });
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.session.http_client;
     const page = try bc.session.createPage();
 
     try ctx.processMessage(.{ .id = 1, .method = "Fetch.enable", .sessionId = "SID-CP" });
@@ -2155,7 +2181,7 @@ test "cdp.Fetch: continueWithAuth on a request-stage pause is rejected and keeps
     }
     try testing.expectEqual(false, probe.done);
     try testing.expectEqual(null, probe.err);
-    try testing.expectEqual(1, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(1, bc.session.http_client.intercepted);
 
     // Still paused at the request stage: continueRequest resumes it.
     try ctx.processMessage(.{ .id = 4, .method = "Fetch.continueRequest", .sessionId = "SID-AU", .params = .{ .requestId = "INT-0000000001" } });
@@ -2221,7 +2247,7 @@ fn expectCommandOnStoppedPauseIsNoop(command: anytype) !void {
 
     const v = try ls.local.exec("window.sync_status", null);
     try testing.expectEqual(200, try v.toI32());
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: continueRequest on a pause stopLoading is aborting is a no-op" {
@@ -2267,7 +2293,7 @@ fn expectProbeLoaded(bc: *CDP.BrowserContext, probe: *const ResponseStageProbe) 
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(null, probe.err);
     try testing.expectEqualSlices(u8, repeat("1234567890", 10), probe.body.items);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 test "cdp.Fetch: a browser session's Fetch pauses a page's request, before any context exists" {
@@ -2319,7 +2345,7 @@ test "cdp.Fetch: a request pauses on the page session, then on the browser sessi
         .requestId = "INT-0000000001",
         .request = .{ .url = "http://127.0.0.1:9582/xhr", .headers = .{ .@"X-Page" = "yes" } },
     }, .{ .session_id = "BSID-1" });
-    try testing.expectEqual(1, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(1, bc.session.http_client.intercepted);
 
     try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueRequest", .sessionId = "BSID-1", .params = .{ .requestId = "INT-0000000001" } });
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = "BSID-1" });
@@ -2418,7 +2444,7 @@ test "cdp.Fetch: a browser session's Fetch pauses a popup's first request" {
     defer ctx.deinit();
     try enableBrowserFetch(&ctx, "Request");
     try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().browser_context.?;
     const opener = bc.targets.items[0];
     try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = &opener.target_id.?, .flatten = true } });
     const session_id = opener.session_id.?;
@@ -2436,7 +2462,7 @@ test "cdp.Fetch: a browser session's Fetch pauses a popup's first request" {
     const popup = bc.targets.items[1];
     var runner = popup.session.runner(.{});
     try runner.waitForFrame(popup.frame_id.?, 2000, .{ .until = .done });
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 // No page teardown reaches an ownerless transfer: the context's own does.
@@ -2454,12 +2480,12 @@ test "cdp.Fetch: closing the browser context aborts a browser session's ownerles
 
     const cdp = ctx.cdp();
     cdp.disposeBrowserContext();
-    try testing.expectEqual(0, cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
     try testing.expectEqual(0, cdp.browser_fetch.intercept_state.pendingIntercepts().len);
     // failed, and on a later tick (abortParked fails it async)
     for (0..100) |_| {
         if (probe.err != null) break;
-        _ = try cdp.browser.http_client.tick(20);
+        _ = try bc.session.http_client.tick(20);
     }
     try testing.expectEqual(error.ClientDisconnect, probe.err.?);
     try testing.expectEqual(false, probe.done);
@@ -2495,7 +2521,7 @@ test "cdp.Fetch: a browser session that handles auth answers the challenge" {
     try ctx.expectSentResult(null, .{ .id = 3, .session_id = "BSID-1" });
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(401, probe.status);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 // One layer answers a challenge: the page session when it handles auth.
@@ -2526,7 +2552,7 @@ test "cdp.Fetch: an auth challenge goes to the page session when both handle aut
     try ctx.expectSentResult(null, .{ .id = 4 });
     try probe.tickUntilSettled(bc);
     try testing.expectEqual(401, probe.status);
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 }
 
 // The requestPaused events sent, in order, one "<sessionId or ROOT> <url>" a line.
@@ -2549,7 +2575,7 @@ test "cdp.Fetch: Fetch.enable with no session pauses a popup's first request" {
     var ctx = try testing.context();
     defer ctx.deinit();
     try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
-    const bc = &ctx.cdp().browser_context.?;
+    const bc = ctx.cdp().browser_context.?;
     const opener = bc.targets.items[0];
     try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = &opener.target_id.?, .flatten = true } });
     try ctx.processMessage(.{ .id = 3, .method = "Fetch.enable", .params = .{ .patterns = .{.{ .urlPattern = "*" }} } });
@@ -2566,7 +2592,7 @@ test "cdp.Fetch: Fetch.enable with no session pauses a popup's first request" {
     const popup = bc.targets.items[1];
     var runner = popup.session.runner(.{});
     try runner.waitForFrame(popup.frame_id.?, 2000, .{ .until = .done });
-    try testing.expectEqual(0, bc.cdp.browser.http_client.intercepted);
+    try testing.expectEqual(0, bc.session.http_client.intercepted);
 
     try ctx.processMessage(.{ .id = 6, .method = "Fetch.disable" });
     try ctx.expectSentResult(null, .{ .id = 6 });

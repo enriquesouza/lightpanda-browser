@@ -244,12 +244,11 @@ pub fn init(bc: *BrowserContext, group_id: js.Inspector.GroupId) !*Target {
 // Frees everything the target holds, its page excepted (see `close`).
 pub fn deinit(self: *Target) void {
     const allocator = self.cdp.allocator;
-    const http_client = &self.cdp.browser.http_client;
 
     // abort all intercepted requests: some of these might callback into the
-    // page/scriptmanager. intercept_state stores ids.
-    for (self.intercept_state.pendingIntercepts()) |transfer_id| {
-        if (http_client.findTransfer(transfer_id)) |transfer| {
+    // page/scriptmanager. intercept_state stores ids and their HttpClient.
+    for (self.intercept_state.pendingIntercepts()) |entry| {
+        if (entry.client.findTransfer(entry.transfer_id)) |transfer| {
             transfer.abortParked(error.ClientDisconnect);
         }
     }

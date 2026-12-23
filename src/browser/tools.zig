@@ -2256,7 +2256,7 @@ fn drainActionTasks(session: *lp.Session, popups_before: usize, budget_ms: u32) 
             const current = self.session.currentFrame() orelse return true;
             if (current._queued_navigation != null or current._loader_id != self.before_loader_id) return true;
             const browser = self.session.browser;
-            if (!browser.http_client.activity().idle()) return false;
+            if (!self.session.http_client.activity().idle()) return false;
             if (browser.foreground_task_posted.load(.acquire)) return false;
             const next_ms = browser.msToNextBlockingTask() orelse return true;
             return lp.datetime.milliTimestamp(.boot) + next_ms >= self.deadline;
@@ -4417,7 +4417,7 @@ test "download: --http-max-response-size caps memory, not a streamed body's Cont
     var registry: NodeRegistry = .init(std.testing.allocator);
     defer registry.deinit();
 
-    const client = &testing.test_session.browser.http_client;
+    const client = testing.test_session.http_client;
     const max = client.max_response_size;
     defer client.max_response_size = max;
     client.max_response_size = 1024 * 1024;

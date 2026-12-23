@@ -834,7 +834,7 @@ test "ScriptManager: preload whose submit fails synchronously releases its arena
 // adblock_verdicts twice. Unblocking before the <script>s and import() run
 // makes a refetch observable: it would succeed and run the script.
 test "ScriptManager: a failed preload is consumed, not refetched" {
-    const client = &testing.test_session.browser.http_client;
+    const client = testing.test_session.http_client;
     try client.setBlockedUrls(&.{ "*/preload_failed.js", "*/preload_failed_module.js" });
     defer client.setBlockedUrls(&.{}) catch unreachable;
 
@@ -975,7 +975,7 @@ test "ScriptManager: adopting a preload recomputes muted for the consuming eleme
 test "ScriptManager: a cached cross-origin script's code cache doesn't carry muted across CORS modes" {
     testing.silenceLog(&.{.page_error});
 
-    const client = &testing.test_session.browser.http_client;
+    const client = testing.test_session.http_client;
     var cache: Cache = .{ .kind = .{ .sqlite = try SqliteCache.init(testing.allocator, .memory, 0, false) } };
     defer cache.deinit();
     const previous = client.cache;

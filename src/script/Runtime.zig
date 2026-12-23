@@ -928,7 +928,7 @@ fn driveAsync(self: *Runtime, context: *const v8.Context, try_catch: *const v8.T
             // deadline: a parser-blocking subresource fetched during this tick
             // spins inside `submitSync` on the same stack and would otherwise
             // hold the tick past every deadline (see HttpClient.wait_deadline_ms).
-            const http_client = &self.session.browser.http_client;
+            const http_client = self.session.http_client;
             http_client.setWaitDeadline(lp.datetime.milliTimestamp(.boot) + until_soonest_ms);
             defer http_client.setWaitDeadline(null);
 
