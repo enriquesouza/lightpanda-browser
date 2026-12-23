@@ -3060,7 +3060,6 @@ test "AXNode: writer walks the flat tree" {
     } else return error.HostNotFound;
 }
 
-<<<<<<< HEAD
 test "AXNode: wrapping <label> only names its labeled control" {
     var page = try testing.pageTest("mcp_actions.html", .{});
     defer page.close();

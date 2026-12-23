@@ -674,6 +674,7 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
         const limit = if (own.explicit) edges.outer(own.value) else switch (sizing) {
             .percent => |percent| edges.outer(percentWidth(percent, row_width)),
             .fixed => |width| edges.outer(width),
+            .expr => if (style_manager.evalMathExpr(self, .width, row_width)) |px| edges.outer(@max(0, px)) else if (self.getTag().isReplacedOrControl()) @max(own.value, edges.padding) else std.math.inf(f64),
             else => if (self.getTag().isReplacedOrControl()) @max(own.value, edges.padding) else std.math.inf(f64),
         };
         const min = flexMinWidth(self, limit, edges.padding, owner);
@@ -687,6 +688,7 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
     const width = if (own.explicit) edges.outer(own.value) else switch (sizing) {
         .fixed => |width| edges.outer(width),
         .percent => |percent| edges.outer(percentWidth(percent, row_width)),
+        .expr => if (style_manager.evalMathExpr(self, .width, row_width)) |px| edges.outer(@max(0, px)) else @max(own.value, contentWidth(self, .full, owner) + edges.padding),
         .shrink, .grow, .intrinsic, .fill => @max(own.value, contentWidth(self, .full, owner) + edges.padding),
         .contents => unreachable,
     };
@@ -1285,8 +1287,8 @@ fn wrapResumePoint(self: *Element, row: *Element, start: f64, through: bool, own
         return null;
     }
     const self_node = self.asNode();
-    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != parent.asNode() or style_manager.layout_memo.walksThrough(parent)) {
-        // Slotted nodes or display: contents descendants aren't direct DOM siblings
+    if (style_manager.hasOrderedChildren(row) or self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != row.asNode() or style_manager.layout_memo.walksThrough(row)) {
+        // Slotted nodes, ordered flex items, or display: contents descendants aren't direct DOM siblings
         return null;
     }
     if (through or self_node._parent != row.asNode()) {
@@ -2849,8 +2851,8 @@ fn resumePoint(self: *Element, parent: *Element, gap: f64, owner: *Frame) ?Resum
     }
 
     const self_node = self.asNode();
-    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != parent.asNode() or style_manager.layout_memo.walksThrough(parent)) {
-        // Slotted nodes or display: contents descendants aren't direct DOM siblings
+    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree()) {
+        // Slotted nodes aren't direct DOM siblings
         return null;
     }
 

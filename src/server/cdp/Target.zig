@@ -206,11 +206,6 @@ network_limits: network_domain.BufferLimits = .{},
 // own message arena.
 pending_dialog_response: ?Notification.DialogResponse = null,
 
-pub const ActiveDialog = struct {
-    response: Notification.DialogResponse = .{},
-    handled: bool = false,
-};
-
 // Set while a blocking JS dialog (alert/confirm/prompt) is awaiting
 // Page.handleJavaScriptDialog. Points to stack state inside
 // page.javascriptDialogOpening; cleared by defer before unwind.
@@ -219,6 +214,11 @@ active_dialog: ?*ActiveDialog = null,
 // Page.setInterceptFileChooserDialog: file inputs the user activates send
 // Page.fileChooserOpened. There's no chooser to show otherwise.
 intercept_file_chooser: bool = false,
+
+pub const ActiveDialog = struct {
+    response: Notification.DialogResponse = .{},
+    handled: bool = false,
+};
 
 // Allocates the target. Its page is bound later, by onFrameCreated.
 pub fn init(bc: *BrowserContext, group_id: js.Inspector.GroupId) !*Target {

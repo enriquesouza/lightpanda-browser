@@ -6317,7 +6317,7 @@ pub fn insets(self: *StyleManager, el: *Element, comptime start: Side, comptime 
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{ null, null };
     const first, const second = self.geometry.ownPair(self.arena.allocator(), el, @tagName(start), @tagName(end), self.frame);
-    return .{ self.widthLimit(el, first), self.widthLimit(el, second) };
+    return .{ self.widthLimit(el, first, @field(properties.Id, @tagName(start))), self.widthLimit(el, second, @field(properties.Id, @tagName(end))) };
 }
 
 /// False when nothing can move el with a transform: the common case, asked on
@@ -9053,7 +9053,7 @@ pub const Calc = struct {
 
         fn nextToken(self: *EvalParser) ?Tokenizer.Token {
             while (self.tokenizer.next()) |token| {
-                if (token != .whitespace) return token;
+                if (token != .white_space) return token;
             }
             return null;
         }
@@ -9072,7 +9072,7 @@ pub const Calc = struct {
             return .{};
         }
         var relative: ?Term = null;
-        var px = self.terms[@backingInt(Term.px)];
+        const px = self.terms[@backingInt(Term.px)];
         for (self.terms[1..], 1..) |coefficient, i| {
             if (coefficient == 0) continue;
             const term: Term = @fromBackingInt(@intCast(i));
@@ -10564,6 +10564,7 @@ const TextWrap = struct {
 const FontSize = struct {
     const Declared = struct {
         const names = [_][]const u8{ "font-size", "line-height" };
+        const reaches = [_]Reach.Field{};
 
         font_size: ?Spec = null,
         line_height: ?LineHeight = null,

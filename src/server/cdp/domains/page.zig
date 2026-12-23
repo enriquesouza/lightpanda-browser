@@ -1127,7 +1127,6 @@ pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.J
         const slice_ms: u32 = @intCast(@min(@as(u64, DIALOG_POLL_SLICE_MS), deadline_ms - now));
         const step = http_client.pollDialog(slice_ms) catch |err| switch (err) {
             error.ClientDisconnected => break,
-            else => return err,
         };
         if (step == .interrupted) {
             break;
