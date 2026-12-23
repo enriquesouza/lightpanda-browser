@@ -81,7 +81,7 @@ fn queueOne(
     old_value: ?[]const u8,
     new_value: ?[]const u8,
 ) !void {
-    const arena = try target.getArena(.tiny, "storage-event");
+    const arena = try target.getArena("storage-event");
     errdefer arena.release();
 
     const task = try arena.create(Task);
