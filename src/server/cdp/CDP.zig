@@ -94,9 +94,11 @@ browser_session_arena: std.heap.ArenaAllocator,
 browser_context: ?BrowserContext,
 disable_set_cache_disabled: bool = false,
 
-// Re-used arena for processing a message. Works because we strictly process
-// one message at a time.
+// Re-used arena for processing a message. Retained until the outermost
+// dispatch returns so nested dispatches (e.g. Page.handleJavaScriptDialog)
+// never reset an outer command's allocations.
 message_arena: std.heap.ArenaAllocator,
+message_depth: u32 = 0,
 
 // Retained until the outermost notification handler returns.
 notification_arena: std.heap.ArenaAllocator,
@@ -180,18 +182,30 @@ pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
         return;
     }
 
-    const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
-    return self.dispatchParsed(arena.allocator(), .{ .link = c.link }, c.link, c.raw, c.input, null);
+    const arena = self.acquireMessageArena();
+    defer self.releaseMessageArena();
+    return self.dispatchParsed(arena, .{ .link = c.link }, c.link, c.raw, c.input, null);
 }
 
 // Parse + dispatch a raw JSON CDP message. Used by tests (which
 // don't go through the Network thread / inbox pipeline) and by any
 // caller that has bytes rather than a pre-parsed InputMessage.
 pub fn processMessage(self: *CDP, msg: []const u8) !void {
-    const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
-    return self.dispatch(arena.allocator(), .{ .link = &self.link }, &self.link, msg, null);
+    const arena = self.acquireMessageArena();
+    defer self.releaseMessageArena();
+    return self.dispatch(arena, .{ .link = &self.link }, &self.link, msg, null);
+}
+
+fn acquireMessageArena(self: *CDP) Allocator {
+    self.message_depth += 1;
+    return self.message_arena.allocator();
+}
+
+fn releaseMessageArena(self: *CDP) void {
+    self.message_depth -= 1;
+    if (self.message_depth == 0) {
+        _ = self.message_arena.reset(.{ .retain_with_limit = 1024 * 16 });
+    }
 }
 
 // The worker adopts a connection that joined its browser.

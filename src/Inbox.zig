@@ -38,6 +38,7 @@ const DoublyLinkedList = std.DoublyLinkedList;
 const Inbox = @This();
 
 mutex: std.Io.Mutex = .init,
+cond: std.Io.Condition = .init,
 queue: DoublyLinkedList = .{},
 
 // Payload bytes sitting in the queue. Used to disconnect a client if we've
@@ -76,6 +77,7 @@ pub fn push(self: *Inbox, arena: *lp.Arena, payload: Message.Payload) void {
     defer self.mutex.unlock(lp.io);
     self.queued_bytes += payload.size();
     self.queue.append(&msg.node);
+    self.cond.signal(lp.io);
 }
 
 pub fn pop(self: *Inbox) ?*Message {
@@ -120,6 +122,60 @@ pub fn popIf(self: *Inbox, predicate: *const fn (*Message) bool) ?*Message {
         }
     }
     return null;
+}
+
+pub const PopWaitResult = union(enum) {
+    message: *Message,
+    interrupted,
+    timeout,
+};
+
+// Like `popIf`, but when no matching message is queued yet, blocks on `cond`
+// until one arrives, an `interrupt` message is present, or `timeout_ms`
+// elapses. Non-matching messages (including any `interrupt` message) stay in
+// the queue in their original FIFO order.
+pub fn popIfWait(
+    self: *Inbox,
+    predicate: *const fn (*Message) bool,
+    interrupt: ?*const fn (*Message) bool,
+    timeout_ms: u32,
+) PopWaitResult {
+    self.mutex.lockUncancelable(lp.io);
+    defer self.mutex.unlock(lp.io);
+
+    var deadline: ?std.Io.Timeout = null;
+    while (true) {
+        var it = self.queue.first;
+        while (it) |node| : (it = node.next) {
+            const msg: *Message = @fieldParentPtr("node", node);
+            if (predicate(msg)) {
+                self.queue.remove(node);
+                self.queued_bytes -= msg.payload.size();
+                return .{ .message = msg };
+            }
+        }
+        if (interrupt) |is_interrupt| {
+            var it2 = self.queue.first;
+            while (it2) |node| : (it2 = node.next) {
+                const msg: *Message = @fieldParentPtr("node", node);
+                if (is_interrupt(msg)) {
+                    return .interrupted;
+                }
+            }
+        }
+        if (timeout_ms == 0) {
+            return .timeout;
+        }
+        const timeout = deadline orelse blk: {
+            const d = (std.Io.Timeout{ .duration = .{
+                .raw = .fromMilliseconds(timeout_ms),
+                .clock = .awake,
+            } }).toDeadline(lp.io);
+            deadline = d;
+            break :blk d;
+        };
+        self.cond.waitTimeout(lp.io, &self.mutex, timeout) catch return .timeout;
+    }
 }
 
 pub const Message = struct {

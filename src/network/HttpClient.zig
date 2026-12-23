@@ -1739,6 +1739,34 @@ pub fn drainTerminal(self: *Client) !void {
     return self.drainInbox(.terminal);
 }
 
+pub const DialogPollResult = enum { dispatched, interrupted, timeout };
+
+// Waits up to `timeout_ms` for a single dialog-safe inbox message
+// (`Page.handleJavaScriptDialog` or control/terminal frames) without running
+// libcurl transfers or delivering JS callbacks. Returns `.interrupted` without
+// consuming the message when a teardown command sits in the inbox.
+pub fn pollDialog(self: *Client, timeout_ms: u32) !DialogPollResult {
+    if (self.disconnected) {
+        return error.ClientDisconnected;
+    }
+    const driver = &(self.driver orelse return .timeout);
+
+    const wait_result = blk: {
+        self.heartbeat.enterWait();
+        defer self.heartbeat.exitWait();
+        break :blk driver.inbox.popIfWait(allowDuringDialogWait, isSyncWaitInterrupt, timeout_ms);
+    };
+
+    switch (wait_result) {
+        .message => |msg| {
+            try self.dispatchInboxMessage(driver, msg);
+            return .dispatched;
+        },
+        .interrupted => return .interrupted,
+        .timeout => return .timeout,
+    }
+}
+
 // Drain any client messages the Network thread pushed into our inbox
 // and dispatch them via the driver callbacks. Returns
 // error.ClientDisconnected if the inbox surfaced a disconnect message,
@@ -1755,44 +1783,48 @@ fn drainInbox(self: *Client, mode: DrainMode) !void {
             .terminal => inbox.popIf(isTerminal),
         } orelse return;
 
-        defer msg.deinit();
+        try self.dispatchInboxMessage(driver, msg);
+    }
+}
 
-        const done = switch (msg.payload) {
-            .cdp, .bidi => blk: {
-                driver.onMessage(msg) catch |err| {
-                    // A single malformed/failed dispatch shouldn't poison
-                    // the rest of the batch — log and continue.
-                    log.err(.app, "client dispatch", .{ .err = err });
-                };
-                break :blk false;
-            },
-            .ping => |ping| blk: {
-                driver.onPing(ping);
-                break :blk false;
-            },
-            .link => |link| blk: {
-                driver.onLink(link);
-                break :blk false;
-            },
-            .bidi_http => |command| blk: {
-                driver.onHttp(command);
-                break :blk false;
-            },
-            .guest_gone => |gone| blk: {
-                driver.onGuestGone(gone);
-                break :blk false;
-            },
-            .quit => blk: {
-                driver.onQuit();
-                break :blk true; // quit always shutsdown
-            },
-            .close => driver.onClose(), // close is up to the driver if it shutsdown
-            .disconnect => |err| driver.onDisconnect(err), // same with disconnect
-        };
-        if (done) {
-            self.disconnected = true;
-            return error.ClientDisconnected;
-        }
+fn dispatchInboxMessage(self: *Client, driver: *const Driver, msg: *Inbox.Message) !void {
+    defer msg.deinit();
+
+    const done = switch (msg.payload) {
+        .cdp, .bidi => blk: {
+            driver.onMessage(msg) catch |err| {
+                // A single malformed/failed dispatch shouldn't poison
+                // the rest of the batch — log and continue.
+                log.err(.app, "client dispatch", .{ .err = err });
+            };
+            break :blk false;
+        },
+        .ping => |ping| blk: {
+            driver.onPing(ping);
+            break :blk false;
+        },
+        .link => |link| blk: {
+            driver.onLink(link);
+            break :blk false;
+        },
+        .bidi_http => |command| blk: {
+            driver.onHttp(command);
+            break :blk false;
+        },
+        .guest_gone => |gone| blk: {
+            driver.onGuestGone(gone);
+            break :blk false;
+        },
+        .quit => blk: {
+            driver.onQuit();
+            break :blk true; // quit always shutsdown
+        },
+        .close => driver.onClose(), // close is up to the driver if it shutsdown
+        .disconnect => |err| driver.onDisconnect(err), // same with disconnect
+    };
+    if (done) {
+        self.disconnected = true;
+        return error.ClientDisconnected;
     }
 }
 
@@ -1819,6 +1851,14 @@ fn allowDuringSyncWait(msg: *Inbox.Message) bool {
         .bidi_http => false,
         // detaches the guest's sessions, which JS on the stack may be using
         .guest_gone => false,
+    };
+}
+
+fn allowDuringDialogWait(msg: *Inbox.Message) bool {
+    return switch (msg.payload) {
+        .ping, .close, .disconnect, .quit, .link => true,
+        .cdp => |c| std.mem.eql(u8, c.input.method, "Page.handleJavaScriptDialog"),
+        .bidi, .bidi_http, .guest_gone => false,
     };
 }
 

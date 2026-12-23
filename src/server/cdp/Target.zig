@@ -206,6 +206,16 @@ network_limits: network_domain.BufferLimits = .{},
 // own message arena.
 pending_dialog_response: ?Notification.DialogResponse = null,
 
+pub const ActiveDialog = struct {
+    response: Notification.DialogResponse = .{},
+    handled: bool = false,
+};
+
+// Set while a blocking JS dialog (alert/confirm/prompt) is awaiting
+// Page.handleJavaScriptDialog. Points to stack state inside
+// page.javascriptDialogOpening; cleared by defer before unwind.
+active_dialog: ?*ActiveDialog = null,
+
 // Page.setInterceptFileChooserDialog: file inputs the user activates send
 // Page.fileChooserOpened. There's no chooser to show otherwise.
 intercept_file_chooser: bool = false,
@@ -534,6 +544,15 @@ pub const SessionIterator = struct {
 pub fn enabled(self: *const Target, domain: AttachedSession.Domain) bool {
     var it = self.sessionsWith(domain);
     return it.next() != null;
+}
+
+pub fn hasPageEnabled(self: *const Target) bool {
+    for (self.bc.attached_sessions.values()) |attached| {
+        if (attached.target == self and attached.page_enabled) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Sends the event to each session on this target that enabled `domain`.

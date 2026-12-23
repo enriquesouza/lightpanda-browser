@@ -90,12 +90,8 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 // sharedbrowser`  that changes a little. The first page still gets this by
 // default. But guest sessions have to opt-in.
 fn pageEnable(cmd: *CDP.Command, enabled: bool) !void {
-    if (cmd.routing_session_id) |session_id| {
-        if (cmd.browser_context) |bc| {
-            if (bc.attached_sessions.get(session_id)) |attached| {
-                attached.page_enabled = enabled;
-            }
-        }
+    if (cmd.attachedSession()) |attached| {
+        attached.page_enabled = enabled;
     }
     return cmd.sendResult(null, .{});
 }
@@ -1043,32 +1039,48 @@ fn sendPageLifecycle(target: *CDP.Target, name: []const u8, timestamp: f64, fram
     }, .{ .session_id = session_id });
 }
 
+// Safety cap so a client that enabled Page but never answers a dialog cannot
+// hang the worker forever.
+const DIALOG_WAIT_TIMEOUT_MS: u64 = 15_000;
+const DIALOG_POLL_SLICE_MS: u32 = 200;
+
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-handleJavaScriptDialog
 fn handleJavaScriptDialog(cmd: *CDP.Command) !void {
-    // Dialogs auto-dismiss in headless mode. By the time the CDP client
-    // sends this command, the dialog has already returned and there is
-    // no pending dialog to accept or dismiss.
-    //
-    // Lightpanda-aware clients that want to control confirm/prompt return
-    // values can pre-arm a response via LP.handleJavaScriptDialog instead
-    // (see src/cdp/domains/lp.zig).
-    _ = try cmd.params(struct {
+    const params = (try cmd.params(struct {
         accept: bool,
         promptText: ?[]const u8 = null,
-    });
-    return cmd.sendError(-32000, "No dialog is showing", .{});
+    })) orelse return error.InvalidParams;
+
+    const target = cmd.target() catch return cmd.sendError(-32000, "No dialog is showing", .{});
+    const active = target.active_dialog orelse {
+        return cmd.sendError(-32000, "No dialog is showing", .{});
+    };
+
+    const prompt_text: ?[]const u8 = if (params.accept)
+        if (params.promptText) |t| try target.frame_arena.allocator().dupe(u8, t) else null
+    else
+        null;
+
+    active.response = .{
+        .accept = params.accept,
+        .prompt_text = prompt_text,
+    };
+    active.handled = true;
+
+    return cmd.sendResult(null, .{});
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#event-javascriptDialogOpening
 pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.JavascriptDialogOpening) !void {
     // Pop any response pre-armed via LP.handleJavaScriptDialog onto the
     // dispatch's output param so the calling alert/confirm/prompt returns
-    // the CDP client's choice. Cleared unconditionally — a stash applies
-    // to exactly one dialog.
-    if (target.pending_dialog_response) |pending| {
+    // the CDP client's choice without blocking. Cleared unconditionally —
+    // a stash applies to exactly one dialog.
+    const had_prearmed = if (target.pending_dialog_response) |pending| blk: {
         event.response.* = pending;
         target.pending_dialog_response = null;
-    }
+        break :blk true;
+    } else false;
 
     if (target.session_id == null) {
         return;
@@ -1080,8 +1092,51 @@ pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.J
         .message = event.message,
         .type = event.dialog_type,
         .hasBrowserHandler = false,
-        .defaultPrompt = "",
+        .defaultPrompt = event.default_prompt,
     });
+
+    if (had_prearmed or !target.hasPageEnabled() or target.active_dialog != null) {
+        return;
+    }
+    const http_client = &target.cdp.browser.http_client;
+    if (http_client.driver == null) {
+        return;
+    }
+
+    var active: CDP.Target.ActiveDialog = .{};
+    target.active_dialog = &active;
+    defer target.active_dialog = null;
+
+    var deadline_ms = lp.datetime.milliTimestamp(.boot) + DIALOG_WAIT_TIMEOUT_MS;
+    if (http_client.wait_deadline_ms) |outer_deadline| {
+        deadline_ms = @min(deadline_ms, outer_deadline);
+    }
+
+    while (!active.handled) {
+        if (target.cdp.browser.env.terminatePending()) {
+            break;
+        }
+        const now = lp.datetime.milliTimestamp(.boot);
+        if (now >= deadline_ms) {
+            log.debug(.cdp, "dialog wait timeout", .{
+                .frame_id = event.frame_id,
+                .type = event.dialog_type,
+            });
+            break;
+        }
+        const slice_ms: u32 = @intCast(@min(@as(u64, DIALOG_POLL_SLICE_MS), deadline_ms - now));
+        const step = http_client.pollDialog(slice_ms) catch |err| switch (err) {
+            error.ClientDisconnected => break,
+            else => return err,
+        };
+        if (step == .interrupted) {
+            break;
+        }
+    }
+
+    if (active.handled) {
+        event.response.* = active.response;
+    }
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setInterceptFileChooserDialog
@@ -1116,7 +1171,7 @@ pub fn fileChooserOpening(target: *CDP.Target, event: *const Notification.FileCh
 // Sent right after Page.javascriptDialogOpening: our dialogs don't wait for
 // Page.handleJavaScriptDialog, so the dialog is already closed.
 pub fn javascriptDialogClosed(target: *CDP.Target, event: *const Notification.JavascriptDialogClosed) !void {
-    if (target.session_id == null) {
+    if (target.session_id == null or target.cdp.browser.http_client.disconnected) {
         return;
     }
 
