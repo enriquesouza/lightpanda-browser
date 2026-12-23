@@ -1467,9 +1467,24 @@ const HitLevel = struct {
             level.content_left = start;
             break :blk start;
         };
-        if (level.facts.grid and facts.position != .absolute and facts.position != .fixed) {
-            // StyleManager.gridOf: in one of its parent's columns
-            return x + layout.gridItemLeft(element, parent, owner) + leftOfLevel(levels, index, owner, frame);
+        if (facts.contents == false and facts.position != .absolute and facts.position != .fixed) {
+            if (level.facts.grid) {
+                // StyleManager.gridOf: in one of its parent's columns
+                return x + layout.gridItemLeft(element, parent, owner) + leftOfLevel(levels, index, owner, frame);
+            }
+            if (level.facts.contents) {
+                if (owner._style_manager.gridOf(element)) |grid| {
+                    var gi = index;
+                    while (levels[gi].element != grid) : (gi = levels[gi].up) {
+                        if (gi == 0) {
+                            return x + layout.gridItemLeft(element, grid, owner) + grid.horizontalPosition(frame) + layout.contentStart(grid, .width, owner);
+                        }
+                    }
+                    return x + layout.gridItemLeft(element, grid, owner) + leftOfLevel(levels, gi, owner, frame);
+                }
+            }
+        } else if (level.facts.grid and facts.contents) {
+            return x + leftOfLevel(levels, index, owner, frame);
         }
         // Element.LineCursor.Mode.of, from what the walk already read
         const line_mode: ?Element.LineCursor.Mode = switch (facts.position) {

@@ -5069,6 +5069,7 @@ pub fn inlineSize(self: *StyleManager, el: *Element, comptime axis: Element.Axis
 pub const WidthSizing = union(enum) {
     fixed: f64, // A resolved length
     percent: Percent, // Of the containing block
+    expr, // A mixed-unit calc()/min()/max()/clamp() needing containing-block %
     fill, // The containing block's width
     grow, // A flex item that grows
     shrink, // Shrink-to-fit its content, no wider than the space it has
@@ -5091,6 +5092,12 @@ pub fn widthSizing(self: *StyleManager, el: *Element) WidthSizing {
     }
     if (width.resolve(self, el)) |px| {
         return .{ .fixed = @max(0, px) };
+    }
+    if (width.unit == .expr) {
+        if (self.evalMathExpr(el, .width, null)) |px| {
+            return .{ .fixed = @max(0, px) };
+        }
+        return .expr;
     }
     if (width.unit == .content) {
         return .intrinsic;
@@ -5184,6 +5191,11 @@ pub fn flexBasis(self: *StyleManager, el: *Element) FlexBasis {
         // a calc() can go below 0, a basis can't
         return .{ .px = @max(0, px) };
     }
+    if (basis.unit == .expr) {
+        if (self.evalMathExpr(el, .@"flex-basis", null)) |px| {
+            return .{ .px = @max(0, px) };
+        }
+    }
     return if (basis.unit == .content) .content else .auto;
 }
 
@@ -5254,12 +5266,18 @@ pub fn boxEdges(self: *StyleManager, el: *Element, comptime axis: Element.Axis) 
         return .{};
     }
     var edges: BoxEdges = .{ .border_box = geometry.border_box };
-    for ([_]Length{ start, end }) |length| {
+    const ids: [2]properties.Id = switch (axis) {
+        .width => .{ .@"padding-left", .@"padding-right" },
+        .height => .{ .@"padding-top", .@"padding-bottom" },
+    };
+    for ([_]Length{ start, end }, ids) |length, id| {
         if (length.percentage()) |percent| {
             // A negative padding is invalid, a calc() below 0 is 0: the
             // sum is clamped where the percentage resolves
             edges.padding.fraction += percent.fraction;
             edges.padding.px += percent.px;
+        } else if (length.unit == .expr) {
+            edges.padding.px += @max(0, self.evalMathExpr(el, id, null) orelse 0);
         } else {
             edges.padding.px += @max(0, length.resolve(self, el) orelse 0);
         }
@@ -5277,6 +5295,10 @@ pub fn paddingStart(self: *StyleManager, el: *Element, comptime axis: Element.Ax
         .width => "padding_left",
         .height => "padding_top",
     };
+    const id: properties.Id = switch (axis) {
+        .width => .@"padding-left",
+        .height => .@"padding-top",
+    };
     // One value: a position walk reads this for every box it passes
     const start = self.geometry.ownProp(self.arena.allocator(), el, field, self.frame);
     if (start.isNone()) {
@@ -5284,6 +5306,9 @@ pub fn paddingStart(self: *StyleManager, el: *Element, comptime axis: Element.Ax
     }
     if (start.percentage()) |percent| {
         return percent;
+    }
+    if (start.unit == .expr) {
+        return .{ .fraction = 0, .px = @max(0, self.evalMathExpr(el, id, null) orelse 0) };
     }
     return .{ .fraction = 0, .px = @max(0, start.resolve(self, el) orelse 0) };
 }
@@ -5723,8 +5748,12 @@ const GridFlow = enum {
 pub fn gridOf(self: *StyleManager, el: *Element) ?*Element {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return null;
-    const parent = el.asNode().flatTreeParentElement(self.frame) orelse return null;
-    if (self.visibilityProps(parent).display != .grid or self.visibilityProps(el).position.outOfFlow()) {
+    const vis = self.visibilityProps(el);
+    if (boxGenerated(el, vis) == false or vis.position.outOfFlow()) {
+        return null;
+    }
+    const parent = self.boxParent(el) orelse return null;
+    if (self.visibilityProps(parent).display != .grid) {
         return null;
     }
     return if (self.gridFlow(parent) == .wrap) parent else null;
@@ -5735,10 +5764,10 @@ pub fn gridItemFits(self: *StyleManager, el: *Element) bool {
     self.rebuildIfDirty() catch return false;
     // Every block in normal flow asks: most aren't a grid's or a flex column's
     const vis = self.visibilityProps(el);
-    if (vis.item_of != .other or vis.position.outOfFlow()) {
+    if (vis.item_of != .other or boxGenerated(el, vis) == false or vis.position.outOfFlow()) {
         return false;
     }
-    const parent = el.asNode().flatTreeParentElement(self.frame) orelse return false;
+    const parent = self.boxParent(el) orelse return false;
     if (self.visibilityProps(parent).display != .grid) {
         return false;
     }
@@ -5777,8 +5806,9 @@ pub fn alongside(self: *StyleManager, el: *Element) Alongside {
         const parent_vis = self.visibilityProps(parent);
         switch (parent_vis.display) {
             .flex => if (parent_vis.flex_column == false) return .row,
-            // the grid places its own children (layout.Flow)
-            .grid => if (self.gridFlow(parent) == .wrap and el.asNode().flatTreeParentElement(self.frame) == parent) return .grid,
+            // the grid places its own children (layout.Flow); a display: contents
+            // wrapper sits at the grid's left so its unwrapped children take the cells
+            .grid => if (self.gridFlow(parent) == .wrap) return if (boxGenerated(el, vis)) .grid else .block,
             .none, .other => {},
         }
     }
@@ -5900,9 +5930,46 @@ pub fn gap(self: *StyleManager, el: *Element, comptime axis: Element.Axis) f64 {
         .width => "column_gap",
         .height => "row_gap",
     };
+    const id: properties.Id = switch (axis) {
+        .width => .@"column-gap",
+        .height => .@"row-gap",
+    };
     const length = self.grid.ownProp(self.arena.allocator(), el, field, self.frame);
+    if (length.unit == .expr) {
+        return @max(0, self.evalMathExpr(el, id, null) orelse 0);
+    }
     // a calc() can go below 0, a gap can't
     return @max(0, length.resolve(self, el) orelse 0);
+}
+
+pub fn flexOrder(self: *StyleManager, el: *Element) i32 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return 0;
+    return self.grid.ownProp(self.arena.allocator(), el, "order", self.frame);
+}
+
+pub fn hasOrderedChildren(self: *StyleManager, parent: *Element) bool {
+    self.assertOwns(parent);
+    self.rebuildIfDirty() catch return false;
+    var next = parent.asNode().flatFirstChild(self.frame);
+    while (next) |node| : (next = node.flatNextSibling(self.frame)) {
+        const el = node.is(Element) orelse continue;
+        if (self.flowsThrough(el)) {
+            if (self.hasOrderedChildren(el)) return true;
+            continue;
+        }
+        if (self.flexOrder(el) != 0) return true;
+    }
+    return false;
+}
+
+/// Evaluates a mixed-unit CSS math expression (`calc()`, `min()`, `max()`,
+/// `clamp()`) against the element's cascaded value for `id`.
+pub fn evalMathExpr(self: *StyleManager, el: *Element, id: properties.Id, percent_base: ?f64) ?f64 {
+    const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (trimmed.len == 0) return null;
+    return Calc.eval(trimmed, self, el, percent_base);
 }
 
 fn gridProps(self: *StyleManager, el: *Element) Grid.Computed {
@@ -6300,7 +6367,7 @@ pub fn widthLimits(self: *StyleManager, el: *Element) struct { min: ?BoxLength, 
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{ .min = null, .max = null };
     const min, const max = self.geometry.ownPair(self.arena.allocator(), el, "min_width", "max_width", self.frame);
-    return .{ .min = self.widthLimit(el, min), .max = self.widthLimit(el, max) };
+    return .{ .min = self.widthLimit(el, min, .@"min-width"), .max = self.widthLimit(el, max, .@"max-width") };
 }
 
 /// min-height and max-height: px, or a percentage of the containing block's
@@ -6309,19 +6376,25 @@ pub fn heightLimits(self: *StyleManager, el: *Element) struct { min: ?BoxLength,
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{ .min = null, .max = null };
     const min, const max = self.geometry.ownPair(self.arena.allocator(), el, "min_height", "max_height", self.frame);
-    return .{ .min = self.heightLimit(el, min), .max = self.heightLimit(el, max) };
+    return .{ .min = self.heightLimit(el, min, .@"min-height"), .max = self.heightLimit(el, max, .@"max-height") };
 }
 
-fn heightLimit(self: *StyleManager, el: *Element, length: Length) ?BoxLength {
+fn heightLimit(self: *StyleManager, el: *Element, length: Length, id: properties.Id) ?BoxLength {
     if (length.percentage()) |percent| {
         return .{ .percent = percent };
+    }
+    if (length.unit == .expr) {
+        return .{ .px = @max(0, self.evalMathExpr(el, id, null) orelse return null) };
     }
     return .{ .px = @max(0, length.resolve(self, el) orelse return null) };
 }
 
-fn widthLimit(self: *StyleManager, el: *Element, length: Length) ?BoxLength {
+fn widthLimit(self: *StyleManager, el: *Element, length: Length, id: properties.Id) ?BoxLength {
     if (length.percentage()) |percent| {
         return .{ .percent = percent };
+    }
+    if (length.unit == .expr) {
+        return .{ .px = self.evalMathExpr(el, id, null) orelse return null };
     }
     return .{ .px = length.resolve(self, el) orelse return null };
 }
@@ -8572,8 +8645,8 @@ pub const Length = packed struct(u36) {
     unit: Unit = .auto,
 
     // for space-saving, calc() is reduced to one relative term and a px term,
-    // allowing us to store both directly.
-    const Unit = enum(u4) { auto, content, px, vw, vh, vmin, vmax, percent, em, rem, calc_percent, calc_vw, calc_vh, calc_em, calc_rem };
+    // allowing us to store both directly. Mixed-unit math expressions use .expr.
+    const Unit = enum(u4) { auto, content, px, vw, vh, vmin, vmax, percent, em, rem, calc_percent, calc_vw, calc_vh, calc_em, calc_rem, expr };
 
     fn parse(text: []const u8) Length {
         if (isIntrinsic(text)) {
@@ -8649,16 +8722,16 @@ pub const Length = packed struct(u36) {
     // Whether resolve() gives a value
     fn resolves(self: Length) bool {
         return switch (self.unit) {
-            .auto, .content, .percent, .calc_percent => false,
+            .auto, .content, .percent, .calc_percent, .expr => false,
             else => true,
         };
     }
 
     // In px; null for what doesn't resolve on its own (auto, the intrinsic
-    // sizes, a percentage).
+    // sizes, a percentage, or a mixed-unit expression).
     fn resolve(self: Length, style_manager: *StyleManager, el: *Element) ?f64 {
         return switch (self.unit) {
-            .auto, .content, .percent, .calc_percent => null,
+            .auto, .content, .percent, .calc_percent, .expr => null,
             .px => self.value,
             else => self.resolveRelative(style_manager, el),
         };
@@ -8826,8 +8899,173 @@ pub const Calc = struct {
         if (parser.nextToken() != null) {
             return .{};
         }
+        if (parser.has_mixed_units) {
+            return if (calc.number) .{} else .{ .unit = .expr };
+        }
         return calc.toLength();
     }
+
+    fn eval(text: []const u8, style_manager: *StyleManager, el: *Element, percent_base: ?f64) ?f64 {
+        var parser: EvalParser = .{
+            .tokenizer = .{ .input = text },
+            .style_manager = style_manager,
+            .el = el,
+            .percent_base = percent_base,
+        };
+        const out = parser.calc() orelse return null;
+        if (parser.nextToken() != null or out.number or !std.math.isFinite(out.value)) {
+            return null;
+        }
+        return out.value;
+    }
+
+    const EvalValue = struct {
+        value: f64,
+        number: bool = false,
+    };
+
+    const EvalParser = struct {
+        tokenizer: Tokenizer,
+        style_manager: *StyleManager,
+        el: *Element,
+        percent_base: ?f64,
+        depth: u8 = 0,
+
+        fn calc(self: *EvalParser) ?EvalValue {
+            const first = self.nextToken() orelse return null;
+            if (first != .function) return null;
+            return self.function(first.function);
+        }
+
+        fn function(self: *EvalParser, name: []const u8) ?EvalValue {
+            if (std.ascii.eqlIgnoreCase(name, "calc")) return self.group();
+            if (std.ascii.eqlIgnoreCase(name, "min")) return self.extreme(.min);
+            if (std.ascii.eqlIgnoreCase(name, "max")) return self.extreme(.max);
+            if (std.ascii.eqlIgnoreCase(name, "clamp")) return self.extreme(.clamp);
+            return null;
+        }
+
+        fn extreme(self: *EvalParser, comptime kind: enum { min, max, clamp }) ?EvalValue {
+            if (self.depth == 16) return null;
+            self.depth += 1;
+            defer self.depth -= 1;
+            var result: EvalValue = undefined;
+            var clamp: [3]EvalValue = undefined;
+            var n: usize = 0;
+            while (true) {
+                const each = self.sum() orelse return null;
+                switch (kind) {
+                    .clamp => {
+                        if (n == clamp.len) return null;
+                        clamp[n] = each;
+                    },
+                    .min, .max => {
+                        if (n == 0) {
+                            result = each;
+                        } else {
+                            if (result.number != each.number) return null;
+                            if (if (kind == .max) each.value > result.value else each.value < result.value) {
+                                result = each;
+                            }
+                        }
+                    },
+                }
+                n += 1;
+                switch (self.nextToken() orelse return null) {
+                    .comma => {},
+                    .close_parenthesis => break,
+                    else => return null,
+                }
+            }
+            if (kind != .clamp) return result;
+            if (n != 3) return null;
+            if (clamp[0].number != clamp[1].number or clamp[1].number != clamp[2].number) return null;
+            return .{ .value = @max(clamp[0].value, @min(clamp[1].value, clamp[2].value)), .number = clamp[0].number };
+        }
+
+        fn group(self: *EvalParser) ?EvalValue {
+            if (self.depth == 16) return null;
+            self.depth += 1;
+            defer self.depth -= 1;
+            const total = self.sum() orelse return null;
+            const close = self.nextToken() orelse return null;
+            return if (close == .close_parenthesis) total else null;
+        }
+
+        fn sum(self: *EvalParser) ?EvalValue {
+            var total = self.product() orelse return null;
+            while (self.peekDelim("+-")) |op| {
+                _ = self.nextToken();
+                const rhs = self.product() orelse return null;
+                if (total.number != rhs.number) return null;
+                total.value += if (op == '+') rhs.value else -rhs.value;
+            }
+            return total;
+        }
+
+        fn product(self: *EvalParser) ?EvalValue {
+            var total = self.value() orelse return null;
+            while (self.peekDelim("*/")) |op| {
+                _ = self.nextToken();
+                const rhs = self.value() orelse return null;
+                if (op == '*') {
+                    if (rhs.number) {
+                        total.value *= rhs.value;
+                    } else if (total.number) {
+                        total = .{ .value = rhs.value * total.value, .number = false };
+                    } else {
+                        return null;
+                    }
+                } else {
+                    if (!rhs.number or rhs.value == 0) return null;
+                    total.value /= rhs.value;
+                }
+            }
+            return total;
+        }
+
+        fn value(self: *EvalParser) ?EvalValue {
+            switch (self.nextToken() orelse return null) {
+                .number => |n| return .{ .value = n.value, .number = true },
+                .percentage => |p| {
+                    const base = self.percent_base orelse return null;
+                    return .{ .value = @as(f64, p.unit_value) * base };
+                },
+                .dimension => |d| {
+                    const unit = units.lookup(d.unit) orelse return null;
+                    const n: f64 = d.value;
+                    const px = switch (unit) {
+                        .vw => n * Length.unitSize(.vw, self.style_manager, self.el),
+                        .vh => n * Length.unitSize(.vh, self.style_manager, self.el),
+                        .vmin => n * Length.unitSize(.vmin, self.style_manager, self.el),
+                        .vmax => n * Length.unitSize(.vmax, self.style_manager, self.el),
+                        .em => n * Length.unitSize(.em, self.style_manager, self.el),
+                        .rem => n * Length.unitSize(.rem, self.style_manager, self.el),
+                        else => n * (units.absoluteLengthFactor(unit) orelse return null),
+                    };
+                    return .{ .value = px };
+                },
+                .parenthesis_block => return self.group(),
+                .function => |name| return self.function(name),
+                else => return null,
+            }
+        }
+
+        fn nextToken(self: *EvalParser) ?Tokenizer.Token {
+            while (self.tokenizer.next()) |token| {
+                if (token != .whitespace) return token;
+            }
+            return null;
+        }
+
+        fn peekDelim(self: *EvalParser, ops: []const u8) ?u8 {
+            const saved = self.tokenizer;
+            const t = self.nextToken() orelse return null;
+            self.tokenizer = saved;
+            if (t != .delim or std.mem.findScalar(u8, ops, t.delim) == null) return null;
+            return t.delim;
+        }
+    };
 
     fn toLength(self: Calc) Length {
         if (self.number) {
@@ -8842,11 +9080,8 @@ pub const Calc = struct {
                 relative = term;
                 continue;
             }
-            // rem is last: next to another relative term, it's px
-            if (term != .rem) {
-                return .{};
-            }
-            px += coefficient * DEFAULT_FONT_SIZE;
+            // Two relative terms (e.g. % + vw or % + rem): evaluate at layout time
+            return .{ .unit = .expr };
         }
         const term = relative orelse return .{ .value = @floatCast(px), .unit = .px };
         const coefficient = self.terms[@backingInt(term)];
@@ -8908,6 +9143,7 @@ pub const Calc = struct {
     pub const Parser = struct {
         tokenizer: Tokenizer,
         depth: u8 = 0,
+        has_mixed_units: bool = false,
 
         // A calc(), min(), max() or clamp(), through its `)`
         pub fn calc(self: *Parser) ?Calc {
@@ -8948,7 +9184,7 @@ pub const Calc = struct {
                         if (n == clamp.len) return null;
                         clamp[n] = each;
                     },
-                    .min, .max => result = if (n == 0) each else (pick(result, each, kind == .max) orelse return null),
+                    .min, .max => result = if (n == 0) each else (self.pick(result, each, kind == .max) orelse return null),
                 }
                 n += 1;
                 switch (self.nextToken() orelse return null) {
@@ -8964,16 +9200,20 @@ pub const Calc = struct {
                 return null;
             }
             // The min wins over a max below it: clamp(100px, 50px, 20px) is 100px
-            return pick(clamp[0], pick(clamp[1], clamp[2], false) orelse return null, true);
+            return self.pick(clamp[0], self.pick(clamp[1], clamp[2], false) orelse return null, true);
         }
 
         // The less or the more of two values in one unit (a 0 is any's).
-        // Null for two units, or a value that isn't a number (a NaN).
-        fn pick(a: Calc, b: Calc, most: bool) ?Calc {
+        // When units differ (e.g. px vs vw or % vs px), marks has_mixed_units
+        // so Calc.parse emits Length.Unit.expr for layout-time evaluation.
+        fn pick(self: *Parser, a: Calc, b: Calc, most: bool) ?Calc {
             if (a.number != b.number) {
                 return null;
             }
-            const t = sharedTerm(a, b) orelse return null;
+            const t = sharedTerm(a, b) orelse {
+                self.has_mixed_units = true;
+                return a;
+            };
             const x = a.terms[t];
             const y = b.terms[t];
             if (std.math.isNan(x) or std.math.isNan(y)) {
@@ -10947,7 +11187,7 @@ pub const Container = struct {
 const Grid = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-template-areas", "grid-auto-flow", "grid-area", "grid-column", "grid-column-start", "grid-column-end", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap", "grid-column-gap", "justify-items", "justify-self", "flex", "flex-basis" };
+        const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-template-areas", "grid-auto-flow", "grid-area", "grid-column", "grid-column-start", "grid-column-end", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap", "grid-column-gap", "justify-items", "justify-self", "flex", "flex-basis", "order" };
         const reaches = [_]Reach.Field{};
 
         tracks: ?u8 = null,
@@ -10961,6 +11201,7 @@ const Grid = struct {
         justify_items: ?SelfAlignment = null,
         justify_self: ?SelfAlignment = null,
         flex_basis: ?Length = null,
+        order: ?i32 = null,
         // The column tracks' sizes (see trackSizes), the named areas (see
         // areasOf), and an item's grid-area name (see areaName)
         sizes: ?u128 = null,
@@ -10971,6 +11212,7 @@ const Grid = struct {
             switch (id) {
                 .flex => self.setBasis(Geometry.Declared.Flex.parse(value).basis),
                 .@"flex-basis" => self.setBasis(.parseBasis(value)),
+                .order => self.order = parseOrder(value),
                 .@"justify-items" => self.justify_items = SelfAlignment.parse(value),
                 .@"justify-self" => self.justify_self = SelfAlignment.parse(value),
                 // row [column]
@@ -11306,6 +11548,11 @@ const Grid = struct {
 
         // The first px length in a repeat()'s track list: minmax(200px, 1fr),
         // 200px
+        fn parseOrder(value: []const u8) ?i32 {
+            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+            return std.fmt.parseInt(i32, trimmed, 10) catch null;
+        }
+
         fn leastPx(list: []const u8) ?u16 {
             var it = std.mem.tokenizeAny(u8, list, " \t\n\r(),");
             while (it.next()) |token| {
@@ -11339,6 +11586,7 @@ const Grid = struct {
         justify_self: SelfAlignment = .auto,
         // A flex item's: here and not with its width, which every box has
         flex_basis: Length = .{},
+        order: i32 = 0,
     };
 };
 

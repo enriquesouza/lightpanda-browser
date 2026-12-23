@@ -76,6 +76,10 @@ pub fn boxWidth(self: *Element, owner: *Frame) f64 {
         const width = if (own.explicit) edges.outer(own.value) else switch (sizing) {
             .fixed => |width| edges.outer(width),
             .percent => |percent| edges.outer(@max(0, percent.of(containingBlockWidth(self, owner)))),
+            .expr => if (style_manager.evalMathExpr(self, .width, containingBlockWidth(self, owner))) |px|
+                edges.outer(@max(0, px))
+            else
+                fillWidth(self, owner),
             .fill => if (style_manager.gridItemFits(self)) fitContent(self, fillWidth(self, owner), edges, owner) else fillWidth(self, owner),
             // Shrink-to-fit (CSS 2 §10.3.5): its content's width, its text
             // wrapping at the space it has. A control other than a button
@@ -557,7 +561,7 @@ fn widthContribution(self: *Element, comptime mode: ContentMode, owner: *Frame) 
         // A control's own size counts, not its children's, except for
         // min-content, where a percentage lets it compress to nothing (CSS
         // Sizing §5.2.2)
-        .percent => if (mode != .min and self.getTag().isReplacedOrControl())
+        .percent, .expr => if (mode != .min and self.getTag().isReplacedOrControl())
             @max(own.value, contentWidth(self, mode, owner) + edges.padding)
         else
             edges.padding + if (mode != .full and mode != .clipped and style_manager.clipsOverflowX(self)) 0 else contentWidth(self, mode, owner),
@@ -947,6 +951,10 @@ const RowItems = struct {
 const WrapWalk = struct {
     row: *Element,
     next: ?*Node,
+    // Non-null when any flex item declares CSS `order != 0`: flattened visual
+    // order (stably sorted by order) replaces DOM flat-tree walking.
+    ordered: ?[]*Node = null,
+    ordered_idx: usize = 0,
     // Whether the walk can be in a display: contents child
     through: bool,
     available: f64,
@@ -987,15 +995,52 @@ const WrapWalk = struct {
         autos_before: f64 = 0, // the auto margins of its line's items before it
     };
 
+    const OrderedNode = struct {
+        node: *Node,
+        order: i32,
+    };
+
+    fn collectOrdered(parent: *Element, list: *std.ArrayList(OrderedNode), owner: *Frame) void {
+        const style_manager = &owner._style_manager;
+        var next = parent.asNode().flatFirstChild(owner);
+        while (next) |node| : (next = node.flatNextSibling(owner)) {
+            if (node.is(Element)) |el| {
+                const role = style_manager.flowRole(el);
+                if (role == .line and style_manager.flowsThrough(el)) {
+                    collectOrdered(el, list, owner);
+                    continue;
+                }
+                list.append(owner.local_arena, .{ .node = node, .order = style_manager.flexOrder(el) }) catch {};
+            } else if (node.is(Node.CData.Text) != null) {
+                list.append(owner.local_arena, .{ .node = node, .order = 0 }) catch {};
+            }
+        }
+    }
+
+    fn orderLessThan(_: void, a: OrderedNode, b: OrderedNode) bool {
+        return a.order < b.order;
+    }
+
     fn init(row: *Element, owner: *Frame) WrapWalk {
         const style_manager = &owner._style_manager;
         // Its items' widths don't size each other (rowFit, grownWidth say
         // when they do), but their lines and its height follow them
         const through = style_manager.layout_memo.setWrapsItems(row);
+        var ordered: ?[]*Node = null;
+        if (style_manager.hasOrderedChildren(row)) {
+            var list: std.ArrayList(OrderedNode) = .empty;
+            collectOrdered(row, &list, owner);
+            std.sort.insertion(OrderedNode, list.items, {}, orderLessThan);
+            if (owner.local_arena.alloc(*Node, list.items.len)) |nodes| {
+                for (list.items, nodes) |item, *dst| dst.* = item.node;
+                ordered = nodes;
+            } else |_| {}
+        }
         return .{
             .row = row,
+            .next = if (ordered != null) null else row.asNode().flatFirstChild(owner),
+            .ordered = ordered,
             .through = through,
-            .next = row.asNode().flatFirstChild(owner),
             .available = innerWidth(row, owner),
             .gap = style_manager.gap(row, .width),
             .row_gap = style_manager.gap(row, .height),
@@ -1015,6 +1060,31 @@ const WrapWalk = struct {
         if (self.held) |el| {
             self.held = null;
             return self.placeElement(el, owner);
+        }
+        if (self.ordered) |nodes| {
+            while (self.ordered_idx < nodes.len) {
+                const node = nodes[self.ordered_idx];
+                self.ordered_idx += 1;
+                const el = node.is(Element) orelse {
+                    if (node.is(Node.CData.Text)) |data| {
+                        self.text.add(data.ownData(), owner);
+                    }
+                    continue;
+                };
+                switch (style_manager.flowRole(el)) {
+                    .none, .out_of_flow => {
+                        self.position += 1;
+                        return .{ .el = el, .position = self.position - 1, .item = false, .top = self.top };
+                    },
+                    .line, .block, .float, .line_break => {},
+                }
+                if (self.textRun(owner)) |run| {
+                    self.held = el;
+                    return run;
+                }
+                return self.placeElement(el, owner);
+            }
+            return self.textRun(owner);
         }
         while (self.next) |node| {
             const el = node.is(Element) orelse {
@@ -1162,12 +1232,14 @@ fn walkWrapped(self: *Element, row: *Element, comptime whole_line: bool, owner: 
     const start = contentStart(row, .height, owner);
     var walk: WrapWalk = .init(row, owner);
     var placed: u32 = 0;
-    if (wrapResumePoint(self, row, start, walk.through, owner)) |point| {
-        walk.resumeAt(point);
-        // The children replayed up to there keep the offsets they have
-        placed = style_manager.layout_memo.getCachedPlaced(row);
+    if (walk.ordered == null) {
+        if (wrapResumePoint(self, row, start, walk.through, owner)) |point| {
+            walk.resumeAt(point);
+            // The children replayed up to there keep the offsets they have
+            placed = style_manager.layout_memo.getCachedPlaced(row);
+        }
     }
-    defer style_manager.layout_memo.setCachePlaced(row, placed);
+    defer if (walk.ordered == null) style_manager.layout_memo.setCachePlaced(row, placed);
 
     var found: ?WrappedItem = null;
     while (walk.step(owner)) |s| {
@@ -1183,7 +1255,7 @@ fn walkWrapped(self: *Element, row: *Element, comptime whole_line: bool, owner: 
         // An out-of-flow child is placed as if it were the row's only item: from
         // the row's top, not its line's (see crossShift)
         const offset = start + blockMargins(el, owner)[0] + if (s.item) s.top else 0;
-        if (placed == s.position) {
+        if (walk.ordered == null and placed == s.position) {
             const column: u16 = if (s.item and s.starts_line) 0 else 1;
             const shifted: u16 = if (style_manager.crossPlace(el) != null) cross_shifted else 0;
             if (style_manager.layout_memo.setCacheOffset(el, s.position, offset, column | shifted)) {
@@ -1213,8 +1285,8 @@ fn wrapResumePoint(self: *Element, row: *Element, start: f64, through: bool, own
         return null;
     }
     const self_node = self.asNode();
-    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree()) {
-        // Slotted nodes aren't DOM siblings, the others aren't laid out
+    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != parent.asNode() or style_manager.layout_memo.walksThrough(parent)) {
+        // Slotted nodes or display: contents descendants aren't direct DOM siblings
         return null;
     }
     if (through or self_node._parent != row.asNode()) {
@@ -1410,10 +1482,58 @@ const GrowLine = struct {
         frozen: bool = false,
     };
 
+    const OrderedGrowItem = struct {
+        el: ?*Element,
+        text_width: f64 = 0,
+        order: i32 = 0,
+    };
+
+    fn collectGrowOrdered(self: *GrowLine, parent: *Element, list: *std.ArrayList(OrderedGrowItem), owner: *Frame) void {
+        const style_manager = &owner._style_manager;
+        var items: RowItems = .init(parent, owner);
+        while (items.next(owner)) |el| {
+            if (items.text_width > 0) {
+                list.append(owner.local_arena, .{ .el = null, .text_width = items.text_width, .order = 0 }) catch {};
+            }
+            if (style_manager.widthSizing(el) == .contents and (self.wraps or el.getElementAxis(owner, .width).explicit == false)) {
+                self.collectGrowOrdered(el, list, owner);
+                continue;
+            }
+            list.append(owner.local_arena, .{ .el = el, .order = style_manager.flexOrder(el) }) catch {};
+        }
+        if (items.text_width > 0) {
+            list.append(owner.local_arena, .{ .el = null, .text_width = items.text_width, .order = 0 }) catch {};
+        }
+    }
+
+    fn growOrderLess(_: void, a: OrderedGrowItem, b: OrderedGrowItem) bool {
+        return a.order < b.order;
+    }
+
     // A display: contents item's children, and its text runs, are the row's
     // items.
     fn addItems(self: *GrowLine, parent: *Element, owner: *Frame) void {
         const style_manager = &owner._style_manager;
+        if (self.wraps and style_manager.hasOrderedChildren(parent)) {
+            var list: std.ArrayList(OrderedGrowItem) = .empty;
+            self.collectGrowOrdered(parent, &list, owner);
+            std.sort.insertion(OrderedGrowItem, list.items, {}, growOrderLess);
+            for (list.items) |entry| {
+                const el = entry.el orelse {
+                    self.add(entry.text_width, owner);
+                    continue;
+                };
+                const item = flexBase(el, self.row_width, owner);
+                self.add(item.base + flexItemMargins(el, self.row_width, style_manager), owner);
+                if (style_manager.itemGrows(el)) {
+                    const max = if (style_manager.widthLimits(el).max == null) std.math.inf(f64) else clampWidth(el, std.math.inf(f64), .box, .of(el, .width, true, owner), owner);
+                    self.growers.append(owner.local_arena, .{ .el = el, .item = item, .max = max }) catch {
+                        if (el == self.self) self.self_width = item.base;
+                    };
+                }
+            }
+            return;
+        }
         var items: RowItems = .init(parent, owner);
         while (items.next(owner)) |el| {
             if (items.text_width > 0) {
@@ -2122,7 +2242,7 @@ fn originStep(el: *Element, self: *Element, owner: *Frame, frame: *Frame) Origin
     delta.x += contentStart(parent, .width, owner);
     const alongside = style_manager.alongside(el);
     if (alongside == .grid) {
-        delta.x += gridItemLeft(el, parent, owner);
+        delta.x += gridItemLeft(el, style_manager.gridOf(el) orelse parent, owner);
     } else if (alongside == .float) {
         delta.x += floatLeft(el, parent, owner);
     } else if (Element.LineCursor.Mode.from(alongside)) |mode| {
@@ -2496,7 +2616,7 @@ fn throughBox(el: *Element, owner: *Frame) ?*Element {
         return null;
     }
     const box = style_manager.boxParent(el) orelse return null;
-    return if (style_manager.childFlow(box) == .block or style_manager.flexWraps(box)) box else null;
+    return if (style_manager.childFlow(box) == .block or style_manager.flexWraps(box) or style_manager.childFlow(box) == .grid) box else null;
 }
 
 /// The node after `node` in `parent`'s block flow: into a display: contents
@@ -2619,9 +2739,10 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
 
     var keeps_newlines: ?bool = null;
     var line_height: ?f64 = null;
+    const walks_through = flow.mode == .block or flow.mode == .grid;
     // Whether next goes into the node (see flowNext)
     var through = false;
-    while (next) |node| : (next = if (flow.mode == .block) flowNext(node, parent, through, owner) else node.flatNextSibling(owner)) {
+    while (next) |node| : (next = if (walks_through) flowNext(node, parent, through, owner) else node.flatNextSibling(owner)) {
         through = false;
         const el = node.is(Element) orelse {
             if (flow.mode == .block) {
@@ -2642,7 +2763,7 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
         }
         const role = style_manager.flowRole(el);
         // A display: contents element's role is .line
-        if (flow.mode == .block and role == .line and style_manager.flowsThrough(el)) {
+        if (walks_through and role == .line and style_manager.flowsThrough(el)) {
             // No box: its children go on in this flow. Its offset is where
             // they start, which theirs are kept from (see boxOffset).
             through = true;
@@ -2728,8 +2849,8 @@ fn resumePoint(self: *Element, parent: *Element, gap: f64, owner: *Frame) ?Resum
     }
 
     const self_node = self.asNode();
-    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree()) {
-        // Slotted nodes aren't DOM siblings, the others aren't laid out
+    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != parent.asNode() or style_manager.layout_memo.walksThrough(parent)) {
+        // Slotted nodes or display: contents descendants aren't direct DOM siblings
         return null;
     }
 
@@ -2863,8 +2984,8 @@ fn gridResumePoint(self: *Element, parent: *Element, owner: *Frame) ?ResumePoint
         return null;
     }
     const self_node = self.asNode();
-    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree()) {
-        // Slotted nodes aren't DOM siblings, the others aren't laid out
+    if (self_node._flags.assigned_slot or self_node.isOutsideFlatTree() or self_node._parent != parent.asNode() or style_manager.layout_memo.walksThrough(parent)) {
+        // Slotted nodes or display: contents descendants aren't direct DOM siblings
         return null;
     }
 
@@ -3449,14 +3570,18 @@ fn measureContentHeight(self: *Element, owner: *Frame) f64 {
         // whose height they can take
         return 0;
     }
+    if (throughBox(self, owner)) |box| {
+        if (style_manager.childFlow(box) == .grid) return 0;
+    }
+    const walks_through = flow.mode == .block or flow.mode == .grid;
     var next = self.asNode().flatFirstChild(owner);
     // Whether next goes into the node (see flowNext)
     var through = false;
-    while (next) |node| : (next = if (flow.mode == .block) flowNext(node, self, through, owner) else node.flatNextSibling(owner)) {
+    while (next) |node| : (next = if (walks_through) flowNext(node, self, through, owner) else node.flatNextSibling(owner)) {
         through = false;
         if (node.is(Element)) |el| {
             const role = style_manager.flowRole(el);
-            if (flow.mode == .block and role == .line and style_manager.flowsThrough(el)) {
+            if (walks_through and role == .line and style_manager.flowsThrough(el)) {
                 // No box: its children go on in this flow (its role is .line)
                 through = true;
                 continue;
@@ -4168,9 +4293,16 @@ fn gridColumnContent(grid: *Element, column: u32, tracks: u32, min: bool, owner:
     const style_manager = &owner._style_manager;
     var flow: Flow = .{ .mode = .{ .grid = tracks } };
     var next = grid.asNode().flatFirstChild(owner);
-    while (next) |node| : (next = node.flatNextSibling(owner)) {
+    var through = false;
+    while (next) |node| : (next = flowNext(node, grid, through, owner)) {
+        through = false;
         const el = node.is(Element) orelse continue;
-        switch (style_manager.flowRole(el)) {
+        const role = style_manager.flowRole(el);
+        if (role == .line and style_manager.flowsThrough(el)) {
+            through = true;
+            continue;
+        }
+        switch (role) {
             .none, .out_of_flow => continue,
             .block, .line, .float, .line_break => {},
         }
@@ -4192,9 +4324,16 @@ fn gridColumnByWalk(item: *Element, grid: *Element, tracks: u32, owner: *Frame) 
     if (gridResumePoint(item, grid, owner)) |point| {
         next = point.next;
     }
-    while (next) |node| : (next = node.flatNextSibling(owner)) {
+    var through = false;
+    while (next) |node| : (next = flowNext(node, grid, through, owner)) {
+        through = false;
         const el = node.is(Element) orelse continue;
-        switch (style_manager.flowRole(el)) {
+        const role = style_manager.flowRole(el);
+        if (role == .line and style_manager.flowsThrough(el)) {
+            through = true;
+            continue;
+        }
+        switch (role) {
             .none, .out_of_flow => continue,
             .block, .line, .float, .line_break => {},
         }

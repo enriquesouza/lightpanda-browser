@@ -2195,7 +2195,7 @@ pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) 
             }
             const alongside = owner._style_manager.alongside(el);
             if (alongside == .grid) {
-                x += layout.gridItemLeft(el, parent.as(Element), owner);
+                x += layout.gridItemLeft(el, owner._style_manager.gridOf(el) orelse parent.as(Element), owner);
             } else if (alongside == .float) {
                 if (parent.is(Element)) |parent_el| {
                     x += layout.floatLeft(el, parent_el, owner);
@@ -2275,15 +2275,20 @@ pub const LineCursor = struct {
     /// little further along it (see LayoutMemo.LineResume).
     pub fn resumed(parent: *Node, mode: Mode, node: *Node, owner: *Frame, frame: *Frame) f64 {
         const style_manager = &owner._style_manager;
-        if (style_manager.layout_memo.lineResume(parent)) |saved| {
-            if (saved.mode == mode and saved.reaches(node, frame)) {
-                saved.frame = frame;
-                return saved.offsetOf(node, owner);
+        const ordered = mode == .row and if (parent.is(Element)) |p| style_manager.hasOrderedChildren(p) else false;
+        if (!ordered) {
+            if (style_manager.layout_memo.lineResume(parent)) |saved| {
+                if (saved.mode == mode and saved.reaches(node, frame)) {
+                    saved.frame = frame;
+                    return saved.offsetOf(node, owner);
+                }
             }
         }
         var cursor: LineCursor = .init(parent, mode, frame);
         const x = cursor.offsetOf(node, owner);
-        style_manager.layout_memo.setLineResume(parent, &cursor);
+        if (!ordered) {
+            style_manager.layout_memo.setLineResume(parent, &cursor);
+        }
         return x;
     }
 
@@ -2324,6 +2329,13 @@ pub const LineCursor = struct {
         if (self.mode == .row and self.gap == null) {
             // A display: contents parent's children are its box parent's items
             self.gap = if (self.text) |t| style_manager.gap(style_manager.boxElement(t.parent) orelse t.parent, .width) else 0;
+        }
+        if (self.mode == .row) {
+            if (self.text) |t| {
+                if (style_manager.hasOrderedChildren(t.parent)) {
+                    return self.orderedRowOffsetOf(t.parent, node, space, owner);
+                }
+            }
         }
         while (self.next) |s| : (self.next = s.flatNextSibling(self.frame)) {
             if (s == node) break;
@@ -2401,6 +2413,61 @@ pub const LineCursor = struct {
             return x + placed.lead + placed.between * self.items + placed.auto * autos;
         }
         return self.x + if (self.text) |*t| t.widthBefore() else 0;
+    }
+
+    // Non-wrapping flex row with CSS `order` on one or more items.
+    fn orderedRowOffsetOf(self: *LineCursor, parent: *Element, target: *Node, space: ?layout.RowSpace, owner: *Frame) f64 {
+        const style_manager = &owner._style_manager;
+        const OrderedItem = struct { node: *Node, order: i32 };
+        var list: std.ArrayList(OrderedItem) = .empty;
+        var next = parent.asNode().flatFirstChild(self.frame);
+        while (next) |s| : (next = s.flatNextSibling(self.frame)) {
+            const ord = if (s.is(Element)) |el| style_manager.flexOrder(el) else 0;
+            list.append(owner.local_arena, .{ .node = s, .order = ord }) catch {};
+        }
+        std.sort.insertion(OrderedItem, list.items, {}, struct {
+            fn less(_: void, a: OrderedItem, b: OrderedItem) bool {
+                return a.order < b.order;
+            }
+        }.less);
+        for (list.items) |entry| {
+            const s = entry.node;
+            if (s == target) break;
+            const sibling = s.is(Element) orelse {
+                if (self.text) |*t| {
+                    if (s.is(Node.CData.Text)) |data| {
+                        var lines: layout.ForcedLines = .whole(data.ownData());
+                        while (lines.next()) |segment| t.add(segment, owner);
+                    }
+                }
+                continue;
+            };
+            switch (style_manager.flowRole(sibling)) {
+                .none, .out_of_flow => continue,
+                else => {},
+            }
+            const width = layout.boxWidth(sibling, owner);
+            self.addTextItem();
+            if (space != null and space.?.auto != 0) {
+                self.autos += @floatFromInt(style_manager.autoMargins(sibling));
+            }
+            if (width == 0 and style_manager.widthSizing(sibling) == .contents) {
+                self.addItem(layout.contentsItemWidth(sibling, owner));
+            } else {
+                self.addItem(width + layout.inlineMargins(sibling, owner));
+            }
+        }
+        self.addTextItem();
+        const x = if (self.items > 0) self.x + self.gap.? else self.x;
+        const placed = space orelse return x;
+        var autos = self.autos;
+        if (placed.auto != 0) {
+            if (target.is(Element)) |el| {
+                const left = style_manager.margin(el, .left) == .auto and style_manager.takesMargins(el);
+                autos += @floatFromInt(@intFromBool(left));
+            }
+        }
+        return x + placed.lead + placed.between * self.items + placed.auto * autos;
     }
 
     // A row's next item, a gap after the one before it
