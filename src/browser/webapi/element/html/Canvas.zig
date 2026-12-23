@@ -134,12 +134,18 @@ fn toDataURL(self: *const Canvas, _: ?[]const u8, _: ?f64) []const u8 {
 }
 
 /// Same image as `toDataURL`, handed to `callback` as a Blob from a task.
-/// A canvas with no pixels calls back with null, per spec.
-pub fn toBlob(self: *const Canvas, callback: js.Function.Global, _: ?[]const u8, _: ?f64, exec: *Execution) !void {
+/// A canvas with no pixels (or requesting an unimplemented lossy encoder like
+/// `image/jpeg` when no raster pixels exist) calls back with null so callers
+/// fall back to the original source image instead of a 1x1 blank PNG.
+pub fn toBlob(self: *const Canvas, callback: js.Function.Global, mime_type: ?[]const u8, _: ?f64, exec: *Execution) !void {
+    const can_encode = self.hasBitmap() and (if (mime_type) |mt|
+        mt.len == 0 or std.ascii.eqlIgnoreCase(mt, "image/png")
+    else
+        true);
     const task = try exec._factory.create(ToBlobCallback{
         .exec = exec,
         // The spec checks the bitmap now, not when the task runs.
-        .has_bitmap = self.hasBitmap(),
+        .has_bitmap = can_encode,
         .callback = callback,
     });
     errdefer exec._factory.destroy(task);
