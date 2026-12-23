@@ -175,6 +175,8 @@ pub fn open(path: [:0]const u8) !Engine {
         \\ ) without rowid;
         \\ create unique index if not exists idb_index_unique
         \\   on idb_index_records(index_id, key) where is_unique = 1;
+        \\ create index if not exists idb_index_records_pk
+        \\   on idb_index_records(index_id, primary_key);
     , .{});
     return .{ .conn = conn };
 }
