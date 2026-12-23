@@ -495,6 +495,9 @@ fn getRequestPostData(cmd: *CDP.Command) !void {
 }
 
 pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail) !void {
+    if (msg.transfer.req.internal) {
+        return;
+    }
     // It's possible that the request failed because we aborted when the client
     // sent Target.closeTarget. In that case, the target's sessions are detached
     // already, and we can skip sending these messages to the client.
@@ -524,6 +527,9 @@ pub fn httpRequestFail(target: *CDP.Target, msg: *const Notification.RequestFail
 pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notification.RequestStart) !void {
     const transfer = msg.transfer;
     const req = &transfer.req;
+    if (req.internal) {
+        return;
+    }
     const frame_id = req.document_frame_id orelse req.frame_id;
     const frame = target.session.findFrameByFrameId(frame_id) orelse return;
 
@@ -557,6 +563,9 @@ pub fn httpRequestStart(arena: Allocator, target: *CDP.Target, msg: *const Notif
 pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const Notification.ResponseHeaderDone) !void {
     const transfer = msg.transfer;
     const req = &transfer.req;
+    if (req.internal) {
+        return;
+    }
 
     // We're missing a bunch of fields, but, for now, this seems like enough
     target.emit(.network, "Network.responseReceived", .{
@@ -571,6 +580,9 @@ pub fn httpResponseHeaderDone(arena: Allocator, target: *CDP.Target, msg: *const
 }
 
 pub fn httpRequestDone(target: *CDP.Target, msg: *const Notification.RequestDone) !void {
+    if (msg.transfer.req.internal) {
+        return;
+    }
     target.emit(.network, "Network.loadingFinished", .{
         .requestId = &id.toRequestId(msg.transfer),
         .timestamp = lp.datetime.floatTimestamp(.boot),
@@ -580,6 +592,9 @@ pub fn httpRequestDone(target: *CDP.Target, msg: *const Notification.RequestDone
 
 pub fn httpServedFromCache(target: *CDP.Target, msg: *const Notification.RequestServedFromCache) !void {
     const transfer = msg.transfer;
+    if (transfer.req.internal) {
+        return;
+    }
 
     target.emit(.network, "Network.requestServedFromCache", .{
         .requestId = &id.toRequestId(transfer),
