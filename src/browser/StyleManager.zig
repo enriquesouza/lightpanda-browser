@@ -5972,6 +5972,35 @@ pub fn evalMathExpr(self: *StyleManager, el: *Element, id: properties.Id, percen
     return Calc.eval(trimmed, self, el, percent_base);
 }
 
+fn containerQueryAxis(self: *StyleManager, el: *Element, comptime axis: enum { inline_size, block_size }) f64 {
+    const layout = @import("layout.zig");
+    const viewport = self.frame.page.getViewport();
+    const fallback: f64 = switch (axis) {
+        .inline_size => @floatFromInt(viewport.width),
+        .block_size => @floatFromInt(viewport.height),
+    };
+    const need_axes: ContainerQuery.Axes = switch (axis) {
+        .inline_size => .{ .width = true },
+        .block_size => .{ .height = true },
+    };
+    var current = el.asNode().flatTreeParentElement(self.frame);
+    while (current) |ancestor| : (current = ancestor.asNode().flatTreeParentElement(self.frame)) {
+        const kind = self.sizeContainment(ancestor);
+        if (kind.contains(need_axes) == false) continue;
+        if (self.querying.items.len != 0 and std.mem.findScalar(*Element, self.querying.items, ancestor) != null) {
+            return fallback;
+        }
+        const arena = self.arena.allocator();
+        self.querying.append(arena, ancestor) catch return fallback;
+        defer _ = self.querying.pop();
+        return switch (axis) {
+            .inline_size => layout.innerWidth(ancestor, self.frame),
+            .block_size => layout.queryHeight(ancestor, self.frame),
+        };
+    }
+    return fallback;
+}
+
 fn gridProps(self: *StyleManager, el: *Element) Grid.Computed {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{};
@@ -7268,7 +7297,7 @@ pub fn inMenuList(el: *Element) bool {
 }
 
 pub fn neverRendered(el: *Element) bool {
-    return el.getTag() == .noscript or inClosedDetails(el);
+    return el.getTag() == .noscript or inClosedDetails(el) or inMenuList(el);
 }
 
 /// Whether getComputedStyle reports none for an element neverRendered hides
@@ -8689,6 +8718,7 @@ pub const Length = packed struct(u36) {
     fn fromParsed(parsed: units.Parsed) Length {
         return switch (parsed.unit) {
             inline .vw, .vh, .vmin, .vmax, .em, .rem => |unit| .{ .value = @floatCast(parsed.value), .unit = @field(Unit, @tagName(unit)) },
+            .cqw, .cqh, .cqi, .cqb, .cqmin, .cqmax => .{ .unit = .expr },
             .percentage => .{ .value = @floatCast(parsed.value), .unit = .percent },
             else => .{
                 .value = @floatCast(parsed.value * (units.absoluteLengthFactor(parsed.unit) orelse return .{})),
@@ -9041,6 +9071,10 @@ pub const Calc = struct {
                         .vmax => n * Length.unitSize(.vmax, self.style_manager, self.el),
                         .em => n * Length.unitSize(.em, self.style_manager, self.el),
                         .rem => n * Length.unitSize(.rem, self.style_manager, self.el),
+                        .cqw, .cqi => n * self.style_manager.containerQueryAxis(self.el, .inline_size) / 100.0,
+                        .cqh, .cqb => n * self.style_manager.containerQueryAxis(self.el, .block_size) / 100.0,
+                        .cqmin => n * @min(self.style_manager.containerQueryAxis(self.el, .inline_size), self.style_manager.containerQueryAxis(self.el, .block_size)) / 100.0,
+                        .cqmax => n * @max(self.style_manager.containerQueryAxis(self.el, .inline_size), self.style_manager.containerQueryAxis(self.el, .block_size)) / 100.0,
                         else => n * (units.absoluteLengthFactor(unit) orelse return null),
                     };
                     return .{ .value = px };
@@ -9296,6 +9330,9 @@ pub const Calc = struct {
                         .vh => result.terms[@backingInt(Term.vh)] = n,
                         .em => result.terms[@backingInt(Term.em)] = n,
                         .rem => result.terms[@backingInt(Term.rem)] = n,
+                        .cqw, .cqh, .cqi, .cqb, .cqmin, .cqmax => {
+                            self.has_mixed_units = true;
+                        },
                         else => result.terms[0] = n * (units.absoluteLengthFactor(unit) orelse return null),
                     }
                 },

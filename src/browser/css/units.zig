@@ -43,6 +43,12 @@ pub const Unit = enum {
     vw,
     vmin,
     vmax,
+    cqw,
+    cqh,
+    cqi,
+    cqb,
+    cqmin,
+    cqmax,
     deg,
     rad,
     grad,
@@ -101,6 +107,12 @@ const suffixes = [_]struct { []const u8, Unit }{
     .{ "vw", .vw },
     .{ "vb", .vh },
     .{ "vi", .vw },
+    .{ "cqmin", .cqmin },
+    .{ "cqmax", .cqmax },
+    .{ "cqw", .cqw },
+    .{ "cqh", .cqh },
+    .{ "cqi", .cqi },
+    .{ "cqb", .cqb },
 };
 
 /// The unit a suffix names (`px`, `rem`, `%`...), any case.

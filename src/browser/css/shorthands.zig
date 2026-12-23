@@ -72,6 +72,12 @@ const table = [_]Shorthand{
     .{ .name = .outline, .longhands = &.{ .@"outline-width", .@"outline-style", .@"outline-color" } },
     .{ .name = .background, .longhands = &background_longhands },
     .{ .name = .@"background-position", .longhands = &.{ .@"background-position-x", .@"background-position-y" } },
+    .{ .name = .@"padding-inline", .longhands = &.{ .@"padding-left", .@"padding-right" } },
+    .{ .name = .@"padding-block", .longhands = &.{ .@"padding-top", .@"padding-bottom" } },
+    .{ .name = .@"margin-inline", .longhands = &.{ .@"margin-left", .@"margin-right" } },
+    .{ .name = .@"margin-block", .longhands = &.{ .@"margin-top", .@"margin-bottom" } },
+    .{ .name = .@"inset-inline", .longhands = &.{ .left, .right } },
+    .{ .name = .@"inset-block", .longhands = &.{ .top, .bottom } },
 };
 
 pub const max_covering = 2;
@@ -166,6 +172,12 @@ pub fn longhand(shorthand: Id, id: Id, value: []const u8) ?[]const u8 {
         .flex => flex(id, trimmed),
         .@"flex-flow" => flexFlow(id, trimmed),
         .gap => gap(id, trimmed),
+        .@"padding-inline" => logicalPair(id, .@"padding-left", .@"padding-right", trimmed),
+        .@"padding-block" => logicalPair(id, .@"padding-top", .@"padding-bottom", trimmed),
+        .@"margin-inline" => logicalPair(id, .@"margin-left", .@"margin-right", trimmed),
+        .@"margin-block" => logicalPair(id, .@"margin-top", .@"margin-bottom", trimmed),
+        .@"inset-inline" => logicalPair(id, .left, .right, trimmed),
+        .@"inset-block" => logicalPair(id, .top, .bottom, trimmed),
         .border, .@"border-top", .@"border-right", .@"border-bottom", .@"border-left" => border(id, trimmed, &border_styles),
         .outline => border(id, trimmed, &outline_styles),
         .background, .@"background-position" => unreachable,
@@ -423,6 +435,21 @@ fn gap(id: Id, value: []const u8) ?[]const u8 {
         .@"column-gap" => column.text,
         else => null,
     };
+}
+
+fn logicalPair(id: Id, start_id: Id, end_id: Id, value: []const u8) ?[]const u8 {
+    var it: grammar.Components = .init(value);
+    const start = it.next() orelse return null;
+    const end = it.next() orelse start;
+    if (it.next() != null) {
+        return null;
+    }
+    if (grammar.accepts(start_id, start.text, .standards) == false or grammar.accepts(end_id, end.text, .standards) == false) {
+        return null;
+    }
+    if (id == start_id) return start.text;
+    if (id == end_id) return end.text;
+    return null;
 }
 
 const line_styles = [_][]const u8{ "none", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset" };

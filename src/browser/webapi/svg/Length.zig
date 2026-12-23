@@ -338,7 +338,7 @@ fn fromShared(unit: units.Unit) ?Unit {
         .in => .in,
         .pt => .pt,
         .pc => .pc,
-        .rem, .vh, .vw, .vmin, .vmax, .deg, .rad, .grad, .turn => null,
+        .rem, .vh, .vw, .vmin, .vmax, .cqw, .cqh, .cqi, .cqb, .cqmin, .cqmax, .deg, .rad, .grad, .turn => null,
     };
 }
 

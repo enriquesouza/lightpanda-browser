@@ -201,32 +201,46 @@ pub const LineWrap = struct {
     }
 };
 
+// Proportional sans-serif fallback advance (in em) approximating Inter /
+// Helvetica / system-ui, so narrow glyphs ('.', 'i', 'l', 't', 'r', ' ') do
+// not over-inflate inline/flex layouts compared to real browsers.
+const ascii_advance: [128]f64 = blk: {
+    var t: [128]f64 = @splat(0.56);
+    t['\n'] = 0;
+    t['\r'] = 0;
+    t['\t'] = 1.32;
+    t[' '] = 0.28;
+    t[0x0b] = 0.28;
+    t[0x0c] = 0.28;
+    for (".,:;!|'ijl`") |c| t[c] = 0.26;
+    for ("frtI()[]{}-/\"\\") |c| t[c] = 0.35;
+    for ("cksvxyz*") |c| t[c] = 0.51;
+    for ("ABCDEFGHJKLNOPQRSTUVXYZ") |c| t[c] = 0.68;
+    for ("mwMW@%") |c| t[c] = 0.84;
+    break :blk t;
+};
+
 // width without decoding, for text that is all ASCII (most of it): the same
 // advances, added in the same order, so the same sum to the bit. Null when
 // some byte isn't ASCII.
 fn asciiWidth(text: []const u8, font_size: f64) ?f64 {
-    const glyph = font_size * 0.6;
-    const space = font_size * 0.33;
-    const tab = font_size * 1.32;
     var result: f64 = 0;
     for (text) |byte| {
-        result += switch (byte) {
-            0x80...0xff => return null,
-            '\n', '\r' => 0,
-            '\t' => tab,
-            else => if (std.ascii.isWhitespace(byte)) space else glyph,
-        };
+        if (byte >= 0x80) return null;
+        result += font_size * ascii_advance[byte];
     }
     return result;
 }
 
 fn advance(codepoint: u21, font_size: f64) f64 {
+    if (codepoint < 0x80) return font_size * ascii_advance[codepoint];
     if (isZeroWidth(codepoint)) return 0;
-    if (codepoint == '\n' or codepoint == '\r') return 0;
-    if (codepoint == '\t') return font_size * 1.32;
-    if (std.ascii.isWhitespace(@intCast(@min(codepoint, 0x7f)))) return font_size * 0.33;
     if (isWide(codepoint)) return font_size;
-    return font_size * 0.6;
+    // Narrow accented Latin (ì/í/î/ï/Ì/Í/Î/Ï)
+    if ((codepoint >= 0x00ec and codepoint <= 0x00ef) or (codepoint >= 0x00cc and codepoint <= 0x00cf)) {
+        return font_size * 0.28;
+    }
+    return font_size * 0.56;
 }
 
 fn isZeroWidth(codepoint: u21) bool {
@@ -257,7 +271,7 @@ fn isWide(codepoint: u21) bool {
 test "fallback metrics count utf-16 units and ignore combining marks" {
     try std.testing.expectEqual(@as(u32, 3), utf16Length("Aé界"));
     try std.testing.expectEqual(@as(u32, 2), utf16Length("🌍"));
-    try std.testing.expectApproxEqAbs(@as(f64, 16), width("A\u{0301}界", 10), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 16.8), width("A\u{0301}界", 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 10), try substringWidth("A界", 1, 1, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 10), try substringWidth("🌍", 0, 1, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 10), try substringWidth("🌍", 1, 1, 10), 0.0001);
@@ -268,7 +282,7 @@ test "fallback metrics count utf-16 units and ignore combining marks" {
 }
 
 test "LineWrap: collapses whitespace and breaks between words" {
-    // At 10px: a letter is 6px, a space 3.3px
+    // At 10px: 'a' is 5.6px, a space 2.8px
     var wrap: LineWrap = .{ .line_width = 60, .font_size = 10 };
     try std.testing.expectEqual(0, wrap.height());
 
@@ -291,7 +305,7 @@ test "LineWrap: collapses whitespace and breaks between words" {
 }
 
 test "layout: white-space modes" {
-    // At 10px: a letter is 6px, a space 3.3px
+    // At 10px: 'a','b','d' = 5.6px, 'c' = 5.1px, space = 2.8px
     const normal: WhiteSpace = .{};
     const nowrap: WhiteSpace = .{ .wrap = false };
     const pre: WhiteSpace = .{ .collapse = false, .newlines = true, .wrap = false };
@@ -300,13 +314,13 @@ test "layout: white-space modes" {
     // Spaces collapse to one and vanish at the line's edges
     var lines = layout("  ab \n\t cd  ", 10, 100, normal);
     try std.testing.expectEqual(1, lines.count);
-    try std.testing.expectApproxEqAbs(27.3, lines.width, 0.0001);
+    try std.testing.expectApproxEqAbs(24.7, lines.width, 0.0001);
 
     // Only spaces: no line at all, unless they're preserved
     try std.testing.expectEqual(Lines{}, layout("   ", 10, 100, normal));
     lines = layout("   ", 10, 100, pre);
     try std.testing.expectEqual(1, lines.count);
-    try std.testing.expectApproxEqAbs(9.9, lines.width, 0.0001);
+    try std.testing.expectApproxEqAbs(8.4, lines.width, 0.0001);
 
     // nbsp is a letter, not a collapsible space
     lines = layout("\u{a0}", 10, 100, normal);
@@ -316,19 +330,19 @@ test "layout: white-space modes" {
     // A word wider than the line overflows it
     lines = layout("abc", 10, 2, normal);
     try std.testing.expectEqual(1, lines.count);
-    try std.testing.expectApproxEqAbs(18, lines.width, 0.0001);
+    try std.testing.expectApproxEqAbs(16.3, lines.width, 0.0001);
 
     // Wraps between words: as wide as the widest line
     lines = layout("abc de", 10, 2, normal);
     try std.testing.expectEqual(2, lines.count);
-    try std.testing.expectApproxEqAbs(18, lines.width, 0.0001);
+    try std.testing.expectApproxEqAbs(16.3, lines.width, 0.0001);
     try std.testing.expectApproxEqAbs(24, lines.height(10), 0.0001);
     try std.testing.expectEqual(1, layout("abc de", 10, 2, nowrap).count);
 
     // Newlines break the line, but a trailing one doesn't add another
     try std.testing.expectEqual(3, layout("ab\n\ncd\n", 10, 100, pre).count);
     try std.testing.expectEqual(2, layout("ab  \n  cd", 10, 100, pre_line).count);
-    try std.testing.expectApproxEqAbs(12, layout("ab  \n  cd", 10, 100, pre_line).width, 0.0001);
+    try std.testing.expectApproxEqAbs(11.2, layout("ab  \n  cd", 10, 100, pre_line).width, 0.0001);
 
     // No font, no size
     try std.testing.expectEqual(0, layout("abc", 0, 100, normal).height(0));
