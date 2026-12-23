@@ -61,15 +61,15 @@ blocked: Counts(Loaded) = .{},
 resource_challenge: ?HttpClient.BotChallenge = null,
 // Globals that uncaught ReferenceErrors named. Most of what a page needs and
 // we lack shows up here first, before any call we could count: a page that
-// dies at `createImageBitmap()` never reaches getContext. Deduped and capped;
+// dies at `ImageDecoder()` never reaches getContext. Deduped and capped;
 // the names are whatever V8 put in the message, site bugs included.
 missing_globals: MissingGlobals = .{},
 
 // Missing globals that stand for a feature we already count, so the common
 // cases stay a one-field check. Only globals we don't register.
 const global_features = std.StaticStringMap(Unsupported).initComptime(.{
-    .{ "ImageBitmap", .canvas2d },
-    .{ "createImageBitmap", .canvas2d },
+    .{ "ImageBitmapRenderingContext", .canvas2d },
+    .{ "ImageDecoder", .canvas2d },
 });
 
 // A bit of a hack. Say we want to report that canvas was used, but some sites
@@ -254,7 +254,7 @@ test "PageStatus: missing globals from uncaught ReferenceErrors" {
 
     const json = try std.json.Stringify.valueAlloc(testing.allocator, status.missing_globals, .{});
     defer testing.allocator.free(json);
-    try testing.expectEqual("[\"createImageBitmap\",\"someUndefinedThing\",\"ImageBitmap\"]", json);
+    try testing.expectEqual("[\"ImageDecoder\",\"someUndefinedThing\",\"ImageBitmapRenderingContext\"]", json);
 }
 
 test "PageStatus: failed and blocked sub-resources" {

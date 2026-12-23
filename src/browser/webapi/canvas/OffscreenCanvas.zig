@@ -23,6 +23,8 @@ const Blob = @import("../Blob.zig");
 const EventTarget = @import("../EventTarget.zig");
 const WebGLRenderingContext = @import("WebGLRenderingContext.zig");
 const WebGL2RenderingContext = @import("WebGL2RenderingContext.zig");
+const webgl = @import("webgl.zig");
+const ImageBitmap = @import("ImageBitmap.zig");
 const Canvas = @import("../element/html/Canvas.zig");
 const OffscreenCanvasRenderingContext2D = @import("OffscreenCanvasRenderingContext2D.zig");
 
@@ -70,7 +72,7 @@ fn setHeight(self: *OffscreenCanvas, value: u32) void {
     self._height = value;
 }
 
-fn getContext(self: *OffscreenCanvas, context_type: []const u8, exec: *Execution) !?DrawingContext {
+fn getContext(self: *OffscreenCanvas, context_type: []const u8, options: ?js.Value, exec: *Execution) !?DrawingContext {
     if (self._cached) |cached| {
         const matches = switch (cached) {
             .@"2d" => std.mem.eql(u8, context_type, "2d"),
@@ -91,9 +93,10 @@ fn getContext(self: *OffscreenCanvas, context_type: []const u8, exec: *Execution
     if (exec.page.session.experimental_features.webgl == false) {
         return null;
     }
+    const attrs = try webgl.ContextAttributes.fromJs(options);
     self._cached = switch (version) {
-        .webgl1 => .{ .webgl = try exec._factory.create(WebGLRenderingContext{ ._canvas = .{ .offscreen = self } }) },
-        .webgl2 => .{ .webgl2 = try exec._factory.create(WebGL2RenderingContext{ ._canvas = .{ .offscreen = self } }) },
+        .webgl1 => .{ .webgl = try exec._factory.create(WebGLRenderingContext{ ._canvas = .{ .offscreen = self }, ._attrs = attrs }) },
+        .webgl2 => .{ .webgl2 = try exec._factory.create(WebGL2RenderingContext{ ._canvas = .{ .offscreen = self }, ._attrs = attrs }) },
     };
     switch (exec.js.global) {
         .frame => |frame| frame.window._timers.has_noop_webgl = true,
@@ -112,10 +115,12 @@ fn convertToBlob(self: *const OffscreenCanvas, exec: *Execution) !js.Promise {
     return exec.js.local.?.resolvePromise(blob);
 }
 
-/// Returns an ImageBitmap with the rendered content (stub).
-fn transferToImageBitmap(_: *OffscreenCanvas) ?void {
-    // ImageBitmap not implemented yet, return null
-    return null;
+/// Returns an ImageBitmap with the rendered content.
+fn transferToImageBitmap(self: *OffscreenCanvas, exec: *Execution) !*ImageBitmap {
+    if (self._width == 0 or self._height == 0) {
+        return error.InvalidStateError;
+    }
+    return ImageBitmap.init(self._width, self._height, exec);
 }
 
 pub const BlankPNG = struct {

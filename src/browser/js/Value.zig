@@ -575,6 +575,7 @@ const cloneable_types = .{
     @import("../webapi/File.zig"),
     @import("../webapi/FileList.zig"),
     @import("../webapi/ImageData.zig"),
+    @import("../webapi/canvas/ImageBitmap.zig"),
     @import("../webapi/DOMPointReadOnly.zig"),
     @import("../webapi/DOMPoint.zig"),
     @import("../webapi/DOMRectReadOnly.zig"),

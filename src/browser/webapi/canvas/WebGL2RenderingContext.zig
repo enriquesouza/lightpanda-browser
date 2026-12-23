@@ -28,6 +28,7 @@ const WebGL2RenderingContext = @This();
 
 _canvas: webgl.Owner,
 _enabled: webgl.Caps = webgl.default_caps,
+_attrs: webgl.ContextAttributes = .{},
 
 const M = webgl.Methods(WebGL2RenderingContext, .webgl2);
 

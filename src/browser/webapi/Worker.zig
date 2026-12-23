@@ -354,19 +354,19 @@ pub fn terminate(self: *Worker) void {
 
 // Posts a message from the frame to the worker.
 pub fn postMessage(self: *Worker, data: js.Value, transfer: ?js.Value, exec: *js.Execution) !void {
-    const ports = try MessagePort.transferList(transfer);
+    const transfer_list = try MessagePort.transferList(transfer);
     const worker_scope = self._worker_scope orelse {
         // Dropped, as for a terminated worker. It's still serialized, into the
         // caller's realm, so the transferred ports detach and bad data throws.
-        const cloned = try MessagePort.cloneMessage(data, ports, exec);
+        const cloned = try MessagePort.cloneMessage(data, transfer_list, exec);
         cloned.release();
         return;
     };
-    try worker_scope.receiveMessage(data, ports);
+    try worker_scope.receiveMessage(data, transfer_list);
 }
 
 // Called internally by DedicatedWorkerGlobalScope when it wants to post a message to us
-pub fn receiveMessage(self: *Worker, data: js.Value, transfer: []const *MessagePort) !void {
+pub fn receiveMessage(self: *Worker, data: js.Value, transfer: MessagePort.Transfer) !void {
     // The worker doesn't run past the frame that created it.
     const frame = self._frame.get() orelse return;
 

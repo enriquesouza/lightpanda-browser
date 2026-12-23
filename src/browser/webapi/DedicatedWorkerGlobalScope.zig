@@ -100,7 +100,7 @@ pub fn cancelAnimationFrame(self: *DedicatedWorkerGlobalScope, id: u32) void {
 }
 
 // Called internally by Worker when it wants to post a message to us
-pub fn receiveMessage(self: *DedicatedWorkerGlobalScope, data: js.Value, transfer: []const *MessagePort) !void {
+pub fn receiveMessage(self: *DedicatedWorkerGlobalScope, data: js.Value, transfer: MessagePort.Transfer) !void {
     // clones from where it currently is (the Worker's Page context) to our Context.
     // Done even when closed (per spec), so transferred ports still detach and
     // bad data still throws.

@@ -94,6 +94,12 @@ fn putImageData(_: *const OffscreenCanvasRenderingContext2D, _: *ImageData, _: f
     painted(exec);
 }
 
+// CanvasImageSource (HTMLImageElement, HTMLCanvasElement, ImageBitmap, ...) is
+// just taken as a js.Value for now since we don't use it, and that's much easier.
+fn drawImage(_: *const OffscreenCanvasRenderingContext2D, _: js.Value, _: f64, _: f64, _: ?f64, _: ?f64, _: ?f64, _: ?f64, _: ?f64, _: ?f64, exec: *const Execution) void {
+    painted(exec);
+}
+
 fn getImageData(
     _: *const OffscreenCanvasRenderingContext2D,
     _: i32, // sx
@@ -249,6 +255,7 @@ pub const JsApi = struct {
     pub const createImageData = bridge.function(OffscreenCanvasRenderingContext2D.createImageData, .{});
 
     pub const putImageData = bridge.function(OffscreenCanvasRenderingContext2D.putImageData, .{});
+    pub const drawImage = bridge.function(OffscreenCanvasRenderingContext2D.drawImage, .{});
     pub const getImageData = bridge.function(OffscreenCanvasRenderingContext2D.getImageData, .{});
     pub const save = bridge.function(OffscreenCanvasRenderingContext2D.save, .{ .noop = true });
     pub const restore = bridge.function(OffscreenCanvasRenderingContext2D.restore, .{ .noop = true });

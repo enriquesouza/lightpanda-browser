@@ -28,6 +28,7 @@ const WebGLRenderingContext = @This();
 
 _canvas: webgl.Owner,
 _enabled: webgl.Caps = webgl.default_caps,
+_attrs: webgl.ContextAttributes = .{},
 
 pub fn registerTypes() []const type {
     return &([_]type{WebGLRenderingContext} ++ webgl.object_types);

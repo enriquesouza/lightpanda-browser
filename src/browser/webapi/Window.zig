@@ -44,6 +44,7 @@ const EventTarget = @import("EventTarget.zig");
 const ErrorEvent = @import("event/ErrorEvent.zig");
 const MessageEvent = @import("event/MessageEvent.zig");
 const MessagePort = @import("MessagePort.zig");
+const ImageBitmap = @import("canvas/ImageBitmap.zig");
 const MediaQueryList = @import("css/MediaQueryList.zig");
 const idb = @import("storage/idb/idb.zig");
 const storage = @import("storage/storage.zig");
@@ -979,6 +980,10 @@ pub fn structuredClone(_: *const Window, value: js.Value) !js.Value {
     return value.structuredClone() catch error.TryCatchRethrow;
 }
 
+pub fn createImageBitmap(_: *const Window, source: js.Value, arg2: ?js.Value, arg3: ?js.Value, arg4: ?js.Value, arg5: ?js.Value, arg6: ?js.Value, exec: *Execution) !js.Promise {
+    return ImageBitmap.createFromJs(source, arg2, arg3, arg4, arg5, arg6, exec);
+}
+
 fn getFrame(self: *Window, idx: usize, frame: *Frame) ?Access {
     const child = self.childFrame(idx) orelse return null;
     return Access.init(frame.window, child);
@@ -1511,6 +1516,7 @@ pub const JsApi = struct {
     pub const atob = bridge.function(Window.atob, .{});
     pub const reportError = bridge.function(Window.reportError, .{});
     pub const structuredClone = bridge.function(Window.structuredClone, .{});
+    pub const createImageBitmap = bridge.function(Window.createImageBitmap, .{});
     pub const getComputedStyle = bridge.function(struct {
         fn wrap(win: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !js.NoIdentity(CSSStyleProperties) {
             // A new object per call, over the cached Zig instance.

@@ -48,6 +48,7 @@ const Fetch = @import("net/Fetch.zig");
 const idb = @import("storage/idb/idb.zig");
 const CacheStorage = @import("cache/CacheStorage.zig");
 const MessagePort = @import("MessagePort.zig");
+const ImageBitmap = @import("canvas/ImageBitmap.zig");
 const SharedWorkerGlobalScope = @import("SharedWorkerGlobalScope.zig");
 const ServiceWorkerGlobalScope = @import("ServiceWorkerGlobalScope.zig");
 const DedicatedWorkerGlobalScope = @import("DedicatedWorkerGlobalScope.zig");
@@ -335,6 +336,19 @@ pub fn structuredClone(_: *const WorkerGlobalScope, value: JS.Value) !JS.Value {
     return value.structuredClone();
 }
 
+pub fn createImageBitmap(
+    _: *const WorkerGlobalScope,
+    source: JS.Value,
+    arg2: ?JS.Value,
+    arg3: ?JS.Value,
+    arg4: ?JS.Value,
+    arg5: ?JS.Value,
+    arg6: ?JS.Value,
+    exec: *JS.Execution,
+) !JS.Promise {
+    return ImageBitmap.createFromJs(source, arg2, arg3, arg4, arg5, arg6, exec);
+}
+
 // See Window.unhandledPromiseRejection.
 pub fn unhandledPromiseRejection(self: *WorkerGlobalScope, no_handler: bool, promise: JS.Promise, reason: ?JS.Value) !bool {
     const event_name = if (no_handler) "unhandledrejection" else "rejectionhandled";
@@ -578,6 +592,7 @@ pub const JsApi = struct {
     pub const btoa = bridge.function(WorkerGlobalScope.btoa, .{});
     pub const atob = bridge.function(WorkerGlobalScope.atob, .{});
     pub const structuredClone = bridge.function(WorkerGlobalScope.structuredClone, .{});
+    pub const createImageBitmap = bridge.function(WorkerGlobalScope.createImageBitmap, .{});
     pub const reportError = bridge.function(WorkerGlobalScope.reportError, .{});
     pub const fetch = bridge.function(WorkerGlobalScope.fetch, .{});
     pub const importScripts = bridge.function(WorkerGlobalScope.importScripts, .{});

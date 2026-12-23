@@ -11,9 +11,9 @@
   <img src="/src/browser/tests/cdp/page_status.png">
   <canvas id="c" width="10" height="10"></canvas>
   <script>
+    document.createElement('canvas').getContext('webgl');
+    document.createElement('canvas').getContext('experimental-webgl');
     const c = document.getElementById('c');
-    c.getContext('webgl');
-    c.getContext('experimental-webgl');
     const ctx = c.getContext('2d');
     ctx.beginPath();
     ctx.rect(0, 0, 5, 5);

@@ -23,6 +23,7 @@ const js = @import("../js/js.zig");
 
 const EventTarget = @import("EventTarget.zig");
 const MessageEvent = @import("event/MessageEvent.zig");
+const ImageBitmap = @import("canvas/ImageBitmap.zig");
 
 const log = lp.log;
 const Execution = js.Execution;
@@ -72,9 +73,14 @@ pub fn entangle(port1: *MessagePort, port2: *MessagePort) void {
     port2._entangled_port = port1;
 }
 
+pub const Transfer = struct {
+    ports: []const *MessagePort = &.{},
+    bitmaps: []const *ImageBitmap = &.{},
+};
+
 pub fn postMessage(self: *MessagePort, message: js.Value, transfer: ?js.Value, exec: *Execution) !void {
-    const ports = try transferList(transfer);
-    if (std.mem.findScalar(*MessagePort, ports, self) != null) {
+    const transfer_list = try transferList(transfer);
+    if (std.mem.findScalar(*MessagePort, transfer_list.ports, self) != null) {
         return error.DataClone;
     }
 
@@ -86,7 +92,7 @@ pub fn postMessage(self: *MessagePort, message: js.Value, transfer: ?js.Value, e
     // delivered.
     var doomed = true;
     if (other) |o| {
-        doomed = o._closed or std.mem.findScalar(*MessagePort, ports, o) != null;
+        doomed = o._closed or std.mem.findScalar(*MessagePort, transfer_list.ports, o) != null;
     }
 
     // The clone is made directly into the receiving port's context, which may
@@ -98,7 +104,7 @@ pub fn postMessage(self: *MessagePort, message: js.Value, transfer: ?js.Value, e
         doomed = true;
         break :blk exec;
     };
-    const cloned = try cloneMessage(message, ports, target);
+    const cloned = try cloneMessage(message, transfer_list, target);
     if (doomed) {
         cloned.release();
         return;
@@ -148,9 +154,14 @@ pub const Message = struct {
 // spec) so an unserializable value throws a DataCloneError to the sender, and
 // the receiver gets an independent copy. Each port in `transfer` moves to
 // `target`; one nested in `message` comes out as its moved counterpart.
-pub fn cloneMessage(message: js.Value, transfer: []const *MessagePort, target: *Execution) !Message {
-    for (transfer, 0..) |port, i| {
-        if (port._detached or std.mem.findScalar(*MessagePort, transfer[0..i], port) != null) {
+pub fn cloneMessage(message: js.Value, transfer: Transfer, target: *Execution) !Message {
+    for (transfer.ports, 0..) |port, i| {
+        if (port._detached or std.mem.findScalar(*MessagePort, transfer.ports[0..i], port) != null) {
+            return error.DataClone;
+        }
+    }
+    for (transfer.bitmaps, 0..) |bitmap, i| {
+        if (bitmap._closed or std.mem.findScalar(*ImageBitmap, transfer.bitmaps[0..i], bitmap) != null) {
             return error.DataClone;
         }
     }
@@ -161,20 +172,23 @@ pub fn cloneMessage(message: js.Value, transfer: []const *MessagePort, target: *
         var try_catch: js.TryCatch = undefined;
         try_catch.init(message.local);
         defer try_catch.deinit();
-        break :blk message.serializeTransfer(transfer) catch return error.DataClone;
+        break :blk message.serializeTransfer(transfer.ports) catch return error.DataClone;
     };
     defer serialized.deinit();
 
     var ports: []*MessagePort = &.{};
     var ports_arena: ?*lp.Arena = null;
     errdefer if (ports_arena) |arena| arena.release();
-    if (transfer.len > 0) {
+    if (transfer.ports.len > 0) {
         const arena = try target.getArena("MessagePort.Message");
         ports_arena = arena;
-        ports = try arena.allocator().alloc(*MessagePort, transfer.len);
+        ports = try arena.allocator().alloc(*MessagePort, transfer.ports.len);
     }
-    for (transfer, ports) |port, *moved| {
+    for (transfer.ports, ports) |port, *moved| {
         moved.* = try port.transferTo(target);
+    }
+    for (transfer.bitmaps) |bitmap| {
+        bitmap.close();
     }
 
     const task = target.js.attribution.current();
@@ -194,12 +208,13 @@ pub fn cloneMessage(message: js.Value, transfer: []const *MessagePort, target: *
 }
 
 // The `transfer` argument of postMessage: a sequence of transferables, or a
-// StructuredSerializeOptions dictionary. Only MessagePorts move; an
-// ArrayBuffer is accepted but left attached (the clone copies it).
-pub fn transferList(arg: ?js.Value) ![]const *MessagePort {
-    const value = arg orelse return &.{};
+// StructuredSerializeOptions dictionary. MessagePorts move and ImageBitmaps
+// close after serialization; an ArrayBuffer is accepted but left attached
+// (the clone copies it).
+pub fn transferList(arg: ?js.Value) !Transfer {
+    const value = arg orelse return .{};
     if (value.isNullOrUndefined()) {
-        return &.{};
+        return .{};
     }
     if (value.isObject() == false) {
         return error.TypeError;
@@ -209,23 +224,40 @@ pub fn transferList(arg: ?js.Value) ![]const *MessagePort {
     const list = if (value.isArray()) value else blk: {
         const t = try value.toObject().get("transfer");
         if (t.isNullOrUndefined()) {
-            return &.{};
+            return .{};
         }
         break :blk t;
     };
 
     const items = try local.jsValueToZig([]const js.Value, list);
     const ports = try local.call_arena.alloc(*MessagePort, items.len);
-    var count: usize = 0;
+    const bitmaps = try local.call_arena.alloc(*ImageBitmap, items.len);
+    var port_count: usize = 0;
+    var bitmap_count: usize = 0;
     for (items) |item| {
         if (item.isArrayBuffer()) {
             continue;
         }
-        const port = if (item.isObject()) if (item.taggedOpaque()) |tao| tao.as(MessagePort) else null else null;
-        ports[count] = port orelse return error.DataClone;
-        count += 1;
+        if (item.isObject()) {
+            if (item.taggedOpaque()) |tao| {
+                if (tao.as(MessagePort)) |port| {
+                    ports[port_count] = port;
+                    port_count += 1;
+                    continue;
+                }
+                if (tao.as(ImageBitmap)) |bitmap| {
+                    bitmaps[bitmap_count] = bitmap;
+                    bitmap_count += 1;
+                    continue;
+                }
+            }
+        }
+        return error.DataClone;
     }
-    return ports[0..count];
+    return .{
+        .ports = ports[0..port_count],
+        .bitmaps = bitmaps[0..bitmap_count],
+    };
 }
 
 // Moves this port into `exec`: a fresh port there takes over the entanglement
@@ -288,7 +320,7 @@ fn moveMessage(message: Message, from: *Execution, to: *Execution) ?Message {
     from.js.localScope(&ls);
     defer ls.deinit();
 
-    var moved = cloneMessage(data.local(&ls.local), message.ports, to) catch |err| {
+    var moved = cloneMessage(data.local(&ls.local), .{ .ports = message.ports }, to) catch |err| {
         log.debug(.dom, "MessagePort transfer", .{ .err = err });
         return null;
     };

@@ -251,13 +251,14 @@ pub const ExperimentalFeatures = packed struct(u7) {
     serviceworker: bool = false,
     privatecache: bool = false,
     animation: bool = false,
-    webgl: bool = false,
+    webgl: bool = true,
     computedstyle: bool = false, // ignored, always on. Kept for backward compatibility.
     sharedbrowser: bool = false, // serve only
 };
 
-const DisabledFeatures = packed struct(u1) {
+const DisabledFeatures = packed struct(u2) {
     cors: bool = false,
+    webgl: bool = false,
 };
 
 /// Common CLI args.
@@ -617,6 +618,11 @@ pub fn init(allocator: Allocator, exec_name: []const u8, mode: Mode) !Config {
                 if (m.enable_external_stylesheets) {
                     // map deprecated property onto updated one
                     m.load_resources.stylesheet = true;
+                }
+            }
+            if (@hasField(@TypeOf(m.*), "disable_features")) {
+                if (m.disable_features.webgl) {
+                    m.experimental_features.webgl = false;
                 }
             }
             // The agent-facing modes read visibility, which is wrong without

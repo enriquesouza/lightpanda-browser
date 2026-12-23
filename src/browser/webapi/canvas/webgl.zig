@@ -101,16 +101,36 @@ pub const Value = union(enum) {
     bools: []const bool,
 };
 
-const ContextAttributes = struct {
+pub const ContextAttributes = struct {
     alpha: bool = true,
-    depth: bool = true,
-    stencil: bool = false,
     antialias: bool = true,
+    depth: bool = true,
+    desynchronized: bool = false,
+    failIfMajorPerformanceCaveat: bool = false,
+    powerPreference: []const u8 = "default",
     premultipliedAlpha: bool = true,
     preserveDrawingBuffer: bool = false,
-    powerPreference: []const u8 = "default",
-    failIfMajorPerformanceCaveat: bool = false,
-    desynchronized: bool = false,
+    stencil: bool = false,
+
+    pub fn normalize(self: *ContextAttributes) void {
+        self.powerPreference = if (std.mem.eql(u8, self.powerPreference, "high-performance"))
+            "high-performance"
+        else if (std.mem.eql(u8, self.powerPreference, "low-power"))
+            "low-power"
+        else
+            "default";
+    }
+
+    pub fn fromJs(options: ?js.Value) !ContextAttributes {
+        var attrs: ContextAttributes = .{};
+        if (options) |opt| {
+            if (!opt.isNullOrUndefined() and opt.isObject()) {
+                attrs = try opt.toZig(ContextAttributes);
+                attrs.normalize();
+            }
+        }
+        return attrs;
+    }
 };
 
 const ShaderPrecisionFormat = struct {
@@ -169,7 +189,6 @@ fn initial(pname: u32) ?Value {
     return switch (pname) {
         0x0D52, 0x0D53, 0x0D54, 0x0D55 => .{ .int = 8 }, // RED_BITS, GREEN_BITS, BLUE_BITS, ALPHA_BITS
         0x0D56 => .{ .int = 24 }, // DEPTH_BITS
-        0x0D57 => .{ .int = 0 }, // STENCIL_BITS: the stencil attribute is false
         0x0D50 => .{ .int = 4 }, // SUBPIXEL_BITS
         0x80A9 => .{ .int = 4 }, // SAMPLES
         0x80A8 => .{ .int = 1 }, // SAMPLE_BUFFERS
@@ -255,8 +274,8 @@ pub fn Methods(comptime Self: type, comptime version: Version) type {
 
         pub fn setColorSpace(_: *Self, _: []const u8) void {}
 
-        pub fn getContextAttributes(_: *const Self) ContextAttributes {
-            return .{};
+        pub fn getContextAttributes(self: *const Self) ContextAttributes {
+            return self._attrs;
         }
 
         pub fn getParameter(self: *const Self, pname: u32, exec: *const js.Execution) !Value {
@@ -265,6 +284,7 @@ pub fn Methods(comptime Self: type, comptime version: Version) type {
                 0x1F01, 0x9246 => return .{ .string = renderer }, // RENDERER, UNMASKED_RENDERER_WEBGL
                 0x1F02 => return .{ .string = gl_version },
                 0x8B8C => return .{ .string = glsl_version },
+                0x0D57 => return .{ .int = if (self._attrs.stencil) 8 else 0 }, // STENCIL_BITS
                 0x0D3A => return .{ .int32 = .{ .values = &.{ 16384, 16384 } } }, // MAX_VIEWPORT_DIMS
                 0x0BA2, 0x0C10 => { // VIEWPORT, SCISSOR_BOX
                     const box = try exec.local_arena.dupe(i32, &.{ 0, 0, @intCast(self._canvas.width()), @intCast(self._canvas.height()) });
@@ -472,7 +492,7 @@ test "WebApi: WebGL" {
 }
 
 test "WebApi: WebGL disabled" {
-    try testing.htmlRunner("canvas/webgl_disabled.html", .{});
+    try testing.htmlRunner("canvas/webgl_disabled.html", .{ .experimental_features = .{ .webgl = false } });
 }
 
 fn eval(frame: anytype, comptime T: type, src: []const u8) !T {
