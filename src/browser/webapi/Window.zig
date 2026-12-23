@@ -339,7 +339,13 @@ fn bucketForOrigin(self: *Window) ?*storage.Bucket {
 
 pub fn storageOf(self: *Window, kind: storage.Kind) ?*storage.Storage {
     const frame = self._frame.get() orelse return null;
-    const bucket = self.bucketForOrigin() orelse return null;
+    const session = frame._session;
+    const allocator = session.browser.app.allocator;
+    const shed = switch (kind) {
+        .local => &session.storage_shed,
+        .session => session.sessionStorageFor(frame) catch @panic("OOM"),
+    };
+    const bucket = shed.getOrPut(allocator, storage.areaKey(frame)) catch @panic("OOM");
     const map = switch (kind) {
         .local => &bucket.local,
         .session => &bucket.session,
