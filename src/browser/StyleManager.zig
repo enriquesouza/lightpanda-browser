@@ -12339,6 +12339,37 @@ pub fn cascadedValue(self: *StyleManager, allocator: Allocator, el: *Element, id
     return value;
 }
 
+/// The value `el`'s `pseudo` (`::before` or `::after`) declares for `id`, null
+/// when nothing does: the one that wins the cascade of every sheet, its var()
+/// substituted.
+pub fn cascadedPseudoValue(self: *StyleManager, allocator: Allocator, el: *Element, pseudo: Element.PseudoElement, id: properties.Id) ?[]const u8 {
+    if (pseudo != .before and pseudo != .after) {
+        return null;
+    }
+    if (properties.boxShorthand(id) != null or properties.axisShorthand(id) != null) {
+        return null;
+    }
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const declared = self.cascade.declaredForPseudo(el, pseudo, id, self) orelse return null;
+    if (properties.knownName(id) == null) {
+        if (Var.in(declared.value) == false) {
+            return declared.value;
+        }
+        var buf: Var.Buffer = undefined;
+        var out: Var.Out = .{ .buf = &buf, .separate = false };
+        if (self.expandVars(el, .empty, declared.value, &out, 0) == false) {
+            return "";
+        }
+        return allocator.dupe(u8, buf[0..out.len]) catch "";
+    }
+    const value = self.substituted(allocator, el, id, declared) orelse return null;
+    if (declared.base != 0 and id == .@"background-image") {
+        return image.computed(allocator, value, self.sheet_bases.items[declared.base - 1]);
+    }
+    return value;
+}
+
 fn substituted(self: *StyleManager, allocator: Allocator, el: *Element, id: properties.Id, declared: Cascade.Declared) ?[]const u8 {
     if (declared.shorthand == null and Var.in(declared.value) == false) {
         return declared.value;
@@ -12985,6 +13016,18 @@ pub fn textLineHeight(self: *StyleManager, element: *Element) f64 {
 pub fn cascadedFontSize(self: *StyleManager, allocator: Allocator, element: *Element) f64 {
     self.assertOwns(element);
     return self.computedFontSizeAt(CascadedFontSize{ .allocator = allocator }, element, 0);
+}
+
+/// The font-size getComputedStyle reports for `element`'s `pseudo` (`::before`
+/// or `::after`). Relative values resolve against `element`.
+pub fn cascadedPseudoFontSize(self: *StyleManager, allocator: Allocator, element: *Element, pseudo: Element.PseudoElement) f64 {
+    self.assertOwns(element);
+    if (self.cascadedPseudoValue(allocator, element, pseudo, .@"font-size")) |raw| {
+        if (self.parseFontSize(CascadedFontSize{ .allocator = allocator }, raw, element, 1)) |size| {
+            return size;
+        }
+    }
+    return self.cascadedFontSize(allocator, element);
 }
 
 // Where computedFontSizeAt reads what an element declares. Layout's walk is
