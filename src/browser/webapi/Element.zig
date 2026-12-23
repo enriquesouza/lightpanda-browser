@@ -2238,10 +2238,10 @@ pub const LineCursor = struct {
     }
 
     /// offsetOf, going on from the last read of this line when `node` is a
-    /// little further along it (see StyleManager.LineResume).
+    /// little further along it (see LayoutMemo.LineResume).
     pub fn resumed(parent: *Node, mode: Mode, node: *Node, owner: *Frame, frame: *Frame) f64 {
         const style_manager = &owner._style_manager;
-        if (style_manager.lineResume(parent)) |saved| {
+        if (style_manager.layout_memo.lineResume(parent)) |saved| {
             if (saved.mode == mode and saved.reaches(node, frame)) {
                 saved.frame = frame;
                 return saved.offsetOf(node, owner);
@@ -2249,7 +2249,7 @@ pub const LineCursor = struct {
         }
         var cursor: LineCursor = .init(parent, mode, frame);
         const x = cursor.offsetOf(node, owner);
-        style_manager.setLineResume(parent, &cursor);
+        style_manager.layout_memo.setLineResume(parent, &cursor);
         return x;
     }
 
@@ -2273,9 +2273,9 @@ pub const LineCursor = struct {
         const style_manager = &owner._style_manager;
         if (self.mode == .row) {
             if (self.text) |t| {
-                if (style_manager.flexWraps(t.parent)) {
+                if (style_manager.wrappingRow(t.parent)) |row| {
                     if (node.is(Element)) |el| {
-                        if (layout.wrappedLeft(el, t.parent, owner)) |x| {
+                        if (layout.wrappedLeft(el, row, owner)) |x| {
                             return x;
                         }
                     }
@@ -2288,7 +2288,8 @@ pub const LineCursor = struct {
             break :blk space;
         };
         if (self.mode == .row and self.gap == null) {
-            self.gap = if (self.text) |t| style_manager.gap(t.parent, .width) else 0;
+            // A display: contents parent's children are its box parent's items
+            self.gap = if (self.text) |t| style_manager.gap(style_manager.boxElement(t.parent) orelse t.parent, .width) else 0;
         }
         while (self.next) |s| : (self.next = s.flatNextSibling(self.frame)) {
             if (s == node) break;
