@@ -1186,7 +1186,7 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
                 try wba.signRequest(transfer, authority);
             }
 
-            if (self.serve_mode) {
+            if (self.serve_mode and !transfer.req.internal) {
                 transfer._notify_cdp = true;
                 transfer.notify(.http_request_start, &.{
                     .transfer = transfer,
@@ -2238,8 +2238,8 @@ fn processOneMessage(self: *Client, msg: http.Handles.MultiMessage, transfer: *T
 // already released) to CDP. True when CDP took it: the transfer is parked
 // until continueInterceptedResponse, fulfillIntercepted or abortParked.
 fn interceptResponse(self: *Client, transfer: *Transfer, pause: Transfer.ResponsePause) bool {
-    if (transfer.res.stream.started) {
-        // A stream (EventSource) has already delivered its header and data.
+    if (transfer.req.internal or transfer.res.stream.started) {
+        // Internal transfers (CORS preflight, robots.txt) and streams are never intercepted.
         return false;
     }
     transfer._response_pause = pause;
