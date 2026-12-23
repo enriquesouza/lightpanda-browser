@@ -8917,7 +8917,7 @@ pub const Calc = struct {
     const Packed = packed struct(u32) { px: f16, coefficient: f16 };
 
     pub fn isCalc(text: []const u8) bool {
-        inline for (.{ "calc(", "min(", "max(", "clamp(" }) |name| {
+        inline for (.{ "calc(", "min(", "max(", "clamp(", "env(" }) |name| {
             if (std.ascii.startsWithIgnoreCase(text, name)) return true;
         }
         return false;
@@ -8962,9 +8962,7 @@ pub const Calc = struct {
         depth: u8 = 0,
 
         fn calc(self: *EvalParser) ?EvalValue {
-            const first = self.nextToken() orelse return null;
-            if (first != .function) return null;
-            return self.function(first.function);
+            return self.sum();
         }
 
         fn function(self: *EvalParser, name: []const u8) ?EvalValue {
@@ -8972,7 +8970,25 @@ pub const Calc = struct {
             if (std.ascii.eqlIgnoreCase(name, "min")) return self.extreme(.min);
             if (std.ascii.eqlIgnoreCase(name, "max")) return self.extreme(.max);
             if (std.ascii.eqlIgnoreCase(name, "clamp")) return self.extreme(.clamp);
+            if (std.ascii.eqlIgnoreCase(name, "env")) return self.envValue();
             return null;
+        }
+
+        fn envValue(self: *EvalParser) ?EvalValue {
+            if (self.depth == 16) return null;
+            self.depth += 1;
+            defer self.depth -= 1;
+            const ident = self.nextToken() orelse return null;
+            if (ident != .ident) return null;
+            switch (self.nextToken() orelse return null) {
+                .close_parenthesis => return .{ .value = 0 },
+                .comma => {
+                    const fallback = self.sum() orelse return null;
+                    const close = self.nextToken() orelse return null;
+                    return if (close == .close_parenthesis) fallback else null;
+                },
+                else => return null,
+            }
         }
 
         fn extreme(self: *EvalParser, comptime kind: enum { min, max, clamp }) ?EvalValue {
@@ -9194,7 +9210,25 @@ pub const Calc = struct {
             if (std.ascii.eqlIgnoreCase(name, "min")) return self.extreme(.min);
             if (std.ascii.eqlIgnoreCase(name, "max")) return self.extreme(.max);
             if (std.ascii.eqlIgnoreCase(name, "clamp")) return self.extreme(.clamp);
+            if (std.ascii.eqlIgnoreCase(name, "env")) return self.envValue();
             return null;
+        }
+
+        fn envValue(self: *Parser) ?Calc {
+            if (self.depth == 16) return null;
+            self.depth += 1;
+            defer self.depth -= 1;
+            const ident = self.nextToken() orelse return null;
+            if (ident != .ident) return null;
+            switch (self.nextToken() orelse return null) {
+                .close_parenthesis => return .{},
+                .comma => {
+                    const fallback = self.sum() orelse return null;
+                    const close = self.nextToken() orelse return null;
+                    return if (close == .close_parenthesis) fallback else null;
+                },
+                else => return null,
+            }
         }
 
         // min(), max() and clamp(min, value, max) of values in one unit:
