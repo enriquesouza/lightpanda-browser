@@ -157,9 +157,15 @@ fn clearDataForOrigin(cmd: *CDP.Command) !void {
     }
     if (all or types.contains(.local_storage)) {
         if (session.storage_shed.get(origin)) |bucket| {
-            // Chrome's local_storage covers both.
+            // Chrome's local_storage covers both localStorage and sessionStorage.
             bucket.local.clear();
             bucket.session.clear();
+        }
+        var ss_it = session.session_storage.valueIterator();
+        while (ss_it.next()) |shed| {
+            if (shed.*.get(origin)) |bucket| {
+                bucket.session.clear();
+            }
         }
     }
     if (all or types.contains(.cache_storage)) {
