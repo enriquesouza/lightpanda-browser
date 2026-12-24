@@ -206,6 +206,22 @@ pub const Heartbeat = struct {
         self.touch();
         _ = self.wait_depth.fetchSub(1, .release);
     }
+
+    // A wait the same script goes on from, maybe to the next one: it doesn't
+    // prove it's alive. Returns what exitPause takes.
+    pub fn enterPause(self: *Heartbeat) u64 {
+        _ = self.wait_depth.fetchAdd(1, .release);
+        return lp.datetime.milliTimestamp(.boot);
+    }
+
+    // Only the time spent waiting doesn't count
+    pub fn exitPause(self: *Heartbeat, since: u64) void {
+        const last = self.last_activity.load(.acquire);
+        if (last != 0) {
+            self.last_activity.store(last + (lp.datetime.milliTimestamp(.boot) -| since), .release);
+        }
+        _ = self.wait_depth.fetchSub(1, .release);
+    }
 };
 
 const testing = @import("testing.zig");

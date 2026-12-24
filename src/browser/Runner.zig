@@ -538,7 +538,9 @@ fn firstConditionError(conditions: []const WaitCondition) !void {
     }
 }
 
-fn hasRunnablePage(session: *Session) bool {
+// Whether a tick runs the session's timers and V8's foreground tasks. Without
+// one, those that are due stay so, however often it ticks.
+pub fn hasRunnablePage(session: *Session) bool {
     for (session.pages.items) |page| {
         switch (page.frame._parse_state) {
             // An image or raw document has a JS context too: its timers and

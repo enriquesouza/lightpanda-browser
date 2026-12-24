@@ -700,6 +700,11 @@ pub fn activity(self: *const Client) Activity {
     };
 }
 
+/// Whether waiting on this client can end with a response, or a WebSocket's message
+pub fn hasConnections(self: *const Client) bool {
+    return self.http_active > 0 or self.ws_active > 0;
+}
+
 // How long http activity has held at 0 and at most 2, each 0 if it doesn't
 // now. WebSockets don't count: an open socket would never let a page go idle.
 pub fn idleMs(self: *Client) struct { u64, u64 } {
@@ -1798,8 +1803,20 @@ pub fn pollDialog(self: *Client, timeout_ms: u32) !DialogPollResult {
     const driver = self.currentDriver() orelse return .timeout;
 
     const wait_result = blk: {
-        self.watchdogHeartbeat().enterWait();
-        defer self.watchdogHeartbeat().exitWait();
+        // Looked at first, as this isn't a wait: a page that opens a dialog
+        // after the other while a teardown is queued never waits, and the
+        // watchdog has to see that it's stuck.
+        const queued = driver.inbox.popIfWait(allowDuringDialogWait, isSyncWaitInterrupt, 0);
+        if (queued != .timeout) {
+            break :blk queued;
+        }
+        // Nor is it one once the browser is to close: a page that keeps
+        // asking would hold that up forever.
+        if (driver.inbox.contains(isBrowserClose)) {
+            break :blk driver.inbox.popIfWait(allowDuringDialogWait, isSyncWaitInterrupt, timeout_ms);
+        }
+        const since = self.watchdogHeartbeat().enterPause();
+        defer self.watchdogHeartbeat().exitPause(since);
         break :blk driver.inbox.popIfWait(allowDuringDialogWait, isSyncWaitInterrupt, timeout_ms);
     };
 
@@ -1905,6 +1922,16 @@ fn allowDuringDialogWait(msg: *Inbox.Message) bool {
         .ping, .close, .disconnect, .quit, .link => true,
         .cdp => |c| std.mem.eql(u8, c.input.method, "Page.handleJavaScriptDialog"),
         .bidi, .bidi_http, .guest_gone => false,
+    };
+}
+
+// Any other command waits for the dialog to close too, but it says nothing of
+// the client, which may just be slow to answer.
+fn isBrowserClose(msg: *Inbox.Message) bool {
+    return switch (msg.payload) {
+        // a guest's is refused (CDP.guest_commands)
+        .cdp => |c| c.link.guest == false and std.mem.eql(u8, c.input.method, "Browser.close"),
+        else => false,
     };
 }
 

@@ -28,6 +28,7 @@ const HttpClient = @import("../../network/HttpClient.zig");
 
 const Frame = @import("../../browser/Frame.zig");
 const Browser = @import("../../browser/Browser.zig");
+const Runner = @import("../../browser/Runner.zig");
 const Session = @import("../../browser/Session.zig");
 const PermissionOverrides = @import("../../browser/PermissionOverrides.zig");
 const Geolocation = @import("../../browser/webapi/geolocation/Geolocation.zig");
@@ -686,17 +687,55 @@ pub fn tick(self: *CDP) !void {
         var runner = bc.session.runner(.{ .pump_peers = false });
         try runner.tickCDP(0);
     }
-    const wait_ms: u32 = if (self.dispatch_depth > 0 or self.tick_depth > 1)
-        0
-    else if (self.browser_contexts.items.len == 0)
-        200
-    else if (self.browser.foreground_task_posted.load(.acquire))
-        0
-    else blk: {
-        const next_ms = self.browser.msToNextTask() orelse 5;
-        break :blk @intCast(@min(next_ms, 5));
-    };
-    _ = try self.browser.http_client.tick(wait_ms);
+    // A response only ends its own client's wait, a command any client's
+    const client = &self.browser.http_client;
+    if (client.hasConnections() or self.loadingClient() == null) {
+        _ = try client.tick(self.msToWait());
+        return;
+    }
+    _ = try client.tick(0);
+    // It may not be loading anymore, or be gone: that ran commands
+    if (self.loadingClient()) |loading| {
+        _ = try loading.tick(self.msToWait());
+    }
+}
+
+// The first of the contexts' own clients that a response can come to
+fn loadingClient(self: *const CDP) ?*HttpClient {
+    for (self.browser_contexts.items) |bc| {
+        if (bc.active and bc.session.http_client.hasConnections()) {
+            return bc.session.http_client;
+        }
+    }
+    return null;
+}
+
+fn msToWait(self: *CDP) u32 {
+    if (self.dispatch_depth > 0 or self.tick_depth > 1) {
+        return 0;
+    }
+    if (self.browser_contexts.items.len == 0) {
+        return 200;
+    }
+    // This only polls one client: the others have their turn after
+    const max_ms = 5;
+    if (self.hasRunnablePage() == false) {
+        // Nothing would run the tasks that are due
+        return max_ms;
+    }
+    if (self.browser.foreground_task_posted.load(.acquire)) {
+        return 0;
+    }
+    return @intCast(@min(self.browser.msToNextTask() orelse max_ms, max_ms));
+}
+
+fn hasRunnablePage(self: *const CDP) bool {
+    for (self.browser_contexts.items) |bc| {
+        if (bc.active and Runner.hasRunnablePage(bc.session)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn pumpPeers(ctx: *anyopaque) anyerror!void {
@@ -1677,6 +1716,77 @@ test "cdp: disconnect latches so the worker keeps exiting" {
     // would never exit and Server.deinit() would spin on active_threads
     // (#2510). The latch keeps the terminal state sticky so the worker exits.
     try testing.expectError(error.ClientDisconnected, client.tick(0));
+}
+
+test "cdp: a tick waits when no page can run the tasks that are due" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const cdp = ctx.cdp();
+    const posted = &cdp.browser.foreground_task_posted;
+    defer posted.store(false, .release);
+
+    _ = try cdp.createBrowserContext();
+    posted.store(true, .release);
+    try testing.expectEqual(5, cdp.msToWait());
+
+    // Its page runs them
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    posted.store(true, .release);
+    try testing.expectEqual(0, cdp.msToWait());
+}
+
+test "cdp: a tick waits on the client that's loading" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const cdp = ctx.cdp();
+
+    _ = try cdp.createBrowserContext();
+    _ = try cdp.createBrowserContext();
+    try testing.expectEqual(null, cdp.loadingClient());
+
+    const loading = cdp.browser_contexts.items[1].session.http_client;
+    loading.http_active += 1;
+    defer loading.http_active -= 1;
+    try testing.expectEqual(loading, cdp.loadingClient());
+}
+
+test "cdp: a script that opens dialogs doesn't count as active" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const client = &ctx.cdp().browser.http_client;
+    const heartbeat = client.watchdogHeartbeat();
+    const last_activity = heartbeat.last_activity.load(.acquire);
+    defer heartbeat.last_activity.store(last_activity, .release);
+
+    // Only the wait itself is left out of what it ran for, whether or not a
+    // command is held up: the client may still answer the dialog.
+    const ran_since = lp.datetime.milliTimestamp(.boot) - 20_000;
+    for ([_]bool{ false, true }) |holds_command| {
+        if (holds_command) {
+            try ctx.queueMessage(.{ .id = 1, .method = "Browser.getVersion" });
+        }
+        heartbeat.last_activity.store(ran_since, .release);
+        for (0..3) |_| {
+            try testing.expectEqual(.timeout, try client.pollDialog(10));
+        }
+        const waited = heartbeat.last_activity.load(.acquire) - ran_since;
+        try testing.expect(waited >= 27 and waited < 10_000);
+        try testing.expectEqual(0, heartbeat.wait_depth.load(.acquire));
+    }
+
+    // Closing the browser waits for the script to end
+    heartbeat.last_activity.store(1, .release);
+    try ctx.queueMessage(.{ .id = 2, .method = "Browser.close" });
+    try testing.expectEqual(.timeout, try client.pollDialog(10));
+    try testing.expectEqual(1, heartbeat.last_activity.load(.acquire));
+
+    // Closing the page: the dialog doesn't even wait
+    try ctx.queueMessage(.{ .id = 3, .method = "Target.closeTarget", .params = .{ .targetId = "TID" } });
+    for (0..3) |_| {
+        try testing.expectEqual(.interrupted, try client.pollDialog(200));
+    }
+    try testing.expectEqual(1, heartbeat.last_activity.load(.acquire));
 }
 
 test "cdp: run sends a close frame on pending terminate" {
