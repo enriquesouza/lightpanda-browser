@@ -847,6 +847,7 @@ pub fn pointInFrame(from: *Frame, to: *Frame, x: f64, y: f64) Point {
 }
 
 pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32, click_count: i32, modifiers: Modifiers) !void {
+    frame.window._timers.onUserInput();
     const hit = try routeMouse(frame, x, y, .{
         .button = button,
         .buttons_down = frame.page.input_pointer.held | buttonsBitmask(button),
@@ -880,6 +881,9 @@ pub fn triggerMousePress(frame: *Frame, x: f64, y: f64, button: i32, click_count
 }
 
 pub fn triggerMouseMove(frame: *Frame, x: f64, y: f64, modifiers: Modifiers) !void {
+    if (frame.page.input_pointer.held != 0) {
+        frame.window._timers.onUserInput();
+    }
     const hit = try routeMouse(frame, x, y, .{
         .button = -1,
         .buttons_down = frame.page.input_pointer.held,
@@ -946,6 +950,7 @@ pub fn triggerMouseRelease(frame: *Frame, x: f64, y: f64, button: i32, click_cou
 }
 
 pub fn triggerMouseWheel(frame: *Frame, x: f64, y: f64, delta_x: f64, delta_y: f64, modifiers: Modifiers) !void {
+    frame.window._timers.onUserInput();
     const hit = try mouseHitTest(frame, x, y);
     const target = hit.target orelse blk: {
         // Over an iframe whose document takes nothing, the wheel goes nowhere.
@@ -1946,6 +1951,7 @@ fn followLink(frame: *Frame, target: *Node, element: *Element, href: []const u8,
 }
 
 pub fn triggerKeyDown(frame: *Frame, keydown: *KeyboardEvent, text: ?[]const u8) !bool {
+    frame.window._timers.onUserInput();
     const element = focusedElement(frame) orelse {
         keydown.asEvent().deinit(frame.page_group);
         return false;

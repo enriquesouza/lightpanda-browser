@@ -43,7 +43,7 @@
     \\          Defaults to 1048576 (1MB)
     \\  --cdp-max-message-size <INT>
     \\          Maximum allowed incoming websocket message size.
-    \\          Defaults to 1048576 (1MB)
+    \\          Defaults to 33554432 (32MB)
     \\  --cdp-max-pending-connections <INT>
     \\          Maximum pending connections in the accept queue.
     \\          Defaults to 128.

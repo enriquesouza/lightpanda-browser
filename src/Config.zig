@@ -483,7 +483,7 @@ pub const Commands = cli.Builder(.{
             .{ .name = "cdp_allow_timezone_override", .type = bool },
             .{ .name = "cdp_max_connections", .type = u16, .default = 16 },
             .{ .name = "cdp_max_pending_connections", .type = u16, .default = 128 },
-            .{ .name = "cdp_max_message_size", .type = u32, .default = 1024 * 1024 },
+            .{ .name = "cdp_max_message_size", .type = u32, .default = 32 * 1024 * 1024 },
             .{ .name = "cdp_max_http_message_size", .type = u32, .default = 1024 * 1024 },
             .{ .name = "http_session_timeout", .type = u32, .default = 60 },
             .{ .name = "remote_allow_origins", .type = []const u8, .multiple = true },

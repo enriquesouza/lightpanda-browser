@@ -12,6 +12,18 @@
 <div id=gt-areas style="display: grid; width: 600px; gap: 20px; grid-template-columns: 150px 1fr; grid-template-areas: 'nav main'">
   <div id=gt-areas-main style="grid-area: main">main</div><div id=gt-areas-nav style="grid-area: nav">nav</div>
 </div>
+<div id=gt-clamp style="--stage: clamp(200px, 50%, 360px); display: grid; width: 600px; grid-template-columns: minmax(0, 1fr) var(--stage)">
+  <div id=gt-clamp-a>a</div>
+</div>
+<div id=gt-calc style="display: grid; width: 600px; grid-template-columns: calc(25% + 50px) 1fr">
+  <div id=gt-calc-a>a</div><div id=gt-calc-b>b</div>
+</div>
+<div id=gt-mincap style="display: grid; width: 600px; grid-template-columns: minmax(0, clamp(100px, 30%, 200px)) 1fr">
+  <div id=gt-mincap-a>a</div><div id=gt-mincap-b>b</div>
+</div>
+<div id=gt-short style="display: grid; width: 600px; grid-template: auto / 1fr calc(50% - 100px)">
+  <div id=gt-short-a>a</div><div id=gt-short-b>b</div>
+</div>
 
 <script id="track_sizes">
 {
@@ -49,5 +61,21 @@
   testing.expectEqual(150, box('gt-areas-nav').width);
   testing.expectEqual(170, left('gt-areas-main'));
   testing.expectEqual(430, box('gt-areas-main').width);
+
+  // clamp() via custom property reserves the empty second track
+  testing.expectEqual(300, box('gt-clamp-a').width);
+
+  // calc() with mixed percentage and px
+  testing.expectEqual(200, box('gt-calc-a').width);
+  testing.expectEqual(400, box('gt-calc-b').width);
+  testing.expectEqual(200, left('gt-calc-b'));
+
+  // minmax(0, clamp(...)) caps the first column
+  testing.expectEqual(180, box('gt-mincap-a').width);
+  testing.expectEqual(420, box('gt-mincap-b').width);
+
+  // grid-template shorthand with calc() column
+  testing.expectEqual(400, box('gt-short-a').width);
+  testing.expectEqual(200, box('gt-short-b').width);
 }
 </script>

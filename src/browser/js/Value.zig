@@ -124,7 +124,7 @@ pub fn isFalse(self: Value) bool {
 /// `self instanceof T`, for a type the bridge registers
 pub fn instanceOf(self: Value, comptime T: type) bool {
     const local = self.local;
-    const class = v8.v8__FunctionTemplate__GetFunction(local.ctx.templates[T.JsApi.Meta.class_id], local.handle) orelse return false;
+    const class = v8.v8__FunctionTemplate__GetFunction(local.ctx.templates[comptime bridge.JsApiLookup.getId(T.JsApi)], local.handle) orelse return false;
     var out: v8.MaybeBool = undefined;
     v8.v8__Value__InstanceOf(self.handle, local.handle, @ptrCast(class), &out);
     return out.has_value and out.value;

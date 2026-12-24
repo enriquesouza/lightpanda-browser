@@ -1438,7 +1438,8 @@ const HitLevel = struct {
     // `element`'s left in document coordinates, as Element.horizontalPosition
     // computes it. `index` is its parent's level.
     fn leftOf(levels: []HitLevel, element: *Element, facts: StyleManager.HitFacts, index: u32, owner: *Frame, frame: *Frame) f64 {
-        var x = element.translateX(frame);
+        const translate_x = element.translateX(frame);
+        var x = translate_x;
         switch (facts.position) {
             .static, .sticky => {},
             .relative => x += layout.relativeShift(element, .horizontal, owner),
@@ -1467,51 +1468,58 @@ const HitLevel = struct {
             level.content_left = start;
             break :blk start;
         };
-        if (facts.contents == false and facts.position != .absolute and facts.position != .fixed) {
-            if (level.facts.grid) {
-                // StyleManager.gridOf: in one of its parent's columns
-                return x + layout.gridItemLeft(element, parent, owner) + leftOfLevel(levels, index, owner, frame);
-            }
-            if (level.facts.contents) {
-                if (owner._style_manager.gridOf(element)) |grid| {
-                    var gi = index;
-                    while (levels[gi].element != grid) : (gi = levels[gi].up) {
-                        if (gi == 0) {
-                            return x + layout.gridItemLeft(element, grid, owner) + grid.horizontalPosition(frame) + layout.contentStart(grid, .width, owner);
+        const parent_x = leftOfLevel(levels, index, owner, frame);
+        const doc_x = blk: {
+            if (facts.contents == false and facts.position != .absolute and facts.position != .fixed) {
+                if (level.facts.grid) {
+                    // StyleManager.gridOf: in one of its parent's columns
+                    break :blk x + layout.gridItemLeft(element, parent, owner) + parent_x;
+                }
+                if (level.facts.contents) {
+                    if (owner._style_manager.gridOf(element)) |grid| {
+                        var gi = index;
+                        while (levels[gi].element != grid) : (gi = levels[gi].up) {
+                            if (gi == 0) {
+                                break :blk x + layout.gridItemLeft(element, grid, owner) + grid.horizontalPosition(frame) + layout.contentStart(grid, .width, owner);
+                            }
                         }
+                        break :blk x + layout.gridItemLeft(element, grid, owner) + leftOfLevel(levels, gi, owner, frame);
                     }
-                    return x + layout.gridItemLeft(element, grid, owner) + leftOfLevel(levels, gi, owner, frame);
+                }
+            } else if (level.facts.grid and facts.contents) {
+                break :blk x + parent_x;
+            }
+            // Element.LineCursor.Mode.of, from what the walk already read
+            const line_mode: ?Element.LineCursor.Mode = switch (facts.position) {
+                .absolute, .fixed => .line,
+                .static, .sticky, .relative => if (level.row) .row else switch (facts.line) {
+                    .cell => .row,
+                    .block, .float => null,
+                    .line => .line,
+                },
+            };
+            if (line_mode == null and facts.line == .float) {
+                x += layout.floatLeft(element, parent, owner);
+            }
+            if (line_mode) |mode| {
+                if (level.cursor == null) {
+                    level.cursor = .init(parent.asNode(), mode, frame);
+                }
+                if (level.cursor.?.mode == mode) {
+                    x += level.cursor.?.offsetOf(element.asNode(), owner);
+                } else {
+                    // Siblings rarely differ (an out-of-flow box in a row): walk
+                    // the line again for this one
+                    var cursor: Element.LineCursor = .init(parent.asNode(), mode, frame);
+                    x += cursor.offsetOf(element.asNode(), owner);
                 }
             }
-        } else if (level.facts.grid and facts.contents) {
-            return x + leftOfLevel(levels, index, owner, frame);
-        }
-        // Element.LineCursor.Mode.of, from what the walk already read
-        const line_mode: ?Element.LineCursor.Mode = switch (facts.position) {
-            .absolute, .fixed => .line,
-            .static, .sticky, .relative => if (level.row) .row else switch (facts.line) {
-                .cell => .row,
-                .block, .float => null,
-                .line => .line,
-            },
+            break :blk x + parent_x;
         };
-        if (line_mode == null and facts.line == .float) {
-            x += layout.floatLeft(element, parent, owner);
+        if (facts.position == .sticky) {
+            return doc_x + layout.stickyShift(element, .horizontal, doc_x - translate_x, parent_x, parent, owner);
         }
-        if (line_mode) |mode| {
-            if (level.cursor == null) {
-                level.cursor = .init(parent.asNode(), mode, frame);
-            }
-            if (level.cursor.?.mode == mode) {
-                x += level.cursor.?.offsetOf(element.asNode(), owner);
-            } else {
-                // Siblings rarely differ (an out-of-flow box in a row): walk
-                // the line again for this one
-                var cursor: Element.LineCursor = .init(parent.asNode(), mode, frame);
-                x += cursor.offsetOf(element.asNode(), owner);
-            }
-        }
-        return x + leftOfLevel(levels, index, owner, frame);
+        return doc_x;
     }
 
     fn leftOfLevel(levels: []HitLevel, index: u32, owner: *Frame, frame: *Frame) f64 {

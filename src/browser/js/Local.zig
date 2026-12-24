@@ -1414,7 +1414,7 @@ fn wrapNoIdentity(self: *const Local, js_obj_handle: ?*const v8.Object, comptime
         if (js_obj_handle) |handle| {
             return handle;
         }
-        const template = v8.v8__FunctionTemplate__InstanceTemplate(self.ctx.templates[T.JsApi.Meta.class_id]).?;
+        const template = v8.v8__FunctionTemplate__InstanceTemplate(self.ctx.templates[comptime bridge.JsApiLookup.getId(T.JsApi)]).?;
         return v8.v8__ObjectTemplate__NewInstance(template, self.handle).?;
     }
     comptime {
@@ -1563,7 +1563,7 @@ noinline fn wrapNew(self: *const Local, js_obj_handle: ?*const v8.Object, resolv
 fn resolveT(comptime T: type, value: *T) Resolved {
     const Meta = T.JsApi.Meta;
     return .{
-        .class_id = if (@hasDecl(Meta, "wrap_as")) Meta.wrap_as.Meta.class_id else Meta.class_id,
+        .class_id = comptime bridge.JsApiLookup.getId(if (@hasDecl(Meta, "wrap_as")) Meta.wrap_as else T.JsApi),
         .tagged = .init(T, value),
         .finalizer = blk: {
             const FT = (comptime findFinalizerType(T)) orelse break :blk null;

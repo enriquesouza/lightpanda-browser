@@ -342,9 +342,13 @@ const Layer = struct {
         return self.state.matches(.Response, transfer.req.url, transfer.req.resource_type);
     }
 
-    fn postDataLimit(self: Layer) usize {
-        const target = self.target orelse return (network.BufferLimits{}).post_data;
-        return target.network_limits.post_data;
+    // Match Chromium's NetworkHandler::CreateRequestFromResourceRequest:
+    // Fetch.requestPaused / Fetch.authRequired always include the full
+    // postData and postDataEntries regardless of Network.enable's 64 KB
+    // maxPostDataSize default (Playwright reads multipart uploads exclusively
+    // from requestPaused.request.postDataEntries).
+    fn postDataLimit(_: Layer) usize {
+        return std.math.maxInt(usize);
     }
 };
 
@@ -2619,4 +2623,68 @@ test "cdp.Fetch: Fetch.enable with no session nests outside the page session's" 
     try ctx.expectSentResult(null, .{ .id = 3 });
     try expectProbeLoaded(bc, &probe);
     try testing.expectEqualSlices(u8, "SID-BF http://127.0.0.1:9582/xhr\nROOT http://127.0.0.1:9582/xhr\n", try pausedEvents(&ctx, testing.arena_allocator));
+}
+
+test "cdp.Fetch: requestPaused includes postDataEntries above Network maxPostDataSize" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-LARGE-POST", .session_id = "SID-LARGE-POST" });
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "Network.enable",
+        .params = .{ .maxPostDataSize = 16 },
+    });
+    try ctx.expectSentResult(null, .{ .id = 1 });
+    try enablePageFetch(&ctx, "Request");
+
+    const large_body = "multipart-upload-payload-exceeding-network-max-post-data-size-16-bytes";
+
+    var probe: ResponseStageProbe = .{};
+    defer probe.deinit();
+    const page = try bc.session.createPage();
+    try bc.session.http_client.request(.{
+        .frame_id = page.frame_id,
+        .loader_id = 7,
+        .method = .POST,
+        .url = "http://127.0.0.1:9582/xhr",
+        .body = large_body,
+        .origin = (try testing.firstTarget(bc)).security_origin,
+        .credentials_mode = .omit,
+        .request_mode = .no_cors,
+        .resource_type = .xhr,
+        .notification = bc.session.notification,
+        .ctx = &probe,
+        .header_callback = ResponseStageProbe.headerCallback,
+        .done_callback = ResponseStageProbe.doneCallback,
+        .error_callback = ResponseStageProbe.errorCallback,
+        .shutdown_callback = HttpClient.noopShutdown,
+    }, null);
+    try ResponseStageProbe.tickUntilPaused(bc, 1);
+
+    try ctx.expectSentEvent("Fetch.requestPaused", .{
+        .requestId = "INT-0000000001",
+    }, .{ .session_id = "SID-LARGE-POST" });
+
+    var saw_entries = false;
+    for (ctx.received.items) |message| {
+        const m = message.object.get("method") orelse continue;
+        if (!std.mem.eql(u8, m.string, "Fetch.requestPaused")) continue;
+        const req = message.object.get("params").?.object.get("request").?.object;
+        const entries = req.get("postDataEntries").?.array.items;
+        try testing.expectEqual(@as(usize, 1), entries.len);
+        const b64 = entries[0].object.get("bytes").?.string;
+        const decoded_len = try std.base64.standard.Decoder.calcSizeForSlice(b64);
+        try testing.expectEqual(large_body.len, decoded_len);
+        saw_entries = true;
+    }
+    try testing.expect(saw_entries);
+
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "Fetch.failRequest",
+        .sessionId = "SID-LARGE-POST",
+        .params = .{ .requestId = "INT-0000000001", .errorReason = "Aborted" },
+    });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try probe.tickUntilSettled(bc);
 }

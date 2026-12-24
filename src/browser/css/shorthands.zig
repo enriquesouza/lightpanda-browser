@@ -72,12 +72,21 @@ const table = [_]Shorthand{
     .{ .name = .outline, .longhands = &.{ .@"outline-width", .@"outline-style", .@"outline-color" } },
     .{ .name = .background, .longhands = &background_longhands },
     .{ .name = .@"background-position", .longhands = &.{ .@"background-position-x", .@"background-position-y" } },
+    .{ .name = .padding, .longhands = &.{ .@"padding-top", .@"padding-right", .@"padding-bottom", .@"padding-left" } },
     .{ .name = .@"padding-inline", .longhands = &.{ .@"padding-left", .@"padding-right" } },
     .{ .name = .@"padding-block", .longhands = &.{ .@"padding-top", .@"padding-bottom" } },
+    .{ .name = .margin, .longhands = &.{ .@"margin-top", .@"margin-right", .@"margin-bottom", .@"margin-left" } },
     .{ .name = .@"margin-inline", .longhands = &.{ .@"margin-left", .@"margin-right" } },
     .{ .name = .@"margin-block", .longhands = &.{ .@"margin-top", .@"margin-bottom" } },
+    .{ .name = .inset, .longhands = &.{ .top, .right, .bottom, .left } },
     .{ .name = .@"inset-inline", .longhands = &.{ .left, .right } },
     .{ .name = .@"inset-block", .longhands = &.{ .top, .bottom } },
+    .{ .name = .@"scroll-padding", .longhands = &.{ .@"scroll-padding-top", .@"scroll-padding-right", .@"scroll-padding-bottom", .@"scroll-padding-left" } },
+    .{ .name = .@"scroll-padding-block", .longhands = &.{ .@"scroll-padding-top", .@"scroll-padding-bottom" } },
+    .{ .name = .@"scroll-padding-inline", .longhands = &.{ .@"scroll-padding-left", .@"scroll-padding-right" } },
+    .{ .name = .@"scroll-margin", .longhands = &.{ .@"scroll-margin-top", .@"scroll-margin-right", .@"scroll-margin-bottom", .@"scroll-margin-left" } },
+    .{ .name = .@"scroll-margin-block", .longhands = &.{ .@"scroll-margin-top", .@"scroll-margin-bottom" } },
+    .{ .name = .@"scroll-margin-inline", .longhands = &.{ .@"scroll-margin-left", .@"scroll-margin-right" } },
 };
 
 pub const max_covering = 2;
@@ -172,12 +181,21 @@ pub fn longhand(shorthand: Id, id: Id, value: []const u8) ?[]const u8 {
         .flex => flex(id, trimmed),
         .@"flex-flow" => flexFlow(id, trimmed),
         .gap => gap(id, trimmed),
+        .padding => boxFour(id, .@"padding-top", .@"padding-right", .@"padding-bottom", .@"padding-left", trimmed),
         .@"padding-inline" => logicalPair(id, .@"padding-left", .@"padding-right", trimmed),
         .@"padding-block" => logicalPair(id, .@"padding-top", .@"padding-bottom", trimmed),
+        .margin => boxFour(id, .@"margin-top", .@"margin-right", .@"margin-bottom", .@"margin-left", trimmed),
         .@"margin-inline" => logicalPair(id, .@"margin-left", .@"margin-right", trimmed),
         .@"margin-block" => logicalPair(id, .@"margin-top", .@"margin-bottom", trimmed),
+        .inset => boxFour(id, .top, .right, .bottom, .left, trimmed),
         .@"inset-inline" => logicalPair(id, .left, .right, trimmed),
         .@"inset-block" => logicalPair(id, .top, .bottom, trimmed),
+        .@"scroll-padding" => boxFour(id, .@"scroll-padding-top", .@"scroll-padding-right", .@"scroll-padding-bottom", .@"scroll-padding-left", trimmed),
+        .@"scroll-padding-block" => logicalPair(id, .@"scroll-padding-top", .@"scroll-padding-bottom", trimmed),
+        .@"scroll-padding-inline" => logicalPair(id, .@"scroll-padding-left", .@"scroll-padding-right", trimmed),
+        .@"scroll-margin" => boxFour(id, .@"scroll-margin-top", .@"scroll-margin-right", .@"scroll-margin-bottom", .@"scroll-margin-left", trimmed),
+        .@"scroll-margin-block" => logicalPair(id, .@"scroll-margin-top", .@"scroll-margin-bottom", trimmed),
+        .@"scroll-margin-inline" => logicalPair(id, .@"scroll-margin-left", .@"scroll-margin-right", trimmed),
         .border, .@"border-top", .@"border-right", .@"border-bottom", .@"border-left" => border(id, trimmed, &border_styles),
         .outline => border(id, trimmed, &outline_styles),
         .background, .@"background-position" => unreachable,
@@ -449,6 +467,29 @@ fn logicalPair(id: Id, start_id: Id, end_id: Id, value: []const u8) ?[]const u8 
     }
     if (id == start_id) return start.text;
     if (id == end_id) return end.text;
+    return null;
+}
+
+fn boxFour(id: Id, top_id: Id, right_id: Id, bottom_id: Id, left_id: Id, value: []const u8) ?[]const u8 {
+    var it: grammar.Components = .init(value);
+    const t = it.next() orelse return null;
+    const r = it.next() orelse t;
+    const b = it.next() orelse t;
+    const l = it.next() orelse r;
+    if (it.next() != null) {
+        return null;
+    }
+    if (grammar.accepts(top_id, t.text, .standards) == false or
+        grammar.accepts(right_id, r.text, .standards) == false or
+        grammar.accepts(bottom_id, b.text, .standards) == false or
+        grammar.accepts(left_id, l.text, .standards) == false)
+    {
+        return null;
+    }
+    if (id == top_id) return t.text;
+    if (id == right_id) return r.text;
+    if (id == bottom_id) return b.text;
+    if (id == left_id) return l.text;
     return null;
 }
 
@@ -1131,4 +1172,20 @@ test "shorthands: background covering" {
     try testing.expectEqualSlices(Id, &.{.background}, covering(.@"background-position"));
     try testing.expect(overrides(.background, .@"background-position"));
     try testing.expect(overrides(.@"background-position", .background) == false);
+}
+
+test "shorthands: box four-side padding margin inset" {
+    const pad = "calc(16px + 8px) 0 calc(20px + 12px) clamp(24px, 4vw, 48px)";
+    try testing.expectEqualStrings("calc(16px + 8px)", longhand(.padding, .@"padding-top", pad).?);
+    try testing.expectEqualStrings("0", longhand(.padding, .@"padding-right", pad).?);
+    try testing.expectEqualStrings("calc(20px + 12px)", longhand(.padding, .@"padding-bottom", pad).?);
+    try testing.expectEqualStrings("clamp(24px, 4vw, 48px)", longhand(.padding, .@"padding-left", pad).?);
+    try testing.expectEqualSlices(Id, &.{ .padding, .@"padding-inline" }, covering(.@"padding-left"));
+    try testing.expectEqualSlices(Id, &.{ .padding, .@"padding-block" }, covering(.@"padding-top"));
+    try testing.expect(overrides(.padding, .@"padding-inline"));
+
+    try testing.expectEqualStrings("-40px", longhand(.margin, .@"margin-left", "0 -40px").?);
+    try testing.expectEqualStrings("auto", longhand(.margin, .@"margin-right", "12px auto 8px").?);
+    try testing.expectEqualStrings("0", longhand(.inset, .left, "0").?);
+    try testing.expectEqualStrings("10px", longhand(.inset, .bottom, "4px 8px 10px").?);
 }

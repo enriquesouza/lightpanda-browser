@@ -4969,6 +4969,13 @@ pub fn touchPanBlockedAxes(self: *StyleManager, el: *Element) Element.ScrollAxes
     return .{ .x = p.pan_x_blocked, .y = p.pan_y_blocked };
 }
 
+fn resolveDeclared(self: *StyleManager, el: *Element, length: Length, id: properties.Id) ?f64 {
+    if (length.unit == .expr) {
+        return self.evalMathExpr(el, id, null);
+    }
+    return length.resolve(self, el);
+}
+
 /// Own computed width or height in px, from inline style, a sheet rule or a
 /// presentational attribute. An auto width with an aspect ratio is the one
 /// the ratio gives a declared height. Null when undeclared or when it needs
@@ -4979,15 +4986,15 @@ pub fn declaredSize(self: *StyleManager, el: *Element, comptime axis: Element.Ax
     const allocator = self.arena.allocator();
     if (axis == .height) {
         const length = self.geometry.ownProp(allocator, el, "height", self.frame);
-        return @max(0, length.resolve(self, el) orelse return null);
+        return @max(0, self.resolveDeclared(el, length, .height) orelse return null);
     }
     const length, const ratio = self.geometry.ownPair(allocator, el, "width", "aspect_ratio", self.frame);
-    if (length.resolve(self, el)) |px| {
+    if (self.resolveDeclared(el, length, .width)) |px| {
         return @max(0, px);
     }
     if (length.unit == .auto and ratio.isNone() == false) {
         const geometry = self.geometryProps(el);
-        const height = @max(0, geometry.height.resolve(self, el) orelse return null);
+        const height = @max(0, self.resolveDeclared(el, geometry.height, .height) orelse return null);
         if (geometry.border_box == false or geometry.aspect_ratio_auto == false) {
             // Both sizes are of the box the ratio is
             return ratio.widthOf(height);
@@ -5331,7 +5338,13 @@ pub fn margin(self: *StyleManager, el: *Element, comptime side: Side) Margin {
     if (length.percentage()) |percent| {
         return .{ .length = percent };
     }
-    return .{ .length = .{ .fraction = 0, .px = length.resolve(self, el) orelse 0 } };
+    const margin_id: properties.Id = switch (side) {
+        .top => .@"margin-top",
+        .right => .@"margin-right",
+        .bottom => .@"margin-bottom",
+        .left => .@"margin-left",
+    };
+    return .{ .length = .{ .fraction = 0, .px = self.resolveDeclared(el, length, margin_id) orelse 0 } };
 }
 
 /// How many of el's left and right margins are auto: none on a box that
@@ -5365,13 +5378,66 @@ pub fn blockMargins(self: *StyleManager, el: *Element) [2]Percent {
         return none;
     }
     var result = none;
-    for ([_]Length{ top, bottom }, &result) |length, *side| {
+    const ids = [_]properties.Id{ .@"margin-top", .@"margin-bottom" };
+    for ([_]Length{ top, bottom }, ids, &result) |length, id, *side| {
         if (length.unit == .auto) {
             continue;
         }
-        side.* = length.percentage() orelse .{ .fraction = 0, .px = length.resolve(self, el) orelse 0 };
+        side.* = length.percentage() orelse .{ .fraction = 0, .px = self.resolveDeclared(el, length, id) orelse 0 };
     }
     return result;
+}
+
+/// Start and end `scroll-padding-*` offsets in px on `axis` for scroll
+/// container `el` (clamped >= 0; percentages resolved against `port_size`).
+pub fn scrollPadding(self: *StyleManager, el: *Element, comptime axis: Element.Axis, port_size: f64) [2]f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ 0, 0 };
+    const ids: [2]properties.Id = switch (axis) {
+        .height => .{ .@"scroll-padding-top", .@"scroll-padding-bottom" },
+        .width => .{ .@"scroll-padding-left", .@"scroll-padding-right" },
+    };
+    var out: [2]f64 = .{ 0, 0 };
+    for (ids, &out) |id, *slot| {
+        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "auto") or std.ascii.eqlIgnoreCase(trimmed, Var.invalid)) {
+            continue;
+        }
+        const length = Length.parseEdge(trimmed);
+        const px = if (length.unit == .expr)
+            Calc.eval(trimmed, self, el, port_size) orelse 0
+        else if (length.percentage()) |percent|
+            percent.of(port_size)
+        else
+            length.resolve(self, el) orelse 0;
+        slot.* = @max(0, px);
+    }
+    return out;
+}
+
+/// Start and end `scroll-margin-*` offsets in px on `axis` for target `el`.
+pub fn scrollMargin(self: *StyleManager, el: *Element, comptime axis: Element.Axis) [2]f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ 0, 0 };
+    const ids: [2]properties.Id = switch (axis) {
+        .height => .{ .@"scroll-margin-top", .@"scroll-margin-bottom" },
+        .width => .{ .@"scroll-margin-left", .@"scroll-margin-right" },
+    };
+    var out: [2]f64 = .{ 0, 0 };
+    for (ids, &out) |id, *slot| {
+        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, Var.invalid)) {
+            continue;
+        }
+        const length = Length.parseMargin(trimmed);
+        slot.* = if (length.unit == .expr)
+            Calc.eval(trimmed, self, el, null) orelse 0
+        else
+            length.resolve(self, el) orelse 0;
+    }
+    return out;
 }
 
 const SelfAlignment = enum(u3) {
@@ -5879,11 +5945,51 @@ fn areaColumns(self: *StyleManager, el: *Element, props: Grid.Computed) ?GridCol
 }
 
 pub const GridTrackKind = Grid.Declared.TrackKind;
+pub const GridTrackSource = Grid.Declared.TrackSource;
 
 /// A wrapping grid's column sizes as declared (see Grid.Declared.trackSizes): 0 when they
 /// aren't known.
 pub fn gridTrackSizes(self: *StyleManager, el: *Element) u128 {
     return self.gridProps(el).sizes;
+}
+
+/// Evaluates a CSS math or viewport/container-unit grid column track breadth
+/// (such as `clamp(...)`, `calc(...)`, `min(...)`, `max(...)`, `vw`, `cqi`,
+/// or the max of `minmax(..., <expr>)`) at zero-based column `track_index`.
+pub fn evalGridTrack(self: *StyleManager, el: *Element, track_index: u8, source: GridTrackSource, percent_base: f64) ?f64 {
+    const raw = self.cascadedGridColumns(self.frame.local_arena, el, source) orelse return null;
+    var cursor: u8 = 0;
+    const token = Grid.Declared.trackTokenAt(raw, track_index, &cursor) orelse return null;
+    const expr_token = if (std.ascii.startsWithIgnoreCase(token, "minmax(")) blk: {
+        const args = std.mem.trimEnd(u8, token["minmax(".len..], ")");
+        const comma = Grid.Declared.lastTopLevelComma(args) orelse return null;
+        break :blk std.mem.trim(u8, args[comma + 1 ..], &std.ascii.whitespace);
+    } else token;
+    const px = Calc.eval(expr_token, self, el, percent_base) orelse return null;
+    return @max(0, px);
+}
+
+fn cascadedGridColumns(self: *StyleManager, allocator: Allocator, el: *Element, source: GridTrackSource) ?[]const u8 {
+    switch (source) {
+        .grid_template_columns => {
+            const val = self.cascadedValue(allocator, el, .@"grid-template-columns") orelse return null;
+            const trimmed = std.mem.trim(u8, val, &std.ascii.whitespace);
+            if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "none") or std.ascii.eqlIgnoreCase(trimmed, Var.invalid)) {
+                return null;
+            }
+            return trimmed;
+        },
+        .grid_template, .grid => {
+            const id: properties.Id = if (source == .grid) .grid else .@"grid-template";
+            const val = self.cascadedValue(allocator, el, id) orelse return null;
+            const slash = std.mem.indexOfScalar(u8, val, '/') orelse return null;
+            const columns = std.mem.trim(u8, val[slash + 1 ..], &std.ascii.whitespace);
+            if (columns.len == 0 or Grid.Declared.hasKeyword(columns, "auto-flow")) {
+                return null;
+            }
+            return columns;
+        },
+    }
 }
 
 fn columnOf(item: Grid.Computed) GridColumn {
@@ -11299,7 +11405,8 @@ const Grid = struct {
                 // [rows / columns], or one side auto-flow: `auto-flow /
                 // columns` flows by row, `rows / auto-flow` by column
                 .grid, .@"grid-template" => {
-                    self.setColumns("none");
+                    const source: TrackSource = if (id == .grid) .grid else .grid_template;
+                    self.setColumns("none", source);
                     self.flow_column = false;
                     // "a b" 1fr "c d" auto / 200px 1fr: the strings are its areas
                     self.areas = areasOf(value[0 .. std.mem.indexOfScalar(u8, value, '/') orelse value.len]);
@@ -11308,10 +11415,10 @@ const Grid = struct {
                     if (hasKeyword(columns, "auto-flow")) {
                         self.flow_column = true;
                     } else {
-                        self.setColumns(columns);
+                        self.setColumns(columns, source);
                     }
                 },
-                .@"grid-template-columns" => self.setColumns(value),
+                .@"grid-template-columns" => self.setColumns(value, .grid_template_columns),
                 .@"grid-template-areas" => self.areas = areasOf(value),
                 .@"grid-auto-flow" => {
                     self.flow_column = hasKeyword(value, "column");
@@ -11357,26 +11464,26 @@ const Grid = struct {
             }
         }
 
-        fn setColumns(self: *Declared, value: []const u8) void {
+        fn setColumns(self: *Declared, value: []const u8, source: TrackSource) void {
             const count = trackCount(value);
             self.tracks = count.tracks;
             self.fill_px = count.fill_px;
-            self.sizes = trackSizes(value);
+            self.sizes = trackSizes(value, source);
         }
 
         // A track's size, in 16 bits: a kind (TrackKind) in the top 3, a value in the rest (px,
         // fr × 100, % × 10). Up to 8 tracks, the first in the lowest bits; 0 when they aren't
         // known (none, repeat(auto-fill), more than 8): the columns then share the width evenly.
-        fn trackSizes(value: []const u8) u128 {
+        fn trackSizes(value: []const u8, source: TrackSource) u128 {
             var out: u128 = 0;
             var n: u7 = 0;
-            if (appendSizes(value, &out, &n) == false) {
+            if (appendSizes(value, source, &out, &n) == false) {
                 return 0;
             }
             return out;
         }
 
-        fn appendSizes(value: []const u8, out: *u128, n: *u7) bool {
+        fn appendSizes(value: []const u8, source: TrackSource, out: *u128, n: *u7) bool {
             var i: usize = 0;
             while (i < value.len) {
                 if (std.ascii.isWhitespace(value[i])) {
@@ -11405,35 +11512,104 @@ const Grid = struct {
                     const comma = std.mem.indexOfScalar(u8, args, ',') orelse return false;
                     const times = std.fmt.parseInt(u8, std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), 10) catch return false;
                     for (0..times) |_| {
-                        if (appendSizes(args[comma + 1 ..], out, n) == false) return false;
+                        if (appendSizes(args[comma + 1 ..], source, out, n) == false) return false;
                     }
                     continue;
                 }
                 if (n.* >= 8) {
                     return false;
                 }
-                out.* |= @as(u128, trackSize(token)) << (@as(u7, n.*) * 16);
+                out.* |= @as(u128, trackSize(token, source)) << (@as(u7, n.*) * 16);
                 n.* += 1;
             }
             return true;
         }
 
-        pub const TrackKind = enum(u3) { none = 0, px = 1, fr = 2, percent = 3, auto = 4, min_content = 5, capped = 6 };
+        pub const TrackKind = enum(u3) { none = 0, px = 1, fr = 2, percent = 3, auto = 4, min_content = 5, capped = 6, expr = 7 };
+
+        pub const TrackSource = enum(u2) { grid_template_columns = 0, grid_template = 1, grid = 2 };
 
         fn encode(kind: TrackKind, value: f64) u16 {
             const v: u16 = @intFromFloat(std.math.clamp(@round(value), 0, 8191));
             return (@as(u16, @backingInt(kind)) << 13) | v;
         }
 
-        // One track: a length, a percentage, an fr, a keyword, or minmax() (its max: an fr or a
-        // keyword; a length caps a track that otherwise takes what's left, minmax(0, 948px))
-        fn trackSize(token: []const u8) u16 {
+        fn encodeExpr(source: TrackSource, is_capped: bool) u16 {
+            return (@as(u16, @backingInt(TrackKind.expr)) << 13) | (@as(u16, @backingInt(source)) << 1) | @intFromBool(is_capped);
+        }
+
+        fn lastTopLevelComma(args: []const u8) ?usize {
+            var depth: u32 = 0;
+            var last: ?usize = null;
+            for (args, 0..) |c, idx| {
+                switch (c) {
+                    '(' => depth += 1,
+                    ')' => depth -|= 1,
+                    ',' => if (depth == 0) {
+                        last = idx;
+                    },
+                    else => {},
+                }
+            }
+            return last;
+        }
+
+        fn trackTokenAt(value: []const u8, target: u8, cursor: *u8) ?[]const u8 {
+            var i: usize = 0;
+            while (i < value.len) {
+                if (std.ascii.isWhitespace(value[i])) {
+                    i += 1;
+                    continue;
+                }
+                if (value[i] == '[') {
+                    i = (std.mem.indexOfScalarPos(u8, value, i, ']') orelse return null) + 1;
+                    continue;
+                }
+                const start = i;
+                var depth: u32 = 0;
+                while (i < value.len) : (i += 1) {
+                    switch (value[i]) {
+                        '(' => depth += 1,
+                        ')' => depth -|= 1,
+                        else => if (depth == 0 and std.ascii.isWhitespace(value[i])) break,
+                    }
+                }
+                const token = value[start..i];
+                if (std.ascii.eqlIgnoreCase(token, "none")) {
+                    continue;
+                }
+                if (std.ascii.startsWithIgnoreCase(token, "repeat(")) {
+                    const args = std.mem.trimEnd(u8, token["repeat(".len..], ")");
+                    const comma = std.mem.indexOfScalar(u8, args, ',') orelse return null;
+                    const times = std.fmt.parseInt(u8, std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), 10) catch return null;
+                    for (0..times) |_| {
+                        if (trackTokenAt(args[comma + 1 ..], target, cursor)) |found| return found;
+                    }
+                    continue;
+                }
+                if (cursor.* == target) {
+                    return token;
+                }
+                cursor.* += 1;
+            }
+            return null;
+        }
+
+        // One track: a length, a percentage, an fr, a keyword, a math/viewport expression, or
+        // minmax() (its max: an fr or a keyword; a length or math expression caps a track that
+        // otherwise takes what's left, minmax(0, 948px))
+        fn trackSize(token: []const u8, source: TrackSource) u16 {
             if (std.ascii.startsWithIgnoreCase(token, "minmax(")) {
                 const args = std.mem.trimEnd(u8, token["minmax(".len..], ")");
-                const comma = std.mem.lastIndexOfScalar(u8, args, ',') orelse return encode(.auto, 0);
+                const comma = lastTopLevelComma(args) orelse return encode(.auto, 0);
                 const max = std.mem.trim(u8, args[comma + 1 ..], &std.ascii.whitespace);
-                const sized = trackSize(max);
-                return if (@as(TrackKind, @fromBackingInt(@intCast(sized >> 13))) == .px) (sized & 0x1fff) | (@as(u16, @backingInt(TrackKind.capped)) << 13) else sized;
+                const sized = trackSize(max, source);
+                const kind: TrackKind = @fromBackingInt(@intCast(sized >> 13));
+                return switch (kind) {
+                    .px => (sized & 0x1fff) | (@as(u16, @backingInt(TrackKind.capped)) << 13),
+                    .expr => encodeExpr(source, true),
+                    else => sized,
+                };
             }
             if (std.ascii.eqlIgnoreCase(token, "min-content")) {
                 return encode(.min_content, 0);
@@ -11446,10 +11622,14 @@ const Grid = struct {
                 const pct = std.fmt.parseFloat(f64, token[0 .. token.len - 1]) catch return encode(.auto, 0);
                 return encode(.percent, pct * 10);
             }
+            if (Calc.isCalc(token)) {
+                return encodeExpr(source, false);
+            }
             const parsed = units.parse(token) catch return encode(.auto, 0);
             const px = switch (parsed.unit) {
                 // em and rem as 16px, as media queries take them
                 .em, .rem => parsed.value * 16,
+                .vw, .vh, .vmin, .vmax, .cqw, .cqi, .cqh, .cqb, .cqmin, .cqmax => return encodeExpr(source, false),
                 else => parsed.value * (units.absoluteLengthFactor(parsed.unit) orelse return encode(.auto, 0)),
             };
             return encode(.px, px);

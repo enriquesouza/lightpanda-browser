@@ -1857,7 +1857,7 @@ pub fn getClientHeight(self: *Element, frame: *Frame) f64 {
     return self.clientAxis(frame, .height);
 }
 
-fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
+pub fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
@@ -2177,6 +2177,8 @@ pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) 
     const stop: ?*Node = if (ancestor) |a| a.asNode() else null;
 
     while (current != stop) {
+        var step_dx: f64 = 0;
+        var is_sticky = false;
         if (current.is(Element)) |el| {
             x += el.translateX(frame);
             // Placed against its containing block, not its line (see
@@ -2186,31 +2188,47 @@ pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) 
                 current = (anchor.base orelse return x).asNode();
                 continue;
             }
-            x += layout.relativeShift(el, .horizontal, owner) + layout.marginOn(el, .left, owner);
+            is_sticky = owner._style_manager.position(el) == .sticky;
+            if (!is_sticky) {
+                x += layout.relativeShift(el, .horizontal, owner);
+            }
+            step_dx += layout.marginOn(el, .left, owner);
         }
-        const parent = current.flatParent(frame) orelse return x;
+        const parent = current.flatParent(frame) orelse return x + step_dx;
         if (current.is(Element)) |el| {
             if (parent.is(Element)) |parent_el| {
-                x += layout.contentStart(parent_el, .width, owner);
+                step_dx += layout.contentStart(parent_el, .width, owner);
             }
             const alongside = owner._style_manager.alongside(el);
             if (alongside == .grid) {
-                x += layout.gridItemLeft(el, owner._style_manager.gridOf(el) orelse parent.as(Element), owner);
+                step_dx += layout.gridItemLeft(el, owner._style_manager.gridOf(el) orelse parent.as(Element), owner);
             } else if (alongside == .float) {
                 if (parent.is(Element)) |parent_el| {
-                    x += layout.floatLeft(el, parent_el, owner);
+                    step_dx += layout.floatLeft(el, parent_el, owner);
                 }
             } else if (LineCursor.Mode.from(alongside)) |mode| {
                 if (el == self) {
                     // Its own line is the one a caller reads child after
                     // child; an ancestor's would take the one slot from it
-                    x += LineCursor.resumed(parent, mode, current, owner, frame);
+                    step_dx += LineCursor.resumed(parent, mode, current, owner, frame);
                 } else {
                     var cursor: LineCursor = .init(parent, mode, frame);
-                    x += cursor.offsetOf(current, owner);
+                    step_dx += cursor.offsetOf(current, owner);
+                }
+            }
+            if (is_sticky) {
+                if (parent.is(Element)) |parent_el| {
+                    const parent_x = parent_el.horizontalPosition(frame);
+                    const flow_x = parent_x + step_dx;
+                    const sticky_dx = layout.stickyShift(el, .horizontal, flow_x, parent_x, parent_el, owner);
+                    if (ancestor == null) {
+                        return x + flow_x + sticky_dx;
+                    }
+                    step_dx += sticky_dx;
                 }
             }
         }
+        x += step_dx;
         current = parent;
     }
     return x;
@@ -2275,7 +2293,7 @@ pub const LineCursor = struct {
     /// little further along it (see LayoutMemo.LineResume).
     pub fn resumed(parent: *Node, mode: Mode, node: *Node, owner: *Frame, frame: *Frame) f64 {
         const style_manager = &owner._style_manager;
-        const ordered = mode == .row and if (parent.is(Element)) |p| style_manager.hasOrderedChildren(p) else false;
+        const ordered = mode == .row and if (parent.is(Element)) |p| style_manager.hasOrderedChildren(style_manager.boxElement(p) orelse p) else false;
         if (!ordered) {
             if (style_manager.layout_memo.lineResume(parent)) |saved| {
                 if (saved.mode == mode and saved.reaches(node, frame)) {
@@ -2332,8 +2350,10 @@ pub const LineCursor = struct {
         }
         if (self.mode == .row) {
             if (self.text) |t| {
-                if (style_manager.hasOrderedChildren(t.parent)) {
-                    return self.orderedRowOffsetOf(t.parent, node, space, owner);
+                const row = style_manager.boxElement(t.parent) orelse t.parent;
+                if (style_manager.hasOrderedChildren(row)) {
+                    const row_space = if (row == t.parent) space else layout.rowSpace(row, owner);
+                    return self.orderedRowOffsetOf(row, node, row_space, owner);
                 }
             }
         }
@@ -2415,16 +2435,49 @@ pub const LineCursor = struct {
         return self.x + if (self.text) |*t| t.widthBefore() else 0;
     }
 
+    const OrderedItem = struct { node: *Node, order: i32 };
+
+    fn collectOrderedRowItems(
+        parent: *Node,
+        style_manager: *StyleManager,
+        frame: *Frame,
+        arena: Allocator,
+        list: *std.ArrayList(OrderedItem),
+    ) void {
+        var next = parent.flatFirstChild(frame);
+        while (next) |s| : (next = s.flatNextSibling(frame)) {
+            if (s.is(Element)) |el| {
+                switch (style_manager.flowRole(el)) {
+                    .none, .out_of_flow => continue,
+                    else => {},
+                }
+                if (style_manager.flowsThrough(el)) {
+                    collectOrderedRowItems(el.asNode(), style_manager, frame, arena, list);
+                    continue;
+                }
+                list.append(arena, .{ .node = s, .order = style_manager.flexOrder(el) }) catch {};
+            } else {
+                list.append(arena, .{ .node = s, .order = 0 }) catch {};
+            }
+        }
+    }
+
     // Non-wrapping flex row with CSS `order` on one or more items.
     fn orderedRowOffsetOf(self: *LineCursor, parent: *Element, target: *Node, space: ?layout.RowSpace, owner: *Frame) f64 {
         const style_manager = &owner._style_manager;
-        const OrderedItem = struct { node: *Node, order: i32 };
-        var list: std.ArrayList(OrderedItem) = .empty;
-        var next = parent.asNode().flatFirstChild(self.frame);
-        while (next) |s| : (next = s.flatNextSibling(self.frame)) {
-            const ord = if (s.is(Element)) |el| style_manager.flexOrder(el) else 0;
-            list.append(owner.local_arena, .{ .node = s, .order = ord }) catch {};
+        if (target.is(Element)) |el| {
+            if (style_manager.flowsThrough(el)) {
+                return 0;
+            }
         }
+        self.x = 0;
+        self.items = 0;
+        self.autos = 0;
+        if (self.text) |*t| {
+            _ = t.end();
+        }
+        var list: std.ArrayList(OrderedItem) = .empty;
+        collectOrderedRowItems(parent.asNode(), style_manager, self.frame, owner.local_arena, &list);
         std.sort.insertion(OrderedItem, list.items, {}, struct {
             fn less(_: void, a: OrderedItem, b: OrderedItem) bool {
                 return a.order < b.order;
@@ -2635,13 +2688,39 @@ pub fn scrollIntoView(self: *Element, opts: ?ScrollIntoViewOpts, frame: *Frame) 
 
 // Scrolls what the element is in and then the window.
 fn reveal(self: *Element, block: ScrollAlign, inline_align: ScrollAlign, frame: *Frame) void {
-    if (self.revealInScrollContainers(block, inline_align, frame) == false) {
+    const owner = self.ownerFrame(frame) orelse return;
+    // CSSOM View §7 / Blink Element::ScrollIntoViewNoVisualUpdate:
+    // elements without a layout box (disconnected, display:none or ancestor
+    // display:none, or display:contents) do not scroll anything.
+    if (!self.asNode().isConnected() or !self.isVisible(owner) or !owner._style_manager.generatesBox(self)) {
         return;
     }
-    const window = frame.window;
-    const origin = self.shownOrigin(frame);
-    const left = inline_align.delta(origin.x, self.boxAxis(frame, .width), @floatFromInt(window.getScrollX()), @floatFromInt(window.getInnerWidth()));
-    const top = block.delta(origin.y, self.boxAxis(frame, .height), @floatFromInt(window.getScrollY()), @floatFromInt(window.getInnerHeight()));
+    if (self.revealInScrollContainers(block, inline_align, owner) == false) {
+        return;
+    }
+    const style_manager = &owner._style_manager;
+    const window = owner.window;
+    const origin = self.shownOrigin(owner);
+    const viewport_w: f64 = @floatFromInt(window.getInnerWidth());
+    const viewport_h: f64 = @floatFromInt(window.getInnerHeight());
+    const pad_x, const pad_y = if (owner.document.getDocumentElement()) |root| .{
+        style_manager.scrollPadding(root, .width, viewport_w),
+        style_manager.scrollPadding(root, .height, viewport_h),
+    } else .{ [2]f64{ 0, 0 }, [2]f64{ 0, 0 } };
+    const mar_x = style_manager.scrollMargin(self, .width);
+    const mar_y = style_manager.scrollMargin(self, .height);
+    const left = inline_align.delta(
+        origin.x - mar_x[0],
+        self.boxAxis(owner, .width) + mar_x[0] + mar_x[1],
+        @as(f64, @floatFromInt(window.getScrollX())) + pad_x[0],
+        @max(0, viewport_w - pad_x[0] - pad_x[1]),
+    );
+    const top = block.delta(
+        origin.y - mar_y[0],
+        self.boxAxis(owner, .height) + mar_y[0] + mar_y[1],
+        @as(f64, @floatFromInt(window.getScrollY())) + pad_y[0],
+        @max(0, viewport_h - pad_y[0] - pad_y[1]),
+    );
     window.scrollBy(.{ .opts = .{ .left = std.math.lossyCast(i32, left), .top = std.math.lossyCast(i32, top) } }, null) catch {};
 }
 
@@ -2651,6 +2730,8 @@ fn reveal(self: *Element, block: ScrollAlign, inline_align: ScrollAlign, frame: 
 fn revealInScrollContainers(self: *Element, block: ScrollAlign, inline_align: ScrollAlign, frame: *Frame) bool {
     const owner = self.ownerFrame(frame) orelse return false;
     const style_manager = &owner._style_manager;
+    const mar_x = style_manager.scrollMargin(self, .width);
+    const mar_y = style_manager.scrollMargin(self, .height);
     var el = self;
     // The boxes whose scroll moves it, as layout.scrollShift walks them
     while (true) {
@@ -2666,8 +2747,22 @@ fn revealInScrollContainers(self: *Element, block: ScrollAlign, inline_align: Sc
         // Read again after each scroll: the one below moved the element
         const target = self.shownOrigin(frame);
         const box = container.shownOrigin(frame);
-        const left = inline_align.delta(target.x, self.boxAxis(frame, .width), box.x, container.clientAxis(frame, .width));
-        const top = block.delta(target.y, self.boxAxis(frame, .height), box.y, container.clientAxis(frame, .height));
+        const client_w = container.clientAxis(frame, .width);
+        const client_h = container.clientAxis(frame, .height);
+        const pad_x = style_manager.scrollPadding(container, .width, client_w);
+        const pad_y = style_manager.scrollPadding(container, .height, client_h);
+        const left = inline_align.delta(
+            target.x - mar_x[0],
+            self.boxAxis(frame, .width) + mar_x[0] + mar_x[1],
+            box.x + pad_x[0],
+            @max(0, client_w - pad_x[0] - pad_x[1]),
+        );
+        const top = block.delta(
+            target.y - mar_y[0],
+            self.boxAxis(frame, .height) + mar_y[0] + mar_y[1],
+            box.y + pad_y[0],
+            @max(0, client_h - pad_y[0] - pad_y[1]),
+        );
         if (left != 0 or top != 0) {
             _ = container.writeScroll(.{ .by = .{
                 .left = if (left != 0) std.math.lossyCast(i32, left) else null,

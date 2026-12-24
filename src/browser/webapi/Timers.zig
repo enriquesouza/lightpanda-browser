@@ -58,6 +58,10 @@ const Timers = @This();
 _timer_id: u30 = 0,
 _repeating: u32 = 0, // # of repeating timers we have
 _callbacks: CallbackHashMap = .{},
+_raf_callbacks: RafCallbackHashMap = .{},
+_raf_pending: ?*RafBatch = null,
+_raf_throttled: ?*RafBatch = null,
+_raf_input_boost_until: u64 = 0,
 
 // We keep the depth of the timers (a setTimeout calling a setTimeout). When
 // the timer depth reaches CLAMP_NESTING, the minimum timeout is 4ms. This is
@@ -73,18 +77,25 @@ _in_animation_frame: bool = false,
 has_noop_webgl: bool = false,
 
 const Key = u32;
+const KeyContext = struct {
+    pub fn hash(_: @This(), key: Key) Key {
+        return std.hash.int(key);
+    }
+
+    pub fn eql(_: @This(), a: Key, b: Key) bool {
+        return std.meta.eql(a, b);
+    }
+};
 const CallbackHashMap = std.HashMapUnmanaged(
     Key,
     *ScheduleCallback,
-    struct {
-        pub fn hash(_: @This(), key: Key) Key {
-            return std.hash.int(key);
-        }
-
-        pub fn eql(_: @This(), a: Key, b: Key) bool {
-            return std.meta.eql(a, b);
-        }
-    },
+    KeyContext,
+    std.hash_map.default_max_load_percentage,
+);
+const RafCallbackHashMap = std.HashMapUnmanaged(
+    Key,
+    *RafEntry,
+    KeyContext,
     std.hash_map.default_max_load_percentage,
 );
 
@@ -114,8 +125,11 @@ pub fn schedule(
     delay_ms: u32,
     opts: ScheduleOpts,
 ) !u32 {
-    if (self._callbacks.count() >= MAX_CALLBACKS) {
+    if (self._callbacks.count() + self._raf_callbacks.count() >= MAX_CALLBACKS) {
         return error.TooManyTimeout;
+    }
+    if (opts.mode == .animation_frame and !opts.repeat and opts.params.len == 0) {
+        return self.scheduleAnimationFrame(exec, cb, delay_ms, opts);
     }
     if (opts.repeat and self._repeating >= MAX_REPEATING) {
         return error.TooManyTimeout;
@@ -187,18 +201,122 @@ pub fn schedule(
     return timer_id;
 }
 
+fn scheduleAnimationFrame(
+    self: *Timers,
+    exec: *js.Execution,
+    cb: js.Function.Global,
+    delay_ms: u32,
+    opts: ScheduleOpts,
+) !u32 {
+    const timer_id = self._timer_id +% 1;
+    self._timer_id = timer_id;
+
+    const nesting = @min(self._nesting_level + 1, BLOCKING_NESTING + 1);
+    const is_raf_loop = self._in_animation_frame;
+    const now_ms = lp.datetime.milliTimestamp(.boot);
+    const input_boosted = now_ms < self._raf_input_boost_until;
+    const throttled_raf = is_raf_loop and self.has_noop_webgl and nesting > CLAMP_NESTING and !input_boosted;
+    const delay = if (throttled_raf)
+        @max(delay_ms, NOOP_WEBGL_RAF_MS)
+    else if (nesting > CLAMP_NESTING and delay_ms < CLAMP_MS)
+        CLAMP_MS
+    else
+        delay_ms;
+    const cut = (nesting > BLOCKING_NESTING) or is_raf_loop;
+    const blocks_done = opts.blocks_done and nesting <= BLOCKING_NESTING and !throttled_raf;
+
+    const slot = if (throttled_raf) &self._raf_throttled else &self._raf_pending;
+    const batch = blk: {
+        if (slot.*) |existing| {
+            if ((!blocks_done or existing.blocks_done) and (cut or !existing.cut)) {
+                break :blk existing;
+            }
+        }
+        const arena = try exec.getArena("Timers.raf");
+        errdefer arena.release();
+
+        const created = try arena.create(RafBatch);
+        created.* = .{
+            .exec = exec,
+            .timers = self,
+            .arena = arena,
+            .name = opts.name,
+            .cut = cut,
+            .blocks_done = blocks_done,
+        };
+        try exec.js.scheduler.add(created, RafBatch.run, delay, .{
+            .name = opts.name,
+            .kind = .animation_frame,
+            .cut = cut,
+            .blocks_done = blocks_done,
+            .finalizer = RafBatch.cancelled,
+        });
+        slot.* = created;
+        break :blk created;
+    };
+
+    const gop = try self._raf_callbacks.getOrPut(exec.page_arena, timer_id);
+    if (gop.found_existing) {
+        return error.TooManyTimeout;
+    }
+    errdefer _ = self._raf_callbacks.remove(timer_id);
+
+    const entry = try batch.arena.create(RafEntry);
+    entry.* = .{
+        .timer_id = timer_id,
+        .nesting = nesting,
+        .cb = cb,
+        .name = opts.name,
+    };
+    try batch.entries.append(batch.arena.allocator(), entry);
+    gop.value_ptr.* = entry;
+    return timer_id;
+}
+
+// Called when real user input (mouse, pointer, wheel, touch, keyboard) is
+// dispatched to this frame. Keeps WebGL animation frames responsive during
+// interactive gestures (e.g. MapLibre dragPan / scrollZoom) without unthrottling
+// idle background render loops.
+pub fn onUserInput(self: *Timers) void {
+    self._raf_input_boost_until = lp.datetime.milliTimestamp(.boot) + 500;
+    const pending = self._raf_throttled orelse return;
+    self._raf_throttled = null;
+    if (pending.expedited or pending.executed) return;
+    pending.expedited = true;
+    pending.scheduled_count += 1;
+    pending.exec.js.scheduler.add(pending, RafBatch.run, 0, .{
+        .name = pending.name,
+        .kind = .animation_frame,
+        .cut = pending.cut,
+        .blocks_done = false,
+        .finalizer = RafBatch.cancelled,
+    }) catch {
+        pending.scheduled_count -= 1;
+        pending.expedited = false;
+    };
+}
+
 // The scheduler was reset, which finalized every pending callback.
 pub fn reset(self: *Timers) void {
     self._callbacks.clearRetainingCapacity();
+    self._raf_callbacks.clearRetainingCapacity();
+    self._raf_pending = null;
+    self._raf_throttled = null;
+    self._raf_input_boost_until = 0;
     self._repeating = 0;
 }
 
 pub fn clear(self: *Timers, id: u32) void {
-    var sc = self._callbacks.fetchRemove(id) orelse return;
-    if (sc.value.repeat_ms != null) {
-        self._repeating -= 1;
+    if (self._callbacks.fetchRemove(id)) |sc| {
+        if (sc.value.repeat_ms != null) {
+            self._repeating -= 1;
+        }
+        sc.value.removed = true;
+        return;
     }
-    sc.value.removed = true;
+    if (self._raf_callbacks.fetchRemove(id)) |entry| {
+        entry.value.removed = true;
+    }
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
@@ -339,6 +457,131 @@ const ScheduleCallback = struct {
         }
         defer self.deinit();
         _ = self.timers._callbacks.remove(self.timer_id);
+        return null;
+    }
+};
+
+const RafEntry = struct {
+    timer_id: u31,
+    nesting: u8,
+    cb: js.Function.Global,
+    name: []const u8,
+    removed: bool = false,
+};
+
+// All requestAnimationFrame callbacks queued before one animation frame run
+// back-to-back with a shared frame timestamp and per-callback microtask
+// checkpoints (HTML §8.1.7.3), before yielding to timers or CDP.
+const RafBatch = struct {
+    exec: *js.Execution,
+    timers: *Timers,
+    arena: *lp.Arena,
+    name: []const u8,
+    cut: bool,
+    blocks_done: bool,
+    expedited: bool = false,
+    executed: bool = false,
+    callbacks_released: bool = false,
+    scheduled_count: u8 = 1,
+    entries: std.ArrayListUnmanaged(*RafEntry) = .empty,
+
+    fn cancelled(ptr: *anyopaque) void {
+        var self: *RafBatch = @ptrCast(@alignCast(ptr));
+        self.releaseOne();
+    }
+
+    fn releaseOne(self: *RafBatch) void {
+        self.scheduled_count -= 1;
+        if (self.scheduled_count == 0) {
+            self.deinit();
+        }
+    }
+
+    fn releaseCallbacks(self: *RafBatch) void {
+        if (self.callbacks_released) return;
+        self.callbacks_released = true;
+        for (self.entries.items) |entry| {
+            entry.cb.release();
+        }
+    }
+
+    fn deinit(self: *RafBatch) void {
+        self.releaseCallbacks();
+        self.arena.release();
+    }
+
+    fn invoke(self: *RafBatch, local: *const js.Local, entry: *const RafEntry, now: f64) void {
+        var try_catch: js.TryCatch = undefined;
+        try_catch.init(local);
+        defer try_catch.deinit();
+
+        local.toLocal(entry.cb).callRethrow(void, .{now}) catch |err| {
+            if (err == error.JsException or err == error.TryCatchRethrow) {
+                if (try_catch.thrown()) |thrown| {
+                    self.exec.reportException(thrown) catch |report_err| {
+                        log.debug(.js, "RAF report error", .{ .name = entry.name, .err = report_err });
+                    };
+                    return;
+                }
+            }
+            self.exec.page.recordJsError(err);
+            log.debug(.js, "RAF", .{ .name = entry.name, .err = err });
+        };
+    }
+
+    fn run(ptr: *anyopaque) !?u32 {
+        const self: *RafBatch = @ptrCast(@alignCast(ptr));
+        defer self.releaseOne();
+        if (self.executed) {
+            return null;
+        }
+        self.executed = true;
+
+        const timers = self.timers;
+        if (timers._raf_pending == self) timers._raf_pending = null;
+        if (timers._raf_throttled == self) timers._raf_throttled = null;
+        defer self.releaseCallbacks();
+
+        var has_live = false;
+        for (self.entries.items) |entry| {
+            if (!entry.removed) {
+                has_live = true;
+                break;
+            }
+        }
+        if (!has_live) {
+            return null;
+        }
+
+        var ls: js.Local.Scope = undefined;
+        self.exec.js.localScope(&ls);
+        defer ls.deinit();
+
+        const now = switch (self.exec.js.global) {
+            .frame => |frame| frame.window._performance.now(),
+            .worker => |worker| worker._performance.now(),
+        };
+
+        const prev_nesting = timers._nesting_level;
+        defer timers._nesting_level = prev_nesting;
+
+        const was_in_animation_frame = timers._in_animation_frame;
+        timers._in_animation_frame = true;
+        defer timers._in_animation_frame = was_in_animation_frame;
+
+        const resets = self.exec.js.scheduler.resets;
+        for (self.entries.items) |entry| {
+            if (self.exec.js.scheduler.resets != resets) {
+                break;
+            }
+            if (entry.removed) {
+                continue;
+            }
+            _ = timers._raf_callbacks.remove(entry.timer_id);
+            timers._nesting_level = entry.nesting;
+            self.invoke(&ls.local, entry, now);
+            ls.local.runMicrotasks();
+        }
         return null;
     }
 };

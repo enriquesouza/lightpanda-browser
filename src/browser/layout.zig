@@ -1357,11 +1357,15 @@ fn wrappedLineHeight(self: *Element, row: *Element, owner: *Frame) ?f64 {
 /// parent: the ones between are display: contents.
 pub fn wrappedLeft(el: *Element, row: *Element, owner: *Frame) ?f64 {
     const style_manager = &owner._style_manager;
+    if (style_manager.flowsThrough(el)) {
+        // A display: contents child has no box; its children are placed
+        // directly from the row (including when WrapWalk flattens ordered items).
+        return 0;
+    }
     const item = walkWrapped(el, row, true, owner) orelse return null;
     const s = item.step;
     if (s.item == false) {
-        // A display: contents child's children are placed from the row
-        return if (style_manager.flowsThrough(el)) 0 else null;
+        return null;
     }
     const line = item.line;
     const free = @max(0, item.available - line.width);
@@ -1880,6 +1884,11 @@ pub fn boxTop(self: *Element, owner: *Frame) f64 {
             continue;
         }
         const parent = el.asNode().flatTreeParentElement(owner) orelse return top;
+        if (owner._style_manager.position(el) == .sticky) {
+            const parent_top = boxTop(parent, owner);
+            const flow_top = parent_top + boxOffset(el, parent, owner);
+            return top + flow_top + stickyShift(el, .vertical, flow_top, parent_top, parent, owner);
+        }
         top += boxOffset(el, parent, owner) + relativeShift(el, .vertical, owner);
         el = parent;
     }
@@ -1907,19 +1916,24 @@ pub fn boxTopFrom(self: *Element, parent: ?*Element, parent_top: f64, owner: *Fr
         return boxTop(base, owner) + anchor.offset + shift;
     }
     const p = parent orelse return shift;
-    return parent_top + boxOffset(self, p, owner) + relativeShift(self, .vertical, owner) + shift;
+    const flow_top = parent_top + boxOffset(self, p, owner);
+    const pos_shift = if (owner._style_manager.position(self) == .sticky)
+        stickyShift(self, .vertical, flow_top, parent_top, p, owner)
+    else
+        relativeShift(self, .vertical, owner);
+    return flow_top + pos_shift + shift;
 }
 
 /// boxTopFrom, for a walk that already read the box's position: one in the
 /// flow has no anchor and no shift to look for.
 pub fn boxTopAt(self: *Element, position: StyleManager.Position, parent: ?*Element, parent_top: f64, owner: *Frame) f64 {
     switch (position) {
-        .static, .sticky => {
+        .static => {
             const shift = translateShift(self, .vertical, owner);
             const p = parent orelse return shift;
             return parent_top + boxOffset(self, p, owner) + shift;
         },
-        .relative, .absolute, .fixed => return boxTopFrom(self, parent, parent_top, owner),
+        .relative, .sticky, .absolute, .fixed => return boxTopFrom(self, parent, parent_top, owner),
     }
 }
 
@@ -2209,7 +2223,14 @@ fn originStep(el: *Element, self: *Element, owner: *Frame, frame: *Frame) Origin
     const style_manager = &owner._style_manager;
     var delta: Origin = .{};
     switch (style_manager.position(el)) {
-        .static, .sticky => {},
+        .static => {},
+        .sticky => return .{
+            .delta = .{
+                .origin = .{ .x = el.horizontalPosition(frame), .y = boxTop(el, owner) },
+                .moved = .{ .x = el.translateX(frame), .y = translateShift(el, .vertical, owner) },
+            },
+            .up = null,
+        },
         .relative => {
             delta.x = relativeShift(el, .horizontal, owner);
             delta.y = relativeShift(el, .vertical, owner);
@@ -2392,6 +2413,95 @@ pub fn relativeShift(el: *Element, comptime axis: Axis, owner: *Frame) f64 {
         return -e;
     }
     return 0;
+}
+
+/// How far a `position: sticky` box clamps within its containing block against
+/// its nearest scroll container (or viewport), matching CSS Positioned Layout 3 §3.7.
+pub fn stickyShift(
+    el: *Element,
+    comptime axis: Axis,
+    flow_pos: f64,
+    parent_pos: f64,
+    parent: *Element,
+    owner: *Frame,
+) f64 {
+    const style_manager = &owner._style_manager;
+    if (style_manager.position(el) != .sticky) {
+        return 0;
+    }
+    const start, const end = switch (axis) {
+        .vertical => style_manager.insets(el, .top, .bottom),
+        .horizontal => style_manager.insets(el, .left, .right),
+    };
+    if (start == null and end == null) {
+        return 0;
+    }
+
+    // Nearest non-root scroll container ancestor, or null for the viewport.
+    var scroller: ?*Element = null;
+    var walk = el.asNode().flatTreeParentElement(owner);
+    while (walk) |anc| : (walk = anc.asNode().flatTreeParentElement(owner)) {
+        if (anc.isRootContainer()) break;
+        if (style_manager.isScrollContainer(anc) and style_manager.generatesBox(anc)) {
+            scroller = anc;
+            break;
+        }
+    }
+
+    const elem_axis: Element.Axis = if (axis == .vertical) .height else .width;
+    const port_start: f64, const port_size: f64 = if (scroller) |sc| blk: {
+        const sc_scroll = ownScroll(sc, owner);
+        const sc_pos = if (axis == .vertical) boxTop(sc, owner) + sc_scroll.y else sc.horizontalPosition(owner) + sc_scroll.x;
+        break :blk .{ sc_pos, sc.clientAxis(owner, elem_axis) };
+    } else blk: {
+        const win = owner.window;
+        break :blk .{
+            @floatFromInt(if (axis == .vertical) win.getScrollY() else win.getScrollX()),
+            @floatFromInt(if (axis == .vertical) win.getInnerHeight() else win.getInnerWidth()),
+        };
+    };
+
+    const start_px: ?f64 = if (start) |s| switch (s) {
+        .px => |px| px,
+        .percent => |pct| pct.of(port_size),
+    } else null;
+    const end_px: ?f64 = if (end) |e| switch (e) {
+        .px => |px| px,
+        .percent => |pct| pct.of(port_size),
+    } else null;
+
+    var cb = parent;
+    while (style_manager.hasDisplayContents(cb)) {
+        cb = cb.asNode().flatTreeParentElement(owner) orelse break;
+    }
+    const cb_pos = if (cb == parent)
+        parent_pos
+    else if (axis == .vertical)
+        boxTop(cb, owner)
+    else
+        cb.horizontalPosition(owner);
+    const cb_start = cb_pos + contentStart(cb, elem_axis, owner);
+    const cb_inner = if (axis == .vertical) innerHeight(cb, owner) else innerWidth(cb, owner);
+    const cb_end = cb_start + @max(0.0, cb_inner);
+    const el_size = boxSize(el, axis, owner);
+
+    var shift: f64 = 0;
+    if (end_px) |e| {
+        const delta = (port_start + port_size - e) - (flow_pos + el_size);
+        if (delta < 0) {
+            const min_delta = @min(0.0, cb_start - flow_pos);
+            shift = @max(delta, min_delta);
+        }
+    }
+    if (start_px) |s| {
+        const delta = (port_start + s) - (flow_pos + shift);
+        if (delta > 0) {
+            const max_pos = @max(cb_start, cb_end - el_size);
+            const max_delta = @max(0.0, max_pos - flow_pos);
+            shift = @min(shift + delta, max_delta);
+        }
+    }
+    return shift;
 }
 
 // A relatively positioned box's inset in px.
@@ -4255,6 +4365,21 @@ fn gridWidths(grid: *Element, tracks: u32, gap: f64, owner: *Frame) ?GridWidths 
             .percent => inner * values[i] / 1000,
             .auto, .min_content => gridColumnContent(grid, @intCast(i), tracks, kinds[i] == .min_content, owner),
             .fr, .capped => 0,
+            .expr => blk: {
+                const bits: u16 = @intFromFloat(values[i]);
+                const is_capped = (bits & 1) != 0;
+                const source: StyleManager.GridTrackSource = @fromBackingInt(@intCast(@as(u2, @truncate(bits >> 1))));
+                if (style_manager.evalGridTrack(grid, @intCast(i), source, inner)) |px| {
+                    if (is_capped) {
+                        kinds[i] = .capped;
+                        values[i] = px;
+                        break :blk 0;
+                    }
+                    break :blk px;
+                }
+                kinds[i] = .auto;
+                break :blk gridColumnContent(grid, @intCast(i), tracks, false, owner);
+            },
         };
         fixed += out.width[i];
     }
