@@ -57,6 +57,9 @@ origin_memo: ?OriginMemo = null,
 // What came into a grid layout.Flow lays out, or was restyled there, since
 // the last read (see settleGrids)
 unsettled: std.ArrayList(*Node) = .empty,
+// What came into an unordered flex/grid container, or was restyled there,
+// whose `order` is only known once styles are settled (see settleGrids)
+unsettled_ordered: std.ArrayList(*Node) = .empty,
 
 // Where GridLayout put an item across its grid, from setCacheColumn: apart
 // from the entries, since few boxes have one
@@ -293,7 +296,7 @@ pub fn live(self: *LayoutMemo) bool {
 fn fresh(self: *LayoutMemo) bool {
     const sm = self.styleManager();
     sm.rebuildIfDirty() catch return false;
-    if (self.unsettled.items.len != 0) {
+    if (self.unsettled.items.len != 0 or self.unsettled_ordered.items.len != 0) {
         self.settleGrids();
     }
     const version = sm.layoutVersion();
@@ -307,16 +310,20 @@ fn fresh(self: *LayoutMemo) bool {
     return true;
 }
 
-// Whether what came into a simple grid places it (see Entry.Marks.grid) is
-// only known now, with its styles: a tree change doesn't cascade. All that
-// layout.Flow cached of that grid is then wrong.
+// Whether what came into a simple grid places it (see Entry.Marks.grid), or
+// what came into an unordered flex/grid container carries a non-zero `order`,
+// is only known now, with its styles: a tree change doesn't cascade.
 noinline fn settleGrids(self: *LayoutMemo) void {
     const sm = self.styleManager();
     var nodes = self.unsettled;
     self.unsettled = .empty;
+    var ordered = self.unsettled_ordered;
+    self.unsettled_ordered = .empty;
     defer {
         nodes.clearRetainingCapacity();
         self.unsettled = nodes;
+        ordered.clearRetainingCapacity();
+        self.unsettled_ordered = ordered;
     }
     if (self.version != sm.layoutVersion()) {
         // stale: all of it goes
@@ -324,6 +331,12 @@ noinline fn settleGrids(self: *LayoutMemo) void {
     }
     for (nodes.items) |node| {
         if (sm.placesGrid(node)) {
+            sm.bumpLayout();
+            return;
+        }
+    }
+    for (ordered.items) |node| {
+        if (sm.ordersParent(node)) {
             sm.bumpLayout();
             return;
         }
@@ -1130,14 +1143,16 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
                         self.unsettled.append(sm.arena.allocator(), node) catch return false;
                     }
                 }
-                const was_ordered = entry.marks.ordered_children == .some;
-                if (entry.marks.ordered_children != .unknown) {
+                if (entry.marks.ordered_children == .some) {
                     entry.marks.ordered_children = .unknown;
-                }
-                if (was_ordered or sm.hasOrderedChildren(el)) {
                     // An ordered flex/grid item can land before earlier DOM siblings
                     from = 0;
                     first = el.asNode().flatFirstChild(sm.frame);
+                } else if (entry.marks.ordered_children == .none) {
+                    if (changed) |node| {
+                        entry.marks.ordered_children = .unknown;
+                        self.unsettled_ordered.append(sm.arena.allocator(), node) catch return false;
+                    }
                 }
             }
             if (from) |i| {

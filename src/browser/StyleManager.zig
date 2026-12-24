@@ -6309,6 +6309,22 @@ fn scanOrderedChildren(self: *StyleManager, parent: *Element) bool {
     return false;
 }
 
+/// Whether `node` (or an element it flows through via `display: contents`)
+/// carries a non-zero CSS `order` inside a flex or grid box parent.
+pub fn ordersParent(self: *StyleManager, node: *Node) bool {
+    const parent = node.flatTreeParentElement(self.frame) orelse return false;
+    const container = self.boxElement(parent) orelse return false;
+    switch (self.visibilityProps(container).display) {
+        .flex, .grid => {},
+        .none, .other => return false,
+    }
+    const el = node.is(Element) orelse return false;
+    if (self.flowsThrough(el)) {
+        return self.scanOrderedChildren(el);
+    }
+    return self.flexOrder(el) != 0;
+}
+
 /// Evaluates a mixed-unit CSS math expression (`calc()`, `min()`, `max()`,
 /// `clamp()`) against the element's cascaded value for `id`.
 pub fn evalMathExpr(self: *StyleManager, el: *Element, id: properties.Id, percent_base: ?f64) ?f64 {
