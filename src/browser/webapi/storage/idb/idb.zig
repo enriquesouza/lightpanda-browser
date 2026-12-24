@@ -137,3 +137,38 @@ test "WebApi: IndexedDB pending request keeps its JS object alive" {
     const fired = try ls.local.exec("fired.sort().join(',')", null);
     try testing.expectEqual("delete,open,put", try fired.toStringSlice());
 }
+
+test "WebApi: IndexedDB a request reuses the memory of the one before it" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    try frame.navigate("http://localhost:9582/", .{});
+    try testing.waitForFrame();
+
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec(
+            \\{
+            \\  const req = indexedDB.open('request_memory', 1);
+            \\  req.onupgradeneeded = () => req.result.createObjectStore('s').put('x'.repeat(10000), 1);
+            \\  req.onsuccess = () => {
+            \\    globalThis.txn = req.result.transaction('s');
+            \\    const store = txn.objectStore('s');
+            \\    globalThis.count = 0;
+            \\    const next = () => { if (count++ < 500) store.get(1).onsuccess = next; };
+            \\    next();
+            \\  };
+            \\}
+        , null);
+    }
+    try testing.waitForFrame();
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    try testing.expectEqual(501, try (try ls.local.exec("count", null)).toZig(u32));
+    const txn = try (try ls.local.exec("txn", null)).toZig(*IDBTransaction);
+    try testing.expect(txn._request_arena.bytes < 100_000);
+}
