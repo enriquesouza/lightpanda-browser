@@ -1010,8 +1010,7 @@ test "cdp.network setExtraHTTPHeaders rejects non-printable User-Agent" {
 }
 
 test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
-    testing.silenceLog(&.{.cdp});
-
+    // Fork (alugue-rc1-patches): Mozilla User-Agent headers are intentionally allowed
     var ctx = try testing.context();
     defer ctx.deinit();
 
@@ -1024,7 +1023,7 @@ test "cdp.network setExtraHTTPHeaders rejects a Mozilla User-Agent" {
     });
 
     const bc = ctx.cdp().browser_context.?;
-    try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 0);
+    try testing.expectEqual((try testing.firstTarget(bc)).extra_headers.items.len, 1);
 }
 
 test "cdp.network setExtraHTTPHeaders accepts valid User-Agent" {

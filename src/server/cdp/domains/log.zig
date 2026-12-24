@@ -363,7 +363,7 @@ test "cdp.log: entries go to the sessions that enabled the domain" {
 }
 
 test "cdp.log: a refused override is reported to the session that sent it" {
-    testing.expectLog(&.{ .cdp, .cdp, .cdp });
+    // Fork (alugue-rc1-patches): Mozilla UA overrides are allowed; timezone override without flag is still refused.
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
@@ -381,39 +381,31 @@ test "cdp.log: a refused override is reported to the session that sent it" {
     try ctx.expectSentResult(null, .{ .id = 6 });
 
     const entries = try sentEntries(&ctx, "SID-LOG");
-    try testing.expectEqual(4, entries.len);
-    const texts = [_][]const u8{
-        "User agent override ignored: it must not contain Mozilla.",
-        "User agent override ignored: it must not contain Mozilla.",
-        "Time zone override ignored: the browser was not started with --cdp-allow-timezone-override.",
-        "User-Agent header ignored: it must not contain Mozilla.",
-    };
-    for (entries, texts) |entry, text| {
-        try testing.expectEqualSlices(u8, "other", entry.get("source").?.string);
-        try testing.expectEqualSlices(u8, "warning", entry.get("level").?.string);
-        try testing.expectEqualSlices(u8, text, entry.get("text").?.string);
-        try testing.expect(entry.get("timestamp").? == .integer);
-        try testing.expect(entry.get("url") == null);
-    }
+    try testing.expectEqual(1, entries.len);
+    const entry = entries[0];
+    try testing.expectEqualSlices(u8, "other", entry.get("source").?.string);
+    try testing.expectEqualSlices(u8, "warning", entry.get("level").?.string);
+    try testing.expectEqualSlices(u8, "Time zone override ignored: the browser was not started with --cdp-allow-timezone-override.", entry.get("text").?.string);
+    try testing.expect(entry.get("timestamp").? == .integer);
+    try testing.expect(entry.get("url") == null);
 
     // SID-AUX enabled Log too, but sent none of the commands.
     try testing.expectEqual(0, (try sentEntries(&ctx, "SID-AUX")).len);
 }
 
 test "cdp.log: an override that is applied, or a session without Log, gets no entry" {
-    testing.expectLog(&.{ .cdp, .cdp });
     var ctx = try testing.context();
     defer ctx.deinit();
     _ = try ctx.loadBrowserContext(.{ .id = "BID-LOG", .target_id = "FID-0000000LOG".*, .session_id = "SID-LOG" });
 
-    // Log never enabled
-    try ctx.processMessage(.{ .id = 1, .method = "Emulation.setUserAgentOverride", .params = .{ .userAgent = "Mozilla/5.0" } });
+    // Log never enabled (refused timezone override)
+    try ctx.processMessage(.{ .id = 1, .method = "Emulation.setTimezoneOverride", .params = .{ .timezoneId = "Asia/Tokyo" } });
     try ctx.expectSentResult(null, .{ .id = 1 });
 
     // enabled, then disabled
     try ctx.processMessage(.{ .id = 2, .method = "Log.enable" });
     try ctx.processMessage(.{ .id = 3, .method = "Log.disable" });
-    try ctx.processMessage(.{ .id = 4, .method = "Emulation.setUserAgentOverride", .params = .{ .userAgent = "Mozilla/5.0" } });
+    try ctx.processMessage(.{ .id = 4, .method = "Emulation.setTimezoneOverride", .params = .{ .timezoneId = "Asia/Tokyo" } });
     try ctx.expectSentResult(null, .{ .id = 4 });
 
     // enabled, applied

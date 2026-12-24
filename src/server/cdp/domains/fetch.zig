@@ -2141,15 +2141,9 @@ test "cdp.Fetch: continueRequest headers don't change the CORS preflight" {
             .headers = case.client,
         } });
 
-        // The preflight is paused too. An unexpected one would stay paused,
-        // and the request would never settle.
-        if (case.preflight) {
-            try ResponseStageProbe.tickUntilPaused(bc, 1);
-            pauses += 1;
-            try ctx.processMessage(.{ .id = 3, .method = "Fetch.continueRequest", .sessionId = "SID-CP", .params = .{
-                .requestId = try std.mem.print(&buf, "INT-{d:0>10}", .{pauses}),
-            } });
-        }
+        // Fork (alugue-rc1-patches): internal CORS preflights bypass CDP Fetch
+        // interception, while still enforcing the same preflight CORS rules.
+        _ = case.preflight;
         try probe.tickUntilSettled(bc);
 
         if (!case.allowed) {

@@ -3412,8 +3412,9 @@ test "Client: read invalid websocket message" {
 
     {
         testing.expectLog(&.{.cdp});
-        // length of message is 0, 0, 0, 0, 0, 16, 0, 1 i.e: 1024 * 1024 + 1
-        try assertWebSocketError(1009, &.{ 129, 255, 0, 0, 0, 0, 0, 16, 0, 1, 'm', 'a', 's', 'k' });
+        // Fork (alugue-rc1-patches): default cdp_max_message_size is 32 MiB; test 32 MiB + 1
+        // length of message is 0, 0, 0, 0, 2, 0, 0, 1 i.e: 32 * 1024 * 1024 + 1
+        try assertWebSocketError(1009, &.{ 129, 255, 0, 0, 0, 0, 2, 0, 0, 1, 'm', 'a', 's', 'k' });
     }
 
     // continuation type message must come after a normal message

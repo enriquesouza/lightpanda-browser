@@ -196,18 +196,18 @@
   testing.expectEqual("10px sans-serif", ctx.font);
   let m = ctx.measureText("ab");
   testing.expectEqual(true, m instanceof TextMetrics);
-  testing.diverges('measureText has no font metrics: every glyph is 0.6em wide', () => {
-    testing.expectEqual(12, m.width);
+  testing.diverges('measureText uses proportional sans-serif fallback metrics', () => {
+    testing.expectTrue(Math.abs(m.width - 11.2) < 1e-9);
   });
 
   ctx.font = "bold 20px Arial";
   testing.expectEqual("bold 20px Arial", ctx.font);
   m = ctx.measureText("hello");
-  testing.diverges('measureText has no font metrics: every glyph is 0.6em wide, ascent 0.8em, descent 0.2em', () => {
-    testing.expectEqual(60, m.width);
+  testing.diverges('measureText uses proportional sans-serif fallback metrics, ascent 0.8em, descent 0.2em', () => {
+    testing.expectTrue(Math.abs(m.width - 44) < 1e-9);
     testing.expectEqual(16, m.actualBoundingBoxAscent);
     testing.expectEqual(4, m.actualBoundingBoxDescent);
-    testing.expectEqual(60, m.actualBoundingBoxRight);
+    testing.expectTrue(Math.abs(m.actualBoundingBoxRight - 44) < 1e-9);
     testing.expectEqual(0, m.actualBoundingBoxLeft);
   });
   testing.expectEqual(0, ctx.measureText("").width);
@@ -219,8 +219,8 @@
   testing.diverges('font reads back as written, Chrome serializes the computed font', () => {
     testing.expectEqual("12pt serif", ctx.font);
   });
-  testing.diverges('measureText has no font metrics: every glyph is 0.6em wide', () => {
-    testing.expectEqual(16 * 0.6 * 3, ctx.measureText("abc").width);
+  testing.diverges('measureText uses proportional sans-serif fallback metrics', () => {
+    testing.expectTrue(Math.abs(ctx.measureText("abc").width - 26.08) < 1e-9);
   });
 
   // Longer than the inline buffer.
@@ -229,8 +229,8 @@
   testing.diverges('font reads back as written, Chrome serializes the families with double quotes', () => {
     testing.expectEqual(long, ctx.font);
   });
-  testing.diverges('measureText has no font metrics: every glyph is 0.6em wide', () => {
-    testing.expectEqual(8 * 0.6, ctx.measureText("a").width);
+  testing.diverges('measureText uses proportional sans-serif fallback metrics', () => {
+    testing.expectTrue(Math.abs(ctx.measureText("a").width - 4.48) < 1e-9);
   });
   ctx.font = "10px serif";
   testing.expectEqual("10px serif", ctx.font);

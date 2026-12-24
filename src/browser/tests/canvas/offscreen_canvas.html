@@ -128,8 +128,8 @@
 {
   const ctx = new OffscreenCanvas(10, 10).getContext("2d");
   ctx.font = "16px sans-serif";
-  testing.diverges('measureText has no font metrics: every glyph is 0.6em wide', () => {
-    testing.expectEqual(48, ctx.measureText("hello").width);
+  testing.diverges('measureText uses proportional sans-serif fallback metrics', () => {
+    testing.expectEqual(35.2, ctx.measureText("hello").width);
   });
   ctx.setLineDash([1, 2]);
   testing.expectEqual("1,2", ctx.getLineDash().join());

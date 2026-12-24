@@ -54,13 +54,15 @@
   // two, and addressing either of its halves measures the full glyph.
   testing.expectEqual(7, text.getNumberOfChars());
   testing.diverges("Chrome has correct, font-aware, lengths", () => {
-    testing.expectEqual(80, text.getComputedTextLength());
-    testing.expectEqual(60, text.getSubStringLength(0, 5));
+    // Fork (alugue-rc1-patches): proportional sans-serif fallback glyph advances
+    const close = (expected, actual) => testing.expectTrue(Math.abs(expected - actual) < 1e-9, `${expected} ~ ${actual}`);
+    close(66.4, text.getComputedTextLength());
+    close(46.4, text.getSubStringLength(0, 5));
     testing.expectEqual(20, text.getSubStringLength(5, 1));
     testing.expectEqual(20, text.getSubStringLength(6, 1));
-    testing.expectEqual(32, text.getSubStringLength(4, 99));
+    close(31.2, text.getSubStringLength(4, 99));
     testing.expectEqual(20, $('#tspan').getComputedTextLength());
-    testing.expectEqual(9.6, $('#invalidFont').getComputedTextLength());
+    close(10.88, $('#invalidFont').getComputedTextLength());
     // Chrome answers an absent textLength with the computed (shaped) text
     // length; without shaping we default to 0.
     testing.expectEqual(0, text.textLength.baseVal.value);
@@ -75,7 +77,7 @@
   testing.expectEqual(0, box.x);
   testing.diverges("Chrome has real dimensions", () => {
     testing.expectEqual(-16, box.y);
-    testing.expectEqual(80, box.width);
+    testing.expectTrue(Math.abs(box.width - 66.4) < 1e-9);
     testing.expectEqual(20, box.height);
   });
 }

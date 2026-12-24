@@ -607,8 +607,7 @@ test "cdp.Emulation: setUserAgentOverride with an empty user agent keeps the def
 }
 
 test "cdp.Emulation: setUserAgentOverride ignores mozilla" {
-    testing.expectLog(&.{.cdp});
-
+    // Fork (alugue-rc1-patches): Mozilla UA overrides are intentionally allowed
     var ctx = try testing.context();
     defer ctx.deinit();
     _ = try ctx.loadBrowserContext(.{ .id = "BID-UA2" });
@@ -620,12 +619,11 @@ test "cdp.Emulation: setUserAgentOverride ignores mozilla" {
     });
 
     try ctx.expectSentResult(null, .{});
-    try testing.expectEqual(false, ctx.cdp().browser_context.?.user_agent_changed);
+    try testing.expectEqual(true, ctx.cdp().browser_context.?.user_agent_changed);
 }
 
 test "cdp.Emulation: setUserAgentOverride ignores mozilla case insensitive" {
-    testing.expectLog(&.{.cdp});
-
+    // Fork (alugue-rc1-patches): Mozilla UA overrides are intentionally allowed
     var ctx = try testing.context();
     defer ctx.deinit();
     _ = try ctx.loadBrowserContext(.{ .id = "BID-UA3" });
@@ -637,7 +635,7 @@ test "cdp.Emulation: setUserAgentOverride ignores mozilla case insensitive" {
     });
 
     try ctx.expectSentResult(null, .{});
-    try testing.expectEqual(false, ctx.cdp().browser_context.?.user_agent_changed);
+    try testing.expectEqual(true, ctx.cdp().browser_context.?.user_agent_changed);
 }
 
 test "cdp.Emulation: setUserAgentOverride rejects non-printable characters" {
@@ -677,8 +675,6 @@ test "cdp.Emulation: setUserAgentOverride with optional params" {
 }
 
 test "cdp.Emulation: setUserAgentOverride acceptLanguage drives navigator.languages" {
-    testing.expectLog(&.{.cdp});
-
     var ctx = try testing.context();
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-AL", .url = "hi.html", .target_id = "FID-00000000AL".* });
@@ -697,7 +693,7 @@ test "cdp.Emulation: setUserAgentOverride acceptLanguage drives navigator.langua
     try expectJs(frame, "navigator.language === 'de-DE' && navigator.languages.join() === 'de-DE,de,en'");
     try std.testing.expectEqualStrings("de-DE,de;q=0.9, en;q=0.8", ctx.cdp().browser_context.?.session.http_client.getAcceptLanguage());
 
-    // A Mozilla user agent is refused, the language still applies.
+    // Fork (alugue-rc1-patches): Mozilla user agent and language both apply.
     try ctx.processMessage(.{
         .id = 2,
         .method = "Emulation.setUserAgentOverride",
@@ -705,7 +701,7 @@ test "cdp.Emulation: setUserAgentOverride acceptLanguage drives navigator.langua
     });
     try ctx.expectSentResult(null, .{ .id = 2 });
     try expectJs(frame, "navigator.language === 'fr-FR' && navigator.languages.length === 1");
-    try std.testing.expectEqualStrings("CustomBot/2.0", ctx.cdp().browser_context.?.session.http_client.getUserAgent());
+    try std.testing.expectEqualStrings("Mozilla/5.0", ctx.cdp().browser_context.?.session.http_client.getUserAgent());
 
     try ctx.processMessage(.{
         .id = 3,
