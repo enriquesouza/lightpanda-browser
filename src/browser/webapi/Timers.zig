@@ -29,12 +29,17 @@ const js = @import("../js/js.zig");
 const log = lp.log;
 
 const CLAMP_MS = 4;
-// Render loops on a no-op WebGL context draw nothing yet burn ~30% of a core
-// at the default 5 ms cadence during long serve/MCP sessions. Keep startup
-// frames (1..CLAMP_NESTING) unthrottled so initial mount and double-rAF stay
-// fast and block completion, then cap deeper loops to 4 Hz.
-const NOOP_WEBGL_RAF_MS: u32 = 250;
 const CLAMP_NESTING = 5;
+
+// rAF loops slow down in two steps. Past BLOCKING_NESTING they run at 60 Hz,
+// which is still quick enough for Puppeteer and Playwright, whose
+// waitForFunction polls with nested rAF, and for animations that count frames.
+const RAF_THROTTLE_MS = 16;
+
+// A loop that's still going after this many frames is most likely a
+// render loop that never ends, it drops to 4 Hz.
+const RAF_IDLE_NESTING = 160;
+const RAF_IDLE_THROTTLE_MS = 250;
 
 // Once we hit this depth, tasks are scheduled with blocks_done = false. This
 // prevents, for example, a setTimeout that sets itself, from blocking the Runner
@@ -58,10 +63,6 @@ const Timers = @This();
 _timer_id: u30 = 0,
 _repeating: u32 = 0, // # of repeating timers we have
 _callbacks: CallbackHashMap = .{},
-_raf_callbacks: RafCallbackHashMap = .{},
-_raf_pending: ?*RafBatch = null,
-_raf_throttled: ?*RafBatch = null,
-_raf_input_boost_until: u64 = 0,
 
 // We keep the depth of the timers (a setTimeout calling a setTimeout). When
 // the timer depth reaches CLAMP_NESTING, the minimum timeout is 4ms. This is
@@ -70,14 +71,14 @@ _raf_input_boost_until: u64 = 0,
 // a short timeout (often of 0ms).
 _nesting_level: u8 = 0,
 
-_in_animation_frame: bool = false,
+// Consecutive requestAnimationFrame depth (spans runMicrotasks; separate from
+// _in_animation_frame so microtasks don't cut settled attribution).
+_raf_depth: u16 = 0,
 
 // The global's close() ran: what it schedules from there on never runs.
 _closed: bool = false,
 
-// A no-op WebGL context was created in this global (Window or WorkerGlobalScope).
-// Used to throttle self-rescheduling requestAnimationFrame loops.
-has_noop_webgl: bool = false,
+_in_animation_frame: bool = false,
 
 const Key = u32;
 const KeyContext = struct {
@@ -92,12 +93,6 @@ const KeyContext = struct {
 const CallbackHashMap = std.HashMapUnmanaged(
     Key,
     *ScheduleCallback,
-    KeyContext,
-    std.hash_map.default_max_load_percentage,
-);
-const RafCallbackHashMap = std.HashMapUnmanaged(
-    Key,
-    *RafEntry,
     KeyContext,
     std.hash_map.default_max_load_percentage,
 );
@@ -136,11 +131,8 @@ pub fn schedule(
         self._timer_id +%= 1;
         return self._timer_id;
     }
-    if (self._callbacks.count() + self._raf_callbacks.count() >= MAX_CALLBACKS) {
+    if (self._callbacks.count() >= MAX_CALLBACKS) {
         return error.TooManyTimeout;
-    }
-    if (opts.mode == .animation_frame and !opts.repeat and opts.params.len == 0) {
-        return self.scheduleAnimationFrame(exec, cb, delay_ms, opts);
     }
     if (opts.repeat and self._repeating >= MAX_REPEATING) {
         return error.TooManyTimeout;
@@ -153,10 +145,14 @@ pub fn schedule(
     self._timer_id = timer_id;
 
     const nesting = @min(self._nesting_level + 1, BLOCKING_NESTING + 1);
-    const is_raf_loop = opts.mode == .animation_frame and self._in_animation_frame;
-    const throttled_raf = is_raf_loop and self.has_noop_webgl and nesting > CLAMP_NESTING;
-    const delay = if (throttled_raf)
-        @max(delay_ms, NOOP_WEBGL_RAF_MS)
+    const raf_depth: u16 = if (opts.mode == .animation_frame)
+        @min(self._raf_depth + 1, RAF_IDLE_NESTING + 1)
+    else
+        0;
+    const delay = if (raf_depth > RAF_IDLE_NESTING)
+        @max(delay_ms, RAF_IDLE_THROTTLE_MS)
+    else if (raf_depth > BLOCKING_NESTING)
+        @max(delay_ms, RAF_THROTTLE_MS)
     else if (nesting > CLAMP_NESTING and delay_ms < CLAMP_MS)
         CLAMP_MS
     else
@@ -183,6 +179,7 @@ pub fn schedule(
         .mode = opts.mode,
         .name = opts.name,
         .nesting = nesting,
+        .raf_depth = raf_depth,
         .timer_id = timer_id,
         .params = persisted_params,
         .repeat_ms = if (opts.repeat) if (delay == 0) 1 else delay else null,
@@ -199,10 +196,9 @@ pub fn schedule(
         .name = opts.name,
         .kind = kind,
         // We cut on a deep nested, or a RAF calling a RAF (which we assume is a
-        // render loop, not a polling loop). Throttled no-op WebGL loops also
-        // stop blocking completion so `.done` doesn't wait seconds on no-op draws.
-        .cut = (nesting > BLOCKING_NESTING) or is_raf_loop,
-        .blocks_done = opts.blocks_done and nesting <= BLOCKING_NESTING and !throttled_raf,
+        // render loop, not a polling loop)
+        .cut = (nesting > BLOCKING_NESTING) or (opts.mode == .animation_frame and self._in_animation_frame),
+        .blocks_done = opts.blocks_done and nesting <= BLOCKING_NESTING,
         .finalizer = ScheduleCallback.cancelled,
     });
 
@@ -212,108 +208,16 @@ pub fn schedule(
     return timer_id;
 }
 
-fn scheduleAnimationFrame(
-    self: *Timers,
-    exec: *js.Execution,
-    cb: js.Function.Global,
-    delay_ms: u32,
-    opts: ScheduleOpts,
-) !u32 {
-    const timer_id = self._timer_id +% 1;
-    self._timer_id = timer_id;
-
-    const nesting = @min(self._nesting_level + 1, BLOCKING_NESTING + 1);
-    const is_raf_loop = self._in_animation_frame;
-    const now_ms = lp.datetime.milliTimestamp(.boot);
-    const input_boosted = now_ms < self._raf_input_boost_until;
-    const throttled_raf = is_raf_loop and self.has_noop_webgl and nesting > CLAMP_NESTING and !input_boosted;
-    const delay = if (throttled_raf)
-        @max(delay_ms, NOOP_WEBGL_RAF_MS)
-    else if (nesting > CLAMP_NESTING and delay_ms < CLAMP_MS)
-        CLAMP_MS
-    else
-        delay_ms;
-    const cut = (nesting > BLOCKING_NESTING) or is_raf_loop;
-    const blocks_done = opts.blocks_done and nesting <= BLOCKING_NESTING and !throttled_raf;
-
-    const slot = if (throttled_raf) &self._raf_throttled else &self._raf_pending;
-    const batch = blk: {
-        if (slot.*) |existing| {
-            if ((!blocks_done or existing.blocks_done) and (cut or !existing.cut)) {
-                break :blk existing;
-            }
-        }
-        const arena = try exec.getArena("Timers.raf");
-        errdefer arena.release();
-
-        const created = try arena.create(RafBatch);
-        created.* = .{
-            .exec = exec,
-            .timers = self,
-            .arena = arena,
-            .name = opts.name,
-            .cut = cut,
-            .blocks_done = blocks_done,
-        };
-        try exec.js.scheduler.add(created, RafBatch.run, delay, .{
-            .name = opts.name,
-            .kind = .animation_frame,
-            .cut = cut,
-            .blocks_done = blocks_done,
-            .finalizer = RafBatch.cancelled,
-        });
-        slot.* = created;
-        break :blk created;
-    };
-
-    const gop = try self._raf_callbacks.getOrPut(exec.page_arena, timer_id);
-    if (gop.found_existing) {
-        return error.TooManyTimeout;
-    }
-    errdefer _ = self._raf_callbacks.remove(timer_id);
-
-    const entry = try batch.arena.create(RafEntry);
-    entry.* = .{
-        .timer_id = timer_id,
-        .nesting = nesting,
-        .cb = cb,
-        .name = opts.name,
-    };
-    try batch.entries.append(batch.arena.allocator(), entry);
-    gop.value_ptr.* = entry;
-    return timer_id;
-}
-
 // Called when real user input (mouse, pointer, wheel, touch, keyboard) is
-// dispatched to this frame. Keeps WebGL animation frames responsive during
-// interactive gestures (e.g. MapLibre dragPan / scrollZoom) without unthrottling
-// idle background render loops.
+// dispatched to this frame. Keeps idle-throttled animation frame loops at 60 Hz
+// during interactive gestures (e.g. MapLibre dragPan / scrollZoom).
 pub fn onUserInput(self: *Timers) void {
-    self._raf_input_boost_until = lp.datetime.milliTimestamp(.boot) + 500;
-    const pending = self._raf_throttled orelse return;
-    self._raf_throttled = null;
-    if (pending.expedited or pending.executed) return;
-    pending.expedited = true;
-    pending.scheduled_count += 1;
-    pending.exec.js.scheduler.add(pending, RafBatch.run, 0, .{
-        .name = pending.name,
-        .kind = .animation_frame,
-        .cut = pending.cut,
-        .blocks_done = false,
-        .finalizer = RafBatch.cancelled,
-    }) catch {
-        pending.scheduled_count -= 1;
-        pending.expedited = false;
-    };
+    self._raf_depth = @min(self._raf_depth, BLOCKING_NESTING);
 }
 
 // The scheduler was reset, which finalized every pending callback.
 pub fn reset(self: *Timers) void {
     self._callbacks.clearRetainingCapacity();
-    self._raf_callbacks.clearRetainingCapacity();
-    self._raf_pending = null;
-    self._raf_throttled = null;
-    self._raf_input_boost_until = 0;
     self._repeating = 0;
 }
 
@@ -324,16 +228,11 @@ pub fn close(self: *Timers) void {
 }
 
 pub fn clear(self: *Timers, id: u32) void {
-    if (self._callbacks.fetchRemove(id)) |sc| {
-        if (sc.value.repeat_ms != null) {
-            self._repeating -= 1;
-        }
-        sc.value.removed = true;
-        return;
+    const sc = self._callbacks.fetchRemove(id) orelse return;
+    if (sc.value.repeat_ms != null) {
+        self._repeating -= 1;
     }
-    if (self._raf_callbacks.fetchRemove(id)) |entry| {
-        entry.value.removed = true;
-    }
+    sc.value.removed = true;
 }
 
 // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#dom-settimeout
@@ -380,6 +279,7 @@ const ScheduleCallback = struct {
     // The nesting of this task. When it executes, this nesting will become
     // the Timer's _nesting_level so that any new timers will become nesting + 1
     nesting: u8,
+    raf_depth: u16,
 
     cb: js.Function.Global,
 
@@ -443,9 +343,9 @@ const ScheduleCallback = struct {
         timers._nesting_level = self.nesting;
         defer timers._nesting_level = prev_nesting;
 
-        const was_in_animation_frame = timers._in_animation_frame;
-        timers._in_animation_frame = self.mode == .animation_frame;
-        defer timers._in_animation_frame = was_in_animation_frame;
+        const prev_raf_depth = timers._raf_depth;
+        timers._raf_depth = self.raf_depth;
+        defer timers._raf_depth = prev_raf_depth;
 
         switch (self.mode) {
             .idle => {
@@ -457,6 +357,9 @@ const ScheduleCallback = struct {
                     .frame => |frame| frame.window._performance.now(),
                     .worker => |worker| worker._performance.now(),
                 };
+                const was_in_animation_frame = timers._in_animation_frame;
+                timers._in_animation_frame = true;
+                defer timers._in_animation_frame = was_in_animation_frame;
                 self.invoke(&ls.local, .{now}, "RAF");
             },
             .normal => self.invoke(&ls.local, self.params, "timer"),
@@ -478,127 +381,169 @@ const ScheduleCallback = struct {
     }
 };
 
-const RafEntry = struct {
-    timer_id: u31,
-    nesting: u8,
-    cb: js.Function.Global,
-    name: []const u8,
-    removed: bool = false,
-};
+const testing = @import("../../testing.zig");
 
-// All requestAnimationFrame callbacks queued before one animation frame run
-// back-to-back with a shared frame timestamp and per-callback microtask
-// checkpoints (HTML §8.1.7.3), before yielding to timers or CDP.
-const RafBatch = struct {
-    exec: *js.Execution,
-    timers: *Timers,
-    arena: *lp.Arena,
-    name: []const u8,
-    cut: bool,
-    blocks_done: bool,
-    expedited: bool = false,
-    executed: bool = false,
-    callbacks_released: bool = false,
-    scheduled_count: u8 = 1,
-    entries: std.ArrayListUnmanaged(*RafEntry) = .empty,
-
-    fn cancelled(ptr: *anyopaque) void {
-        var self: *RafBatch = @ptrCast(@alignCast(ptr));
-        self.releaseOne();
+fn evalTest(frame: anytype, comptime T: type, src: []const u8) !T {
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    if (T == void) {
+        return ls.local.eval(src, null);
     }
+    const val = try ls.local.exec(src, null);
+    return switch (T) {
+        bool => val.toBool(),
+        else => @compileError("unsupported eval type"),
+    };
+}
 
-    fn releaseOne(self: *RafBatch) void {
-        self.scheduled_count -= 1;
-        if (self.scheduled_count == 0) {
-            self.deinit();
+fn pendingRafDepth(timers: *const Timers) ?u16 {
+    var it = timers._callbacks.valueIterator();
+    while (it.next()) |callback| {
+        if (callback.*.mode == .animation_frame) {
+            return callback.*.raf_depth;
         }
     }
+    return null;
+}
 
-    fn releaseCallbacks(self: *RafBatch) void {
-        if (self.callbacks_released) return;
-        self.callbacks_released = true;
-        for (self.entries.items) |entry| {
-            entry.cb.release();
-        }
+fn expectThrottledRaf(src: []const u8, done: [:0]const u8) !void {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    var runner = page.session.runner(.{});
+
+    try evalTest(frame, void, src);
+    try runner.waitForScript(page.frame_id, done, 2000);
+    const depth = pendingRafDepth(&frame.window._timers) orelse return error.MissingRaf;
+    try testing.expect(depth > BLOCKING_NESTING);
+}
+
+test "Timers: deeply nested requestAnimationFrame loops are throttled" {
+    try expectThrottledRaf(
+        \\window._frames = 0;
+        \\requestAnimationFrame(function step() {
+        \\  window._frames++;
+        \\  requestAnimationFrame(step);
+        \\});
+    , "window._frames >= 10");
+
+    try expectThrottledRaf(
+        \\window._micro_frames = 0;
+        \\requestAnimationFrame(function step() {
+        \\  window._micro_frames++;
+        \\  Promise.resolve().then(() => requestAnimationFrame(step));
+        \\});
+    , "window._micro_frames >= 10");
+
+    try expectThrottledRaf(
+        \\window._await_frames = 0;
+        \\requestAnimationFrame(async function step() {
+        \\  window._await_frames++;
+        \\  await Promise.resolve();
+        \\  requestAnimationFrame(step);
+        \\});
+    , "window._await_frames >= 10");
+}
+
+test "Timers: requestAnimationFrame delay steps" {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    const timers = &frame.window._timers;
+    defer timers._raf_depth = 0;
+
+    const cases = [_]struct { depth: u16, delay: u64 }{
+        .{ .depth = 0, .delay = 5 },
+        .{ .depth = BLOCKING_NESTING - 1, .delay = 5 },
+        .{ .depth = BLOCKING_NESTING, .delay = RAF_THROTTLE_MS },
+        .{ .depth = RAF_IDLE_NESTING - 1, .delay = RAF_THROTTLE_MS },
+        .{ .depth = RAF_IDLE_NESTING, .delay = RAF_IDLE_THROTTLE_MS },
+        .{ .depth = RAF_IDLE_NESTING + 1, .delay = RAF_IDLE_THROTTLE_MS },
+    };
+    for (cases) |case| {
+        frame.js.scheduler.reset();
+        timers.reset();
+        timers._raf_depth = case.depth;
+
+        const before = lp.datetime.milliTimestamp(.boot);
+        try evalTest(frame, void, "requestAnimationFrame(() => {});");
+        const after = lp.datetime.milliTimestamp(.boot);
+
+        const run_at = frame.js.scheduler.nextTimedRunAt() orelse return error.MissingRaf;
+        try testing.expect(run_at >= before + case.delay);
+        try testing.expect(run_at <= after + case.delay);
+    }
+}
+
+test "Timers: awaited requestAnimationFrame chain stays tracked for settled" {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    var runner = page.session.runner(.{});
+
+    {
+        const scope = frame.js.env.attribution.enterNew(.script, .{ .root = true });
+        defer scope.exit();
+        try evalTest(frame, void,
+            \\window._rendered = false;
+            \\(async () => {
+            \\  await new Promise(r => requestAnimationFrame(r));
+            \\  await new Promise(r => requestAnimationFrame(r));
+            \\  window._rendered = true;
+            \\})();
+        );
     }
 
-    fn deinit(self: *RafBatch) void {
-        self.releaseCallbacks();
-        self.arena.release();
-    }
+    try runner.waitForFrame(page.frame_id, 500, .{ .until = .settled });
+    try testing.expectEqual(true, try evalTest(frame, bool, "window._rendered"));
+}
 
-    fn invoke(self: *RafBatch, local: *const js.Local, entry: *const RafEntry, now: f64) void {
-        var try_catch: js.TryCatch = undefined;
-        try_catch.init(local);
-        defer try_catch.deinit();
+test "Timers: deeply nested worker requestAnimationFrame loop is throttled" {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer testing.test_session.closeAllPages();
+    const frame = page.frame().?;
+    var runner = page.session.runner(.{});
 
-        local.toLocal(entry.cb).callRethrow(void, .{now}) catch |err| {
-            if (err == error.JsException or err == error.TryCatchRethrow) {
-                if (try_catch.thrown()) |thrown| {
-                    self.exec.reportException(thrown) catch |report_err| {
-                        log.debug(.js, "RAF report error", .{ .name = entry.name, .err = report_err });
-                    };
-                    return;
-                }
-            }
-            self.exec.page.recordJsError(err);
-            log.debug(.js, "RAF", .{ .name = entry.name, .err = err });
-        };
-    }
+    try evalTest(frame, void,
+        \\window._worker_done = false;
+        \\const blob = new Blob([`
+        \\  let frames = 0;
+        \\  requestAnimationFrame(function step() {
+        \\    frames++;
+        \\    if (frames === 10) postMessage(true);
+        \\    requestAnimationFrame(step);
+        \\  });
+        \\`], { type: 'application/javascript' });
+        \\window._worker = new Worker(URL.createObjectURL(blob));
+        \\window._worker.onmessage = (e) => { window._worker_done = e.data; };
+    );
+    try runner.waitForScript(frame._frame_id, "window._worker_done === true", 1000);
+    try testing.expectEqual(@as(usize, 1), frame.workers.items.len);
+    const wgs = frame.workers.items[0]._worker_scope.?._proto;
+    const depth = pendingRafDepth(&wgs._timers) orelse return error.MissingWorkerRaf;
+    try testing.expect(depth > BLOCKING_NESTING);
+}
 
-    fn run(ptr: *anyopaque) !?u32 {
-        const self: *RafBatch = @ptrCast(@alignCast(ptr));
-        defer self.releaseOne();
-        if (self.executed) {
-            return null;
-        }
-        self.executed = true;
+test "Timers: setTimeout resets consecutive requestAnimationFrame throttle depth" {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    var runner = page.session.runner(.{});
 
-        const timers = self.timers;
-        if (timers._raf_pending == self) timers._raf_pending = null;
-        if (timers._raf_throttled == self) timers._raf_throttled = null;
-        defer self.releaseCallbacks();
-
-        var has_live = false;
-        for (self.entries.items) |entry| {
-            if (!entry.removed) {
-                has_live = true;
-                break;
-            }
-        }
-        if (!has_live) {
-            return null;
-        }
-
-        var ls: js.Local.Scope = undefined;
-        self.exec.js.localScope(&ls);
-        defer ls.deinit();
-
-        const now = switch (self.exec.js.global) {
-            .frame => |frame| frame.window._performance.now(),
-            .worker => |worker| worker._performance.now(),
-        };
-
-        const prev_nesting = timers._nesting_level;
-        defer timers._nesting_level = prev_nesting;
-
-        const was_in_animation_frame = timers._in_animation_frame;
-        timers._in_animation_frame = true;
-        defer timers._in_animation_frame = was_in_animation_frame;
-
-        const resets = self.exec.js.scheduler.resets;
-        for (self.entries.items) |entry| {
-            if (self.exec.js.scheduler.resets != resets) {
-                break;
-            }
-            if (entry.removed) {
-                continue;
-            }
-            _ = timers._raf_callbacks.remove(entry.timer_id);
-            timers._nesting_level = entry.nesting;
-            self.invoke(&ls.local, entry, now);
-            ls.local.runMicrotasks();
-        }
-        return null;
-    }
-};
+    try evalTest(frame, void,
+        \\window._raf_scheduled = false;
+        \\function tick(n) {
+        \\  if (n === 0) {
+        \\    requestAnimationFrame(() => {});
+        \\    window._raf_scheduled = true;
+        \\    return;
+        \\  }
+        \\  setTimeout(() => tick(n - 1), 0);
+        \\}
+        \\tick(12);
+    );
+    try runner.waitForScript(frame._frame_id, "window._raf_scheduled === true", 2000);
+    const depth = pendingRafDepth(&frame.window._timers) orelse return error.MissingRaf;
+    try testing.expectEqual(1, depth);
+}

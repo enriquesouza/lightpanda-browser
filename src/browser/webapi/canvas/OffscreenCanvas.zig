@@ -98,10 +98,6 @@ fn getContext(self: *OffscreenCanvas, context_type: []const u8, options: ?js.Val
         .webgl1 => .{ .webgl = try exec._factory.create(WebGLRenderingContext{ ._canvas = .{ .offscreen = self }, ._attrs = attrs }) },
         .webgl2 => .{ .webgl2 = try exec._factory.create(WebGL2RenderingContext{ ._canvas = .{ .offscreen = self }, ._attrs = attrs }) },
     };
-    switch (exec.js.global) {
-        .frame => |frame| frame.window._timers.has_noop_webgl = true,
-        .worker => |worker| worker._timers.has_noop_webgl = true,
-    }
     return self._cached;
 }
 

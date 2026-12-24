@@ -102,12 +102,10 @@ fn getContext(self: *Canvas, context_type: []const u8, options: ?js.Value, frame
             return null;
         }
         const attrs = try webgl.ContextAttributes.fromJs(options);
-        const ctx: DrawingContext = switch (version) {
+        break :blk switch (version) {
             .webgl1 => .{ .webgl = try frame._factory.create(WebGLRenderingContext{ ._canvas = .{ .canvas = self }, ._attrs = attrs }) },
             .webgl2 => .{ .webgl2 = try frame._factory.create(WebGL2RenderingContext{ ._canvas = .{ .canvas = self }, ._attrs = attrs }) },
         };
-        frame.window._timers.has_noop_webgl = true;
-        break :blk ctx;
     };
     self._cached = drawing_context;
     return drawing_context;

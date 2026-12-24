@@ -171,7 +171,7 @@ pub fn deinit(self: *Browser) void {
     self.documents.deinit();
     self.http_client.deinit();
     if (self.renderer) |r| r.deinit();
-    allocator.free(self.clipboard);
+    self.clearClipboard();
     self.selector_cache.deinit();
 }
 
@@ -205,6 +205,10 @@ pub fn setClipboard(self: *Browser, text: []const u8) !void {
     self.clipboard = copy;
 }
 
+pub fn clearClipboard(self: *Browser) void {
+    self.allocator.free(self.clipboard);
+    self.clipboard = "";
+}
 // The viewport every consumer should read: the runtime override if set,
 // otherwise the compile-time default.
 pub fn setViewportOverride(self: *Browser, viewport: ?Viewport) void {
@@ -257,6 +261,7 @@ pub fn closeSession(self: *Browser) void {
         self.session = null;
         self.viewport_override = null;
     }
+    self.clearClipboard();
     self.clearTimezoneOverride();
     self.flushArenaMemory();
 }
