@@ -10,17 +10,18 @@
 
 <script>
   const root = document.getElementById('root');
-  // Each item's [left, top, width, height], from the grid's corner
-  const boxes = () => {
-    const grid = root.firstChild;
-    const corner = grid.getBoundingClientRect();
-    return Array.from(grid.children, (el) => {
-      const rect = el.getBoundingClientRect();
-      return [rect.left - corner.left, rect.top - corner.top, rect.width, rect.height];
-    });
+  // An item's [left, top, width, height], from the grid's corner
+  const itemBox = (el) => {
+    const corner = root.firstChild.getBoundingClientRect();
+    const rect = el.getBoundingClientRect();
+    return [rect.left - corner.left, rect.top - corner.top, rect.width, rect.height];
+  };
+  const boxes = () => Array.from(root.firstChild.children, itemBox);
+  const fill = (style, items) => {
+    root.innerHTML = `<div class=grid style="${style}">${items.map((item) => `<div style="${item}"></div>`).join('')}</div>`;
   };
   const show = (style, items) => {
-    root.innerHTML = `<div class=grid style="${style}">${items.map((item) => `<div style="${item}"></div>`).join('')}</div>`;
+    fill(style, items);
     return boxes();
   };
   const height = () => root.firstChild.getBoundingClientRect().height;
@@ -201,4 +202,119 @@
     testing.expectEqual(0, boxes()[2][0]);
     testing.expectEqual(300, boxes()[2][2]);
   }
+</script>
+
+<script id=dense_search>
+  // Each takes the first room of its size, whatever the ones before it took
+  testing.expectEqual(
+    [[0, 0, 200, 10], [200, 0, 100, 20], [0, 10, 200, 10], [0, 20, 100, 10], [0, 30, 100, 20], [100, 20, 100, 10], [100, 30, 200, 10], [200, 20, 100, 10]],
+    show('grid-auto-flow: dense; grid-template-columns: repeat(3, 100px); grid-auto-rows: 10px', [
+      'grid-column: span 2', 'grid-row: span 2', 'grid-column: span 2', '', 'grid-row: span 2; grid-column: 1', '', 'grid-column: span 2', '',
+    ]),
+  );
+</script>
+
+<script id=as_specified>
+  // The steps of §8.5 taken one cell at a time. Lines and spans are in the
+  // order the grid flows: along its rows, or down its columns.
+  const placeByCell = (items, explicit, dense) => {
+    const taken = new Set();
+    const cellsAt = (item, major, minor) => Array.from({ length: item.major.span * item.minor.span }, (_, i) => `${major + Math.floor(i / item.minor.span)},${minor + i % item.minor.span}`);
+    const isFree = (item, major, minor) => cellsAt(item, major, minor).every((cell) => !taken.has(cell));
+    const take = (item, major, minor) => {
+      item.at = [major, minor];
+      cellsAt(item, major, minor).forEach((cell) => taken.add(cell));
+    };
+    let count = Math.max(explicit, ...items.map(({ minor }) => (minor.line ?? 0) + minor.span));
+    const locked = items.filter(({ major }) => major.line !== undefined);
+    locked.filter(({ minor }) => minor.line !== undefined).forEach((item) => take(item, item.major.line, item.minor.line));
+    const last = {};
+    locked.filter(({ minor }) => minor.line === undefined).forEach((item) => {
+      const major = item.major.line;
+      let minor = dense ? 0 : last[major] ?? 0;
+      while (!isFree(item, major, minor)) minor++;
+      take(item, major, minor);
+      last[major] = minor + item.minor.span;
+      count = Math.max(count, last[major]);
+    });
+    let major = 0, minor = 0;
+    items.filter((item) => item.major.line === undefined).forEach((item) => {
+      if (dense) major = minor = 0;
+      if (item.minor.line !== undefined) {
+        if (item.minor.line < minor) major++;
+        minor = item.minor.line;
+        while (!isFree(item, major, minor)) major++;
+      } else {
+        while (minor + item.minor.span > count || !isFree(item, major, minor)) {
+          if (++minor >= count) [major, minor] = [major + 1, 0];
+        }
+      }
+      take(item, major, minor);
+    });
+    return items.map(({ at, major, minor }) => [...at, major.span, minor.span]);
+  };
+
+  let seed = 7;
+  const random = (count) => (seed = seed * 16807 % 2147483647) % count;
+  const randomLine = (lines) => ({ line: random(2) ? random(lines) : undefined, span: 1 + random(random(4) ? 3 : 9) });
+  const declared = ({ line, span }) => line === undefined ? `span ${span}` : `${line + 1} / span ${span}`;
+  for (let i = 0; i < 150; i++) {
+    const items = Array.from({ length: 2 + random(14) }, () => ({ major: randomLine(6), minor: randomLine(5) }));
+    const explicit = 1 + random(6);
+    const [byColumn, dense] = [random(2) === 1, random(2) === 1];
+    const [major, minor] = byColumn ? ['column', 'row'] : ['row', 'column'];
+    const flow = `${major}${dense ? ' dense' : ''}`;
+    const styles = items.map((item) => `grid-${major}: ${declared(item.major)}; grid-${minor}: ${declared(item.minor)}`);
+    const placed = show(`grid-auto-flow: ${flow}; grid-template-${minor}s: repeat(${explicit}, 10px); grid-auto-rows: 10px; grid-auto-columns: 10px`, styles);
+    testing.expectEqual(placeByCell(items, explicit, dense), placed.map((box) => {
+      const [left, top, width, height] = box.map((size) => size / 10);
+      return byColumn ? [left, top, width, height] : [top, left, height, width];
+    }));
+  }
+</script>
+
+<script id=limits>
+  // What declares a huge grid neither hangs nor takes the memory of its cells
+  const start = performance.now();
+  // Only what's looked at is read: with LIGHTPANDA_LAYOUT_ORACLE, each read
+  // lays out the whole grid again
+  const showOne = (style, items, i) => {
+    fill(style, items);
+    return itemBox(root.firstChild.children[i]);
+  };
+  const width = (list) => showOne(`grid-template-columns: ${list}`, [''], 0)[2];
+  testing.expectEqual(600, width('repeat(4000000000, none)'));
+  testing.expectEqual(600, width('repeat(4000000000, [a])'));
+  testing.expectEqual(1, width('repeat(4000000000, 1px)'));
+
+  testing.expectEqual([0, 0], showOne('', Array(300).fill('grid-row: 10000; grid-column: span 10000; height: 5px'), 0).slice(0, 2));
+  testing.expectEqual([0, 5, 600, 5], showOne('', Array(300).fill('grid-column: 1; grid-row: span 10000; height: 5px'), 1));
+
+  // Dense: columns with a cell here and there, then tall ones, each of a
+  // height of its own, that only fit under them
+  const columns = 200;
+  const cells = Array.from({ length: columns * 3 }, (_, i) => `grid-column: ${1 + i % columns}; grid-row: ${1 + i % columns * 3 + Math.floor(i / columns) * 3000}`);
+  const tall = Array.from({ length: 100 }, (_, i) => `grid-row: span ${9000 - i}`);
+  fill('grid-auto-flow: dense; grid-auto-columns: 3px; grid-auto-rows: 1px', [...cells, ...tall]);
+  for (const i of [0, 50, 99]) {
+    testing.expectEqual([i * 3, i * 3 + 6001, 3, 9000 - i], itemBox(root.firstChild.children[cells.length + i]));
+  }
+
+  // On the same rows, one beside the other
+  testing.expectEqual([4999, 0, 1, 50], showOne('grid-auto-columns: 1px; grid-auto-rows: 1px', Array(5000).fill('grid-row: 1 / span 50'), 4999));
+
+  // As many names as it takes
+  const areas = Array.from({ length: 20000 }, (_, i) => `a${i}`).join(' ');
+  testing.expectEqual(5000, show(`grid-template-areas: '${areas}'; grid-auto-columns: 1px`, ['grid-area: a5000'])[0][0]);
+  testing.expectEqual(3, show(`grid-template-columns: repeat(10000, [${areas}] 1px)`, ['grid-column: a7 4'])[0][0]);
+  testing.expectEqual([1, 1], show(`grid-template-columns: ${'repeat(auto-fill, 1px) '.repeat(5000)}`, ['', '']).map((box) => box[2]));
+  // One line has a name once
+  testing.expectEqual(20, show('grid-template-columns: [a a] 10px [a] 10px [a a a] 10px', ['grid-column: a 3'])[0][0]);
+
+  // Past a huge one on every row it's on, without a look at each
+  testing.expectEqual(7, showOne('', ['grid-row: 5000; grid-column: 1 / span 10000; height: 7px', 'grid-row: span 5000; grid-column: span 5000; height: 10px'], 1)[1]);
+
+  // It takes about a second in a Debug build, more on a busy machine. Going
+  // cell by cell, minutes.
+  testing.expectTrue(performance.now() - start < 60000);
 </script>

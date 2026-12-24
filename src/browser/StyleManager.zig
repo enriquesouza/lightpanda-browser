@@ -288,6 +288,10 @@ line_steps: if (lp.IS_TEST) usize else void = if (lp.IS_TEST) 0 else {},
 height_depth: u16 = 0,
 height_cut: bool = false,
 
+// Tracks of the grids being laid out, one inside the other: see
+// GridLayout.max_open_tracks
+grid_tracks: usize = 0,
+
 // The sheet that emitted the highest document order. A rule appended to it,
 // or to a later sheet, stays last in cascade order.
 last_rule_sheet: ?*CSSStyleSheet = null,

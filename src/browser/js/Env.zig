@@ -532,10 +532,8 @@ pub fn destroyContext(self: *Env, context: *Context) void {
 
 pub fn runMicrotasks(self: *Env) void {
     // Checkpoints only happen at en empty JS stack.
-    for (self.contexts.items) |ctx| {
-        if (ctx.call_depth > 0) {
-            return;
-        }
+    if (self.isRunningScript()) {
+        return;
     }
 
     if (self.microtask_queues_are_running == false) {
@@ -775,6 +773,26 @@ pub fn memoryPressureNotification(self: *Env, level: Isolate.MemoryPressureLevel
 // which is what stops a fresh eval from re-entering mid-teardown.
 pub fn terminatePending(self: *const Env) bool {
     return self.terminate_requested.load(.acquire);
+}
+
+/// Whether there's a script on the stack, in any context.
+pub fn isRunningScript(self: *const Env) bool {
+    for (self.contexts.items) |ctx| {
+        if (ctx.call_depth > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Every frame lays out anew.
+pub fn dropLayouts(self: *Env) void {
+    for (self.contexts.items) |ctx| {
+        switch (ctx.global) {
+            .frame => |frame| frame._style_manager.bumpLayout(),
+            .worker => {},
+        }
+    }
 }
 
 /// We need a stable pointer for `*Env`, so can't be setup in `init`.

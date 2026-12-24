@@ -42,6 +42,17 @@ const Tokens = StyleManager.GridTokens;
 
 const inf = std.math.inf(f64);
 const max_tracks = StyleManager.max_grid_tracks;
+// Tracks of an axis with the implicit ones, which items add up to any number
+// of: those past it are on the last one (§6.6 of CSS Grid 2)
+const max_placed_tracks = 200_000;
+// Those of the grids being laid out one inside the other, together: each keeps
+// its own while its items are. Past it, there are `min_placed_tracks` of them
+// on an axis.
+const max_open_tracks = 500_000;
+const min_placed_tracks = 100;
+// Names the lines of an axis can have. An area gives them four.
+const max_names = 100_000;
+const max_areas = max_names / 4;
 
 const GridLayout = @This();
 
@@ -49,6 +60,8 @@ allocator: Allocator,
 owner: *Frame,
 grid: *Element,
 template: StyleManager.GridTemplate,
+// How many tracks an axis can have: see max_open_tracks
+most: u32,
 columns: Side,
 rows: Side,
 // The grid's element children, through its display: contents ones, in the
@@ -118,6 +131,13 @@ const Span = struct {
         return .{ .start = last - @as(i32, @intCast(len)), .len = len };
     }
 
+    // Puts it at `start`, or as near as the grid goes: `most` tracks
+    fn settle(self: *Span, start: u32, most: u32) void {
+        const first = @min(start, most - 1);
+        self.start = @intCast(first);
+        self.len = @min(self.len, most - first);
+    }
+
     fn end(self: Span) u32 {
         return @as(u32, @intCast(self.start orelse 0)) + self.len;
     }
@@ -134,7 +154,7 @@ pub fn placeOnColumns(grid: *Element, asked: *Element, owner: *Frame) ?Column {
     const fill = StyleManager.fill_check.enter(&owner._style_manager);
     defer StyleManager.fill_check.exit(fill);
     return onColumns(grid, asked, owner) catch |err| {
-        log.warn(.browser, "grid columns", .{ .err = err });
+        logFailure("grid columns", err);
         return null;
     };
 }
@@ -154,6 +174,7 @@ fn onColumns(grid: *Element, asked: *Element, owner: *Frame) !Column {
 
     const available = layout.innerWidth(grid, owner);
     var self: GridLayout = .init(arena.allocator(), grid, owner);
+    defer self.close();
     try self.collect();
     try self.place(available, self.declaredHeight());
     if (try self.sizeColumns(available, .full)) {
@@ -181,7 +202,7 @@ fn onColumns(grid: *Element, asked: *Element, owner: *Frame) !Column {
 /// sized by what's in them. Null when there's no memory for it.
 pub fn contentWidth(grid: *Element, comptime mode: layout.ContentMode, owner: *Frame) ?f64 {
     return columnsWidth(grid, mode, owner) catch |err| {
-        log.warn(.browser, "grid content width", .{ .err = err });
+        logFailure("grid content width", err);
         return null;
     };
 }
@@ -191,6 +212,7 @@ fn columnsWidth(grid: *Element, comptime mode: layout.ContentMode, owner: *Frame
     defer arena.release();
 
     var self: GridLayout = .init(arena.allocator(), grid, owner);
+    defer self.close();
     try self.collect();
     try self.place(null, self.declaredHeight());
     _ = try self.sizeColumns(null, mode);
@@ -203,7 +225,7 @@ pub fn placeOnRows(grid: *Element, asked: ?*Element, owner: *Frame) ?Row {
     const fill = StyleManager.fill_check.enter(&owner._style_manager);
     defer StyleManager.fill_check.exit(fill);
     return onRows(grid, asked, owner) catch |err| {
-        log.warn(.browser, "grid rows", .{ .err = err });
+        logFailure("grid rows", err);
         return null;
     };
 }
@@ -227,6 +249,7 @@ fn onRows(grid: *Element, asked: ?*Element, owner: *Frame) !Row {
     // Its items wrap in its columns, and repeat(auto-fill) adds those
     memo.setHeightReadsWidth(grid);
     var self: GridLayout = .init(arena.allocator(), grid, owner);
+    defer self.close();
     try self.collect();
 
     var space: Space = .{ .content = style_manager.gridAlignment(grid, .height) };
@@ -255,7 +278,7 @@ fn onRows(grid: *Element, asked: ?*Element, owner: *Frame) !Row {
         // Their own heights are read before the rows give them others, which
         // reading them after that would ask for
         defer memo.endSizingItems(grid);
-        self.measureHeights(space);
+        try self.measureHeights(space);
     }
     try self.sizeRows(space);
     var row: Row = .{ .content = self.rows.total() };
@@ -263,8 +286,8 @@ fn onRows(grid: *Element, asked: ?*Element, owner: *Frame) !Row {
         // A percentage was auto: now it's of the height that gave the grid,
         // which doesn't follow (§7.2.1)
         space.size = std.math.clamp(row.content, space.min, @max(space.min, space.max));
-        const listed = try self.listTracks(&self.rows, self.template.rows, space.size);
-        self.rows.tracks = try self.allTracks(self.rows, listed, self.template.auto_rows, space.size, self.rows.tracks.len);
+        const listed = try self.listTracks(self.allocator, &self.rows, self.template.rows, space.size);
+        try self.fillTracks(self.rows, listed, self.template.auto_rows, space.size);
         try self.sizeRows(space);
     }
     if (style_manager.height_cut) {
@@ -318,9 +341,31 @@ fn init(allocator: Allocator, grid: *Element, owner: *Frame) GridLayout {
         .owner = owner,
         .grid = grid,
         .template = style_manager.gridTemplate(allocator, grid),
-        .columns = .{ .gap = style_manager.gap(grid, .width) },
-        .rows = .{ .gap = style_manager.gap(grid, .height) },
+        .most = @max(min_placed_tracks, @min(max_placed_tracks, (max_open_tracks -| style_manager.grid_tracks) / 2)),
+        .columns = .{ .owner = owner, .gap = style_manager.gap(grid, .width) },
+        .rows = .{ .owner = owner, .gap = style_manager.gap(grid, .height) },
     };
+}
+
+fn close(self: *GridLayout) void {
+    self.owner._style_manager.grid_tracks -= self.columns.tracks.len + self.rows.tracks.len;
+}
+
+fn logFailure(comptime message: []const u8, err: anyerror) void {
+    // A page being stopped is no failure
+    if (err != error.Terminated) {
+        log.warn(.browser, message, .{ .err = err });
+    }
+}
+
+// Its lists and items can be of any length: asked in the loops that go through
+// them, where nothing else would stop the thread. Only a script is given up on,
+// see Caller.deinit for what it measured: a stopped page can still be drawn.
+fn checkTerminated(owner: *const Frame) error{Terminated}!void {
+    const env = owner.js.env;
+    if (env.terminatePending() and env.isRunningScript()) {
+        return error.Terminated;
+    }
 }
 
 // The grid's content height when it declares one: known whatever its rows,
@@ -334,6 +379,7 @@ fn declaredHeight(self: *const GridLayout) ?f64 {
 
 // Fills children and items
 fn collect(self: *GridLayout) !void {
+    try checkTerminated(self.owner);
     const style_manager = &self.owner._style_manager;
     var texts: std.ArrayList(*Node.CData.Text) = .empty;
     var next = self.grid.asNode().flatFirstChild(self.owner);
@@ -378,15 +424,24 @@ fn addText(self: *GridLayout, texts: *std.ArrayList(*Node.CData.Text)) !void {
 // and `height`: the grid's content box's, for what follows them (percentages,
 // how many tracks repeat(auto-fill) adds); null for one its tracks size.
 fn place(self: *GridLayout, width: ?f64, height: ?f64) !void {
-    try self.nameAreas();
-    const listed_columns = try self.listTracks(&self.columns, self.template.columns, width);
-    const listed_rows = try self.listTracks(&self.rows, self.template.rows, height);
+    // Only what's left of it is kept while the items are laid out
+    const scratch = try self.owner.getArena("GridLayout.place");
+    defer scratch.release();
+    const allocator = scratch.allocator();
+    defer {
+        self.columns.names = .empty;
+        self.rows.names = .empty;
+    }
+
+    try self.nameAreas(allocator);
+    const listed_columns = try self.listTracks(allocator, &self.columns, self.template.columns, width);
+    const listed_rows = try self.listTracks(allocator, &self.rows, self.template.rows, height);
     self.columns.explicit = @max(self.columns.explicit, @as(u32, @intCast(listed_columns.len)));
     self.rows.explicit = @max(self.rows.explicit, @as(u32, @intCast(listed_rows.len)));
     self.columns.sortNames();
     self.rows.sortNames();
 
-    const ordered = try self.allocator.alloc(*Item, self.items.items.len);
+    const ordered = try allocator.alloc(*Item, self.items.items.len);
     for (self.items.items, ordered) |*item, *slot| {
         slot.* = item;
         item.column = self.columns.spanOf(item.lines.column_start, item.lines.column_end);
@@ -399,18 +454,21 @@ fn place(self: *GridLayout, width: ?f64, height: ?f64) !void {
         for (ordered) |item| {
             first = @min(first, item.on(axis).start orelse 0);
         }
-        side.leading = @intCast(-first);
+        side.leading = @min(@as(u32, @intCast(-first)), self.most - @max(1, side.explicit));
         for (ordered) |item| {
             const span = item.on(axis);
             if (span.start) |start| {
-                span.start = start - first;
+                span.settle(@intCast(@max(0, start + @as(i32, @intCast(side.leading)))), self.most);
+            } else {
+                span.len = @min(span.len, self.most);
             }
         }
     }
 
     const by_column = self.template.by_column;
     var placement: Placement = .{
-        .allocator = self.allocator,
+        .allocator = allocator,
+        .layout = self,
         .items = ordered,
         .major = if (by_column) .column else .row,
         .minor = if (by_column) .row else .column,
@@ -424,14 +482,19 @@ fn place(self: *GridLayout, width: ?f64, height: ?f64) !void {
         columns = @max(columns, item.column.end());
         rows = @max(rows, item.row.end());
     }
-    self.columns.tracks = try self.allTracks(self.columns, listed_columns, self.template.auto_columns, width, columns);
-    self.rows.tracks = try self.allTracks(self.rows, listed_rows, self.template.auto_rows, height, rows);
-    self.collapse(&self.columns, .column);
-    self.collapse(&self.rows, .row);
+    inline for (.{ .{ &self.columns, columns }, .{ &self.rows, rows } }) |entry| {
+        const side, const count = entry;
+        side.tracks = try self.allocator.alloc(Track, count);
+        self.owner._style_manager.grid_tracks += count;
+    }
+    try self.fillTracks(self.columns, listed_columns, self.template.auto_columns, width);
+    try self.fillTracks(self.rows, listed_rows, self.template.auto_rows, height);
+    try self.collapse(&self.columns, .column);
+    try self.collapse(&self.rows, .row);
 }
 
 // Empty repeat(auto-fit) tracks take no room, nor do the gaps beside them
-fn collapse(self: *GridLayout, side: *Side, axis: Axis) void {
+fn collapse(self: *GridLayout, side: *Side, axis: Axis) !void {
     const first, const end = side.fitted;
     if (first == end) {
         return;
@@ -441,7 +504,7 @@ fn collapse(self: *GridLayout, side: *Side, axis: Axis) void {
         track.collapsed = true;
     }
     for (self.items.items) |*item| {
-        for (item.on(axis).of(side.tracks)) |*track| {
+        for (try side.tracksOf(item.on(axis).*)) |*track| {
             track.collapsed = false;
         }
     }
@@ -454,78 +517,92 @@ fn collapse(self: *GridLayout, side: *Side, axis: Axis) void {
 
 // Counts the tracks of grid-template-areas, and names the lines around each
 // area (§7.3)
-fn nameAreas(self: *GridLayout) !void {
+fn nameAreas(self: *GridLayout, allocator: Allocator) !void {
     const Named = struct {
-        name: []const u8,
         column: Edges,
         row: Edges,
 
         const Edges = struct { start: u32, end: u32 };
     };
-    var areas: std.ArrayList(Named) = .empty;
+    const most = @min(self.most, max_tracks);
+    var areas: std.StringHashMapUnmanaged(Named) = .empty;
     var tokens: Tokens = .{ .rest = self.template.areas };
     var row: u32 = 0;
     while (tokens.next()) |token| {
         if (token[0] != '"' and token[0] != '\'') {
             continue;
         }
+        if (row == most) {
+            break;
+        }
+        try checkTerminated(self.owner);
         var column: u32 = 0;
         var cells = std.mem.tokenizeAny(u8, std.mem.trim(u8, token, "\"'"), &std.ascii.whitespace);
-        while (cells.next()) |cell| : (column += 1) {
+        while (cells.next()) |cell| {
+            if (column == most) {
+                break;
+            }
+            defer column += 1;
             if (cell[0] == '.') {
                 continue;
             }
-            for (areas.items) |*area| {
-                if (std.mem.eql(u8, area.name, cell)) {
-                    area.column.end = @max(area.column.end, column + 1);
-                    area.row.end = row + 1;
-                    break;
-                }
-            } else {
-                try areas.append(self.allocator, .{ .name = cell, .column = .{ .start = column, .end = column + 1 }, .row = .{ .start = row, .end = row + 1 } });
+            if (areas.getPtr(cell)) |area| {
+                area.column.end = @max(area.column.end, column + 1);
+                area.row.end = row + 1;
+            } else if (areas.count() < max_areas) {
+                try areas.put(allocator, cell, .{ .column = .{ .start = column, .end = column + 1 }, .row = .{ .start = row, .end = row + 1 } });
             }
         }
         self.columns.explicit = @max(self.columns.explicit, column);
         row += 1;
     }
     self.rows.explicit = row;
-    for (areas.items) |area| {
-        inline for (.{ .{ &self.columns, area.column }, .{ &self.rows, area.row } }) |entry| {
+    var it = areas.iterator();
+    while (it.next()) |area| {
+        const name = area.key_ptr.*;
+        inline for (.{ .{ &self.columns, area.value_ptr.column }, .{ &self.rows, area.value_ptr.row } }) |entry| {
             const side, const edges = entry;
-            try side.addName(self.allocator, try std.mem.concat(self.allocator, u8, &.{ area.name, "-start" }), edges.start);
-            try side.addName(self.allocator, try std.mem.concat(self.allocator, u8, &.{ area.name, "-end" }), edges.end);
+            try side.addName(allocator, try std.mem.concat(allocator, u8, &.{ name, "-start" }), edges.start);
+            try side.addName(allocator, try std.mem.concat(allocator, u8, &.{ name, "-end" }), edges.end);
         }
     }
 }
 
 // The tracks a grid-template-columns or grid-template-rows lists. `size`: see
 // place.
-fn listTracks(self: *const GridLayout, side: *Side, text: []const u8, size: ?f64) ![]const Track {
-    var list: TrackList = .{ .layout = self, .side = side, .text = text, .size = size };
-    try list.add(text);
+fn listTracks(self: *const GridLayout, allocator: Allocator, side: *Side, text: []const u8, size: ?f64) ![]const Track {
+    var list: TrackList = .{ .allocator = allocator, .layout = self, .side = side, .text = text, .size = size, .most = @min(self.most, max_tracks) };
+    try list.add(text, .list);
     try list.endRow();
     return list.tracks.items;
 }
 
 const TrackList = struct {
+    allocator: Allocator,
     layout: *const GridLayout,
     side: *Side,
     text: []const u8,
     size: ?f64,
+    most: u32,
     tracks: std.ArrayList(Track) = .empty,
     // After the string of a row, whose size comes next (grid-template)
     in_row: bool = false,
+    // A repeat(auto-fill) or repeat(auto-fit) was: there's one at most
+    filled: bool = false,
 
-    fn add(self: *TrackList, text: []const u8) !void {
-        const allocator = self.layout.allocator;
+    const Kind = enum { list, repeated };
+    const Error = error{ OutOfMemory, Terminated };
+
+    fn add(self: *TrackList, text: []const u8, kind: Kind) Error!void {
         var tokens: Tokens = .{ .rest = text };
         while (tokens.next()) |token| {
+            try checkTerminated(self.layout.owner);
             switch (token[0]) {
                 '[' => {
                     try self.endRow();
                     var names = std.mem.tokenizeAny(u8, std.mem.trim(u8, token, "[]"), &std.ascii.whitespace);
                     while (names.next()) |name| {
-                        try self.side.addName(allocator, name, @intCast(self.tracks.items.len));
+                        try self.side.addName(self.allocator, name, @intCast(self.tracks.items.len));
                     }
                 },
                 '"', '\'' => {
@@ -535,12 +612,22 @@ const TrackList = struct {
                 else => {
                     self.in_row = false;
                     if (Tokens.repeat(token)) |args| {
+                        if (kind == .repeated) {
+                            // repeat() doesn't nest
+                            continue;
+                        }
                         try self.addRepeat(args[0], args[1]);
-                    } else if (std.ascii.eqlIgnoreCase(token, "none") == false and self.tracks.items.len < max_tracks) {
-                        try self.tracks.append(allocator, self.layout.trackOf(token, self.size));
+                    } else if (std.ascii.eqlIgnoreCase(token, "none") == false) {
+                        try self.addTrack(self.layout.trackOf(token, self.size));
                     }
                 },
             }
+        }
+    }
+
+    fn addTrack(self: *TrackList, track: Track) !void {
+        if (self.tracks.items.len < self.most) {
+            try self.tracks.append(self.allocator, track);
         }
     }
 
@@ -548,20 +635,40 @@ const TrackList = struct {
     fn endRow(self: *TrackList) !void {
         if (self.in_row) {
             self.in_row = false;
-            try self.tracks.append(self.layout.allocator, .{});
+            try self.addTrack(.{});
         }
     }
 
-    // Of a list that has no other: repeat() doesn't nest
-    fn addRepeat(self: *TrackList, times: []const u8, list: []const u8) std.mem.Allocator.Error!void {
+    fn addRepeat(self: *TrackList, times: []const u8, list: []const u8) Error!void {
         const fits = std.ascii.eqlIgnoreCase(times, "auto-fit");
-        const count = if (fits or std.ascii.eqlIgnoreCase(times, "auto-fill")) self.fillCount(list) else std.fmt.parseInt(u32, times, 10) catch return;
+        const fills = fits or std.ascii.eqlIgnoreCase(times, "auto-fill");
+        if (fills and self.filled) {
+            return;
+        }
+        self.filled = self.filled or fills;
+        const count = if (fills) self.fillCount(list) else std.fmt.parseInt(u32, times, 10) catch return;
+        if (count == 0) {
+            return;
+        }
+        const names = &self.side.names;
         const first: u32 = @intCast(self.tracks.items.len);
-        for (0..count) |_| {
-            if (self.tracks.items.len >= max_tracks) {
+        const first_name = names.items.len;
+        try self.add(list, .repeated);
+        const tracks: u32 = @intCast(self.tracks.items.len - first);
+        const named = names.items.len - first_name;
+        // The others are as the first
+        for (1..count) |i| {
+            if (tracks == 0 or self.tracks.items.len == self.most) {
                 break;
             }
-            try self.add(list);
+            for (0..tracks) |track| {
+                try self.addTrack(self.tracks.items[first + track]);
+            }
+            for (0..@min(named, max_names -| names.items.len)) |at| {
+                var name = names.items[first_name + at];
+                name.line = @intCast(@min(name.line + i * tracks, self.most));
+                try names.append(self.allocator, name);
+            }
         }
         if (fits) {
             self.side.fitted = .{ first, @intCast(self.tracks.items.len) };
@@ -572,8 +679,8 @@ const TrackList = struct {
     // of the list, once when that isn't known (§7.2.3.2)
     fn fillCount(self: *const TrackList, list: []const u8) u32 {
         const size = self.size orelse return 1;
-        const others = self.extentOf(self.text);
-        const one = self.extentOf(list);
+        const others = self.extentOf(self.text, .list);
+        const one = self.extentOf(list, .repeated);
         const gap = self.side.gap;
         const free = size + gap - others.size - others.count * gap;
         return @intFromFloat(std.math.clamp(@floor((free + 1e-6) / (@max(1, one.size) + one.count * gap)), 1, max_tracks));
@@ -583,7 +690,7 @@ const TrackList = struct {
 
     // What a list's tracks take when nothing is in them, but for its
     // repeat(auto-fill)'s
-    fn extentOf(self: *const TrackList, text: []const u8) Extent {
+    fn extentOf(self: *const TrackList, text: []const u8, kind: Kind) Extent {
         var extent: Extent = .{};
         var tokens: Tokens = .{ .rest = text };
         while (tokens.next()) |token| {
@@ -591,8 +698,11 @@ const TrackList = struct {
                 continue;
             }
             if (Tokens.repeat(token)) |args| {
+                if (kind == .repeated) {
+                    continue;
+                }
                 const times = std.fmt.parseInt(u32, args[0], 10) catch continue;
-                const one = self.extentOf(args[1]);
+                const one = self.extentOf(args[1], .repeated);
                 extent.size += one.size * @as(f64, @floatFromInt(times));
                 extent.count += one.count * @as(f64, @floatFromInt(times));
                 continue;
@@ -636,19 +746,22 @@ fn breadthOf(self: *const GridLayout, token: []const u8, size: ?f64) Breadth {
     return .{ .px = floorUnit(px) };
 }
 
-// All of a side's tracks: the `listed` ones, with the implicit ones around
-// them, which the sizes of `added` (grid-auto-columns) go round (§7.6)
-fn allTracks(self: *const GridLayout, side: Side, listed: []const Track, added: []const u8, size: ?f64, count: usize) ![]Track {
+// A side's tracks: the `listed` ones, with the implicit ones around them,
+// which the sizes of `added` (grid-auto-columns) go round (§7.6)
+fn fillTracks(self: *const GridLayout, side: Side, listed: []const Track, added: []const u8, size: ?f64) !void {
     var sizes: std.ArrayList(Track) = .empty;
     var tokens: Tokens = .{ .rest = added };
     while (tokens.next()) |token| {
+        try checkTerminated(self.owner);
+        if (sizes.items.len == max_tracks) {
+            break;
+        }
         try sizes.append(self.allocator, self.trackOf(token, size));
     }
     if (sizes.items.len == 0) {
         try sizes.append(self.allocator, .{});
     }
-    const tracks = try self.allocator.alloc(Track, count);
-    for (tracks, 0..) |*track, i| {
+    for (side.tracks, 0..) |*track, i| {
         track.* = if (i < side.leading)
             sizes.items[sizes.items.len - 1 - (side.leading - 1 - i) % sizes.items.len]
         else if (i - side.leading < listed.len)
@@ -656,7 +769,6 @@ fn allTracks(self: *const GridLayout, side: Side, listed: []const Track, added: 
         else
             sizes.items[(i - side.leading - listed.len) % sizes.items.len];
     }
-    return tracks;
 }
 
 // Whether an item's content sized one of the columns. `width`: see place.
@@ -670,19 +782,20 @@ fn sizeColumns(self: *GridLayout, width: ?f64, comptime mode: layout.ContentMode
     const widest = if (mode == .min) .full else mode;
     var needs: std.ArrayList(Need) = .empty;
     for (self.items.items) |*item| {
-        const spanned = item.column.of(self.columns.tracks);
+        const spanned = try self.columns.tracksOf(item.column);
         if (space.readsContent(spanned) == false) {
             continue;
         }
+        const flexible = crossesFlexible(spanned);
         const size: layout.GridContribution = if (item.el) |el|
-            layout.widthContributions(el, widest, hasAutomaticMinimum(spanned), self.owner)
+            layout.widthContributions(el, widest, hasAutomaticMinimum(spanned, flexible), self.owner)
         else blk: {
             const min = self.textWidth(item, .min);
             break :blk .{ .least = min, .min = min, .max = @max(min, self.textWidth(item, widest)) };
         };
-        try needs.append(self.allocator, .{ .span = item.column, .size = size });
+        try needs.append(self.allocator, .{ .span = item.column, .size = size, .flexible = flexible });
     }
-    self.columns.sizeTracks(space, needs.items);
+    try self.columns.sizeTracks(space, needs.items);
     return needs.items.len > 0;
 }
 
@@ -696,13 +809,13 @@ fn textWidth(self: *const GridLayout, item: *const Item, comptime mode: layout.C
 
 // Reads each item's own height: the one it adds to the rows its content sizes,
 // or keeps
-fn measureHeights(self: *GridLayout, space: Space) void {
+fn measureHeights(self: *GridLayout, space: Space) !void {
     for (self.items.items) |*item| {
         const el = item.el orelse {
             item.height = self.textHeight(item);
             continue;
         };
-        if (space.readsContent(item.row.of(self.rows.tracks)) or layout.takesAreaHeight(el, self.owner) == false) {
+        if (space.readsContent(try self.rows.tracksOf(item.row)) or layout.takesAreaHeight(el, self.owner) == false) {
             item.height = layout.boxHeight(el, self.owner);
         }
     }
@@ -726,24 +839,25 @@ fn textHeight(self: *const GridLayout, item: *const Item) f64 {
 fn sizeRows(self: *GridLayout, space: Space) !void {
     var needs: std.ArrayList(Need) = .empty;
     for (self.items.items) |*item| {
-        const spanned = item.row.of(self.rows.tracks);
+        const spanned = try self.rows.tracksOf(item.row);
         const height = item.height orelse continue;
         if (space.readsContent(spanned) == false) {
             continue;
         }
+        const flexible = crossesFlexible(spanned);
         const size: layout.GridContribution = if (item.el) |el|
-            layout.heightContributions(el, height, hasAutomaticMinimum(spanned), self.owner)
+            layout.heightContributions(el, height, hasAutomaticMinimum(spanned, flexible), self.owner)
         else
             .{ .least = height, .min = height, .max = height };
-        try needs.append(self.allocator, .{ .span = item.row, .size = size });
+        try needs.append(self.allocator, .{ .span = item.row, .size = size, .flexible = flexible });
     }
-    self.rows.sizeTracks(space, needs.items);
+    try self.rows.sizeTracks(space, needs.items);
 }
 
 // Whether an item is at least as large as its content in these tracks (§6.6):
 // not when it spans several, one of them flexible
-fn hasAutomaticMinimum(tracks: []const Track) bool {
-    return tracks.len == 1 or crossesFlexible(tracks) == false;
+fn hasAutomaticMinimum(tracks: []const Track, flexible: bool) bool {
+    return tracks.len == 1 or flexible == false;
 }
 
 fn crossesFlexible(tracks: []const Track) bool {
@@ -769,121 +883,245 @@ fn areaOf(tracks: []const Track) Area {
 // ones), or a column after the other.
 const Placement = struct {
     allocator: Allocator,
+    layout: *const GridLayout,
     // By `order`
     items: []*Item,
     major: Axis,
     minor: Axis,
     dense: bool,
-    // The cells taken: `stride` for each major track
-    taken: std.DynamicBitSetUnmanaged = .{},
-    stride: usize = 0,
+    // What those placed take, by minor track
+    taken: std.ArrayList(Taken) = .empty,
+    ranges: usize = 0,
+    // Past the last major track taken
+    end: u32 = 0,
+    // See freeFrom
+    window: std.ArrayList(Cell) = .empty,
+
+    // Ranges there are at most. Past it, each item goes after all the others.
+    const max_ranges = 2_000_000;
+
+    const Cell = struct { major: u32 = 0, minor: u32 = 0 };
+
+    // Where the search for a place goes on from. A dense one starts over for
+    // each item, but one of the same shape finds taken what the last found so.
+    const Search = struct {
+        // The track it's locked to
+        line: ?i32 = null,
+        size: Cell = .{},
+    };
+    const Searches = std.AutoHashMapUnmanaged(Search, Cell);
+
+    // The major tracks taken on a minor one: ranges, in order, with free ones
+    // between them
+    const Taken = struct {
+        ranges: std.ArrayList(Range) = .empty,
+
+        const Range = struct {
+            start: u32,
+            // Past its last
+            end: u32,
+
+            fn endsBefore(track: u32, range: Range) bool {
+                return range.end < track;
+            }
+        };
+
+        // The first of `len` free ones in a row, from `from` on
+        fn freeFrom(self: *const Taken, from: u32, len: u32) u32 {
+            const ranges = self.ranges.items;
+            if (ranges.len == 0 or ranges[ranges.len - 1].end <= from) {
+                return from;
+            }
+            var first = from;
+            for (ranges[std.sort.partitionPoint(Range, ranges, from + 1, Range.endsBefore)..]) |range| {
+                if (range.start >= first + len) {
+                    break;
+                }
+                first = range.end;
+            }
+            return first;
+        }
+
+        // One with those it touches
+        fn add(self: *Taken, allocator: Allocator, range: Range) !void {
+            const ranges = self.ranges.items;
+            if (ranges.len == 0 or ranges[ranges.len - 1].end < range.start) {
+                return self.ranges.append(allocator, range);
+            }
+            const first = std.sort.partitionPoint(Range, ranges, range.start, Range.endsBefore);
+            var joined = range;
+            var end = first;
+            while (end < ranges.len and ranges[end].start <= range.end) : (end += 1) {
+                joined.start = @min(joined.start, ranges[end].start);
+                joined.end = @max(joined.end, ranges[end].end);
+            }
+            try self.ranges.replaceRange(allocator, first, end - first, &.{joined});
+        }
+    };
 
     // `explicit`: the minor tracks there are without the items
     fn run(self: *Placement, explicit: u32) !void {
-        var count = explicit;
-        var locked: usize = 0;
+        var count = @max(explicit, 1);
         for (self.items) |item| {
-            const minor = item.on(self.minor);
-            count = @max(count, minor.end());
-            if (minor.start == null and item.on(self.major).start != null) {
-                locked += minor.len;
-            }
+            count = @max(count, item.on(self.minor).end());
         }
-        count = @max(count, 1);
-        // Those locked to a major track can go past the others
-        self.stride = count + locked;
 
         // The ones placed on both axes
         for (self.items) |item| {
-            if (item.on(self.major).start != null and item.on(self.minor).start != null) {
-                try self.take(item);
-            }
+            const major = item.on(self.major).start orelse continue;
+            const minor = item.on(self.minor).start orelse continue;
+            try self.take(item, .{ .major = @intCast(major), .minor = @intCast(minor) });
         }
         // The ones locked to a major track, each after those before it there
-        var reached: std.AutoHashMapUnmanaged(i32, u32) = .empty;
+        var locked: Searches = .empty;
         for (self.items) |item| {
-            const minor = item.on(self.minor);
             const start = item.on(self.major).start orelse continue;
-            if (minor.start != null) {
+            if (item.on(self.minor).start != null) {
                 continue;
             }
-            const last = try reached.getOrPutValue(self.allocator, start, 0);
-            minor.start = if (self.dense) 0 else @intCast(last.value_ptr.*);
-            while (self.isTaken(item)) {
-                minor.start.? += 1;
-            }
-            last.value_ptr.* = minor.end();
-            count = @max(count, minor.end());
-            try self.take(item);
+            const size = self.sizeOf(item);
+            const last = try locked.getOrPutValue(self.allocator, .{ .line = start, .size = if (self.dense) size else .{} }, .{});
+            try self.take(item, self.freeAlong(.{ .major = @intCast(start), .minor = last.value_ptr.minor }, size));
+            last.value_ptr.minor = item.on(self.minor).end();
+            count = @max(count, last.value_ptr.minor);
         }
         // The others, from a cursor that only goes forward
-        var major_at: i32 = 0;
-        var minor_at: i32 = 0;
+        var cursor: Cell = .{};
+        var searches: Searches = .empty;
         for (self.items) |item| {
-            const major = item.on(self.major);
-            const minor = item.on(self.minor);
-            if (major.start != null) {
+            if (item.on(self.major).start != null) {
                 continue;
             }
+            const line = item.on(self.minor).start;
+            const size = self.sizeOf(item);
+            const search: Search = .{ .line = line, .size = size };
             if (self.dense) {
-                major_at = 0;
-                minor_at = 0;
+                cursor = searches.get(search) orelse .{};
             }
-            if (minor.start) |start| {
-                if (start < minor_at) {
-                    major_at += 1;
+            if (line) |start| {
+                if (start < cursor.minor) {
+                    cursor.major += 1;
                 }
-                minor_at = start;
-                major.start = major_at;
-                while (self.isTaken(item)) {
-                    major.start.? += 1;
-                }
-                major_at = major.start.?;
+                cursor.minor = @intCast(start);
+                cursor.major = try self.freeDown(cursor, size);
             } else {
-                while (true) {
-                    major.start = major_at;
-                    minor.start = minor_at;
-                    if (minor.end() > count) {
-                        major_at += 1;
-                        minor_at = 0;
-                    } else if (self.isTaken(item)) {
-                        minor_at += 1;
-                    } else {
-                        break;
-                    }
-                }
+                cursor = try self.freeFrom(cursor, size, count);
             }
-            try self.take(item);
+            try self.take(item, cursor);
+            if (self.dense) {
+                try searches.put(self.allocator, search, cursor);
+            }
         }
     }
 
-    fn isTaken(self: *const Placement, item: *Item) bool {
-        const major = item.on(self.major);
-        const minor = item.on(self.minor);
-        const first: usize = @intCast(minor.start.?);
-        for (@as(usize, @intCast(major.start.?))..major.end()) |track| {
-            for (track * self.stride + first..track * self.stride + minor.end()) |cell| {
-                if (cell >= self.taken.bit_length) {
-                    return false;
-                }
-                if (self.taken.isSet(cell)) {
-                    return true;
-                }
-            }
-        }
-        return false;
+    fn sizeOf(self: *const Placement, item: *Item) Cell {
+        return .{ .major = item.on(self.major).len, .minor = item.on(self.minor).len };
     }
 
-    fn take(self: *Placement, item: *Item) !void {
+    fn isFull(self: *const Placement) bool {
+        return self.ranges >= max_ranges;
+    }
+
+    // The first of `len` free major tracks in a row on a minor one
+    fn freeOn(self: *const Placement, minor: u32, from: u32, len: u32) u32 {
+        return if (minor < self.taken.items.len) self.taken.items[minor].freeFrom(from, len) else from;
+    }
+
+    // The first place from `from` on, on the major tracks it's at
+    fn freeAlong(self: *const Placement, from: Cell, size: Cell) Cell {
+        var first = from;
+        if (self.isFull()) {
+            return first;
+        }
+        var minor = from.minor;
+        while (minor < @min(first.minor + size.minor, self.taken.items.len)) : (minor += 1) {
+            if (self.freeOn(minor, from.major, size.major) != from.major) {
+                first.minor = minor + 1;
+            }
+        }
+        return first;
+    }
+
+    // The major track of the first place from `from` on, on the minor tracks
+    // it's at
+    fn freeDown(self: *const Placement, from: Cell, size: Cell) !u32 {
+        var major = from.major;
+        if (self.isFull()) {
+            return @max(major, self.end);
+        }
+        // Goes round them until they all are free from the same one. Those
+        // nothing was put on are from any.
+        const count = @min(from.minor + size.minor, self.taken.items.len) -| from.minor;
+        var agreed: usize = 0;
+        var i: usize = 0;
+        while (agreed < count) : (i = (i + 1) % count) {
+            try checkTerminated(self.layout.owner);
+            const free = self.taken.items[from.minor + i].freeFrom(major, size.major);
+            agreed = if (free == major) agreed + 1 else 1;
+            major = free;
+        }
+        return major;
+    }
+
+    // The first place from `from` on, a major track after the other, across
+    // `count` minor ones: at least as many as `size` has
+    fn freeFrom(self: *Placement, from: Cell, size: Cell, count: u32) !Cell {
+        if (self.isFull()) {
+            return .{ .major = @max(from.major, self.end) };
+        }
+        var at = from;
+        while (at.major < self.layout.most) {
+            try checkTerminated(self.layout.owner);
+            // Each minor track is free from some major one on. Those of a
+            // place all are from the last of them: the first place can't be
+            // before the least of that, and those before at.minor weren't
+            // looked at.
+            var least: u32 = if (at.minor > 0) at.major + 1 else std.math.maxInt(u32);
+            // The ones that can be the last in the places that end past here
+            const window = &self.window;
+            window.clearRetainingCapacity();
+            var first: usize = 0;
+            for (at.minor..count) |i| {
+                const minor: u32 = @intCast(i);
+                const free = self.freeOn(minor, at.major, size.major);
+                while (window.items.len > first and window.items[window.items.len - 1].major <= free) {
+                    window.items.len -= 1;
+                }
+                try window.append(self.allocator, .{ .major = free, .minor = minor });
+                if (minor + 1 < at.minor + size.minor) {
+                    continue;
+                }
+                const start = minor + 1 - size.minor;
+                if (window.items[first].minor < start) {
+                    first += 1;
+                }
+                if (window.items[first].major == at.major) {
+                    return .{ .major = at.major, .minor = start };
+                }
+                least = @min(least, window.items[first].major);
+            }
+            at = .{ .major = least };
+        }
+        return at;
+    }
+
+    fn take(self: *Placement, item: *Item, at: Cell) !void {
+        try checkTerminated(self.layout.owner);
         const major = item.on(self.major);
         const minor = item.on(self.minor);
-        const length = major.end() * self.stride;
-        if (length > self.taken.bit_length) {
-            try self.taken.resize(self.allocator, @max(length, self.taken.bit_length * 2), false);
+        major.settle(at.major, self.layout.most);
+        minor.settle(at.minor, self.layout.most);
+        self.end = @max(self.end, major.end());
+        if (self.isFull()) {
+            return;
         }
-        const first: usize = @intCast(minor.start.?);
-        for (@as(usize, @intCast(major.start.?))..major.end()) |track| {
-            self.taken.setRangeValue(.{ .start = track * self.stride + first, .end = track * self.stride + minor.end() }, true);
+        if (minor.end() > self.taken.items.len) {
+            try self.taken.appendNTimes(self.allocator, .{}, minor.end() - self.taken.items.len);
+        }
+        for (self.taken.items[@intCast(minor.start.?)..minor.end()]) |*taken| {
+            self.ranges -= taken.ranges.items.len;
+            try taken.add(self.allocator, .{ .start = @intCast(major.start.?), .end = major.end() });
+            self.ranges += taken.ranges.items.len;
         }
     }
 };
@@ -967,9 +1205,17 @@ const Space = struct {
 const Need = struct {
     span: Span,
     size: layout.GridContribution,
+    // Whether one of them is flexible
+    flexible: bool,
 
-    fn isShorter(_: void, a: Need, b: Need) bool {
-        return a.span.len < b.span.len;
+    // Those in one track, then those that share two, three... and last the
+    // ones that cross a flexible one, together (§12.5)
+    fn isBefore(_: void, a: Need, b: Need) bool {
+        return a.step() < b.step();
+    }
+
+    fn step(self: Need) u32 {
+        return if (self.flexible) std.math.maxInt(u32) else self.span.len;
     }
 };
 
@@ -1017,20 +1263,27 @@ const Phase = enum {
 
 const Name = struct {
     hash: u16,
-    line: u32,
     edge: Edge,
+    line: u32,
 
     // [foo] names a line for either edge of an item, an area foo's start
     // (or [foo-start]) for a start only
-    const Edge = enum { any, start, end };
+    const Edge = enum(u8) { any, start, end };
 
     fn isBefore(_: void, a: Name, b: Name) bool {
-        return a.line < b.line;
+        const order = a.compare(b.hash, b.edge);
+        return if (order == .eq) a.line < b.line else order == .lt;
+    }
+
+    fn compare(self: Name, hash: u16, edge: Edge) std.math.Order {
+        const order = std.math.order(self.hash, hash);
+        return if (order == .eq) std.math.order(@backingInt(self.edge), @backingInt(edge)) else order;
     }
 };
 
 // One of the grid's axes: its tracks, the implicit ones included
 const Side = struct {
+    owner: *Frame,
     gap: f64,
     tracks: []Track = &.{},
     // How many of the tracks are before the explicit grid's first
@@ -1039,10 +1292,13 @@ const Side = struct {
     // The explicit ones repeat(auto-fit) added: from the first, to before the
     // second
     fitted: [2]u32 = .{ 0, 0 },
-    // By line, once sortNames ran
+    // By hash, edge and line, each once, when sortNames ran
     names: std.ArrayList(Name) = .empty,
 
     fn addName(self: *Side, allocator: Allocator, name: []const u8, line: u32) !void {
+        if (self.names.items.len >= max_names) {
+            return;
+        }
         try self.names.append(allocator, .{ .hash = StyleManager.gridNameHash(name), .line = line, .edge = .any });
         inline for (.{ .{ "-start", .start }, .{ "-end", .end } }) |suffix| {
             if (std.mem.cutSuffix(u8, name, suffix[0])) |area| {
@@ -1052,7 +1308,30 @@ const Side = struct {
     }
 
     fn sortNames(self: *Side) void {
-        std.mem.sort(Name, self.names.items, {}, Name.isBefore);
+        const names = self.names.items;
+        std.mem.sort(Name, names, {}, Name.isBefore);
+        var count: usize = 0;
+        for (names) |name| {
+            if (count == 0 or std.meta.eql(name, names[count - 1]) == false) {
+                names[count] = name;
+                count += 1;
+            }
+        }
+        self.names.items.len = count;
+    }
+
+    // The lines of that name, in order
+    fn linesNamed(self: *const Side, hash: u16, edge: Name.Edge) []const Name {
+        const Key = struct {
+            hash: u16,
+            edge: Name.Edge,
+
+            fn compare(key: @This(), name: Name) std.math.Order {
+                return name.compare(key.hash, key.edge).invert();
+            }
+        };
+        const first, const end = std.sort.equalRange(Name, self.names.items, Key{ .hash = hash, .edge = edge }, Key.compare);
+        return self.names.items[first..end];
     }
 
     fn spanOf(self: *const Side, from: Line, to: Line) Span {
@@ -1069,31 +1348,27 @@ const Side = struct {
             }
             return if (line.number > 0) @as(i32, line.number) - 1 else last + 1 + line.number;
         }
-        const names = self.names.items;
         if (line.number == 0) {
-            for (names) |name| {
-                if (name.hash == line.name and name.edge == edge) {
-                    return @intCast(name.line);
-                }
+            const areas = self.linesNamed(line.name, edge);
+            if (areas.len > 0) {
+                return @intCast(areas[0].line);
             }
         }
         // The n-th of that name, from the end when negative. Every line past
         // the explicit grid has it too.
-        var left: i32 = if (line.number == 0) 1 else line.number;
-        const step: i32 = if (left > 0) 1 else -1;
-        var seen: ?u32 = null;
-        for (0..names.len) |i| {
-            const name = names[if (step > 0) i else names.len - 1 - i];
-            if (name.hash != line.name or name.edge != .any or name.line == seen) {
-                continue;
-            }
-            seen = name.line;
-            left -= step;
-            if (left == 0) {
-                return @intCast(name.line);
-            }
+        const named = self.linesNamed(line.name, .any);
+        const count: i32 = @intCast(named.len);
+        const number: i32 = if (line.number == 0) 1 else line.number;
+        if (number > 0) {
+            return if (number > count) last + number - count else @intCast(named[@intCast(number - 1)].line);
         }
-        return if (step > 0) last + left else left;
+        return if (number < -count) number + count else @intCast(named[@intCast(count + number)].line);
+    }
+
+    // Those a span is on. An item can be on all of them, and so can the next.
+    fn tracksOf(self: *const Side, span: Span) ![]Track {
+        try checkTerminated(self.owner);
+        return span.of(self.tracks);
     }
 
     // What the tracks take together, with the gaps between them
@@ -1117,7 +1392,7 @@ const Side = struct {
 
     // The track sizing algorithm (§12.3), and where each track starts then.
     // `needs`: those of the items in tracks that read them.
-    fn sizeTracks(self: *Side, space: Space, needs: []Need) void {
+    fn sizeTracks(self: *Side, space: Space, needs: []Need) !void {
         for (self.tracks) |*track| {
             track.size = switch (track.min) {
                 .px => |px| px,
@@ -1128,80 +1403,77 @@ const Side = struct {
                 else => inf,
             };
         }
-        // Those in one track, then those that share two, three... and last
-        // the ones that cross a flexible one, together (§12.5)
-        std.mem.sort(Need, needs, {}, Need.isShorter);
+        std.mem.sort(Need, needs, {}, Need.isBefore);
         var rest = needs;
         while (rest.len > 0) {
             var count: usize = 1;
-            while (count < rest.len and rest[count].span.len == rest[0].span.len) {
+            while (count < rest.len and rest[count].step() == rest[0].step()) {
                 count += 1;
             }
-            self.accommodate(rest[0..count], false);
+            try self.accommodate(rest[0..count]);
             rest = rest[count..];
         }
-        self.accommodate(needs, true);
         for (self.tracks) |*track| {
             if (track.limit == inf) {
                 track.limit = track.size;
             }
         }
-        self.growToLimits(space);
-        self.expandFlexible(space, needs);
+        try self.growToLimits(space);
+        try self.expandFlexible(space, needs);
         if (space.content == .stretch and space.least == false) {
-            self.stretch(space.size orelse space.min);
+            try self.stretch(space.size orelse space.min);
         }
         self.setStarts(space);
     }
 
-    // Grows the tracks until these items fit, whose spans are as long, or
-    // that cross a flexible track (`flexible`: only those grow then)
-    fn accommodate(self: *Side, needs: []const Need, flexible: bool) void {
+    // Grows the tracks until these items fit, which are of one step (see
+    // Need.isBefore). Only those they span change.
+    fn accommodate(self: *Side, needs: []const Need) !void {
+        // Then only the flexible ones grow
+        const flexible = needs[0].flexible;
         for (std.enums.values(Phase)) |phase| {
             if (phase == .intrinsic_maximum) {
                 if (flexible) {
                     // Its limit isn't its items'
                     break;
                 }
-                for (self.tracks) |*track| {
-                    track.limit = @max(track.limit, track.size);
+                for (needs) |need| {
+                    for (try self.tracksOf(need.span)) |*track| {
+                        track.limit = @max(track.limit, track.size);
+                    }
                 }
             }
-            var grew = false;
             for (needs) |need| {
-                const spanned = need.span.of(self.tracks);
-                if (crossesFlexible(spanned) == flexible) {
-                    self.distribute(phase, spanned, need.size, flexible);
-                    grew = true;
-                }
+                try self.distribute(phase, try self.tracksOf(need.span), need.size, flexible);
             }
-            if (grew == false) {
-                break;
-            }
-            for (self.tracks) |*track| {
-                if (track.touched == false) {
-                    continue;
+            for (needs) |need| {
+                for (try self.tracksOf(need.span)) |*track| {
+                    if (track.touched == false) {
+                        continue;
+                    }
+                    if (phase.growsLimits() == false) {
+                        track.size += track.planned;
+                    } else if (track.limit == inf) {
+                        track.limit = track.size + track.planned;
+                        track.growable = phase == .intrinsic_maximum;
+                    } else {
+                        track.limit += track.planned;
+                    }
+                    track.planned = 0;
+                    track.touched = false;
                 }
-                if (phase.growsLimits() == false) {
-                    track.size += track.planned;
-                } else if (track.limit == inf) {
-                    track.limit = track.size + track.planned;
-                    track.growable = phase == .intrinsic_maximum;
-                } else {
-                    track.limit += track.planned;
-                }
-                track.planned = 0;
-                track.touched = false;
             }
         }
-        for (self.tracks) |*track| {
-            track.growable = false;
+        for (needs) |need| {
+            for (try self.tracksOf(need.span)) |*track| {
+                track.growable = false;
+            }
         }
     }
 
     // Shares what an item needs past the tracks it spans among those the phase
     // grows (§12.5.1): up to their limits, then past them
-    fn distribute(self: *const Side, phase: Phase, spanned: []Track, size: layout.GridContribution, flexible: bool) void {
+    fn distribute(self: *const Side, phase: Phase, spanned: []Track, size: layout.GridContribution, flexible: bool) !void {
         const limits = phase.growsLimits();
         var extra = phase.contribution(size) - self.gapsIn(spanned);
         var affected: f64 = 0;
@@ -1237,7 +1509,7 @@ const Side = struct {
             }
             return;
         }
-        extra = share(spanned, extra);
+        extra = try self.share(spanned, extra);
         if (extra > 0) {
             var any = false;
             for (spanned) |track| {
@@ -1247,7 +1519,7 @@ const Side = struct {
                 track.open = phase.affects(track.*) and (any == false or phase.goesOn(track.*));
                 track.room = if (limits) track.fit - (if (track.limit == inf) track.size else track.limit) - track.added else inf;
             }
-            _ = share(spanned, extra);
+            _ = try self.share(spanned, extra);
         }
         for (spanned) |*track| {
             track.planned = @max(track.planned, track.added);
@@ -1255,7 +1527,7 @@ const Side = struct {
     }
 
     // Grows the tracks into the free space, up to their limits (§12.6)
-    fn growToLimits(self: *Side, space: Space) void {
+    fn growToLimits(self: *Side, space: Space) !void {
         if (space.least) {
             return;
         }
@@ -1272,14 +1544,14 @@ const Side = struct {
             track.open = track.limit > track.size;
             track.room = track.limit - track.size;
         }
-        _ = share(self.tracks, free);
+        _ = try self.share(self.tracks, free);
         for (self.tracks) |*track| {
             track.size += track.added;
         }
     }
 
     // Gives the flexible tracks what the others leave (§12.7)
-    fn expandFlexible(self: *Side, space: Space, needs: []const Need) void {
+    fn expandFlexible(self: *Side, space: Space, needs: []const Need) !void {
         if (space.least or crossesFlexible(self.tracks) == false) {
             return;
         }
@@ -1292,9 +1564,8 @@ const Side = struct {
                 }
             }
             for (needs) |need| {
-                const spanned = need.span.of(self.tracks);
-                if (crossesFlexible(spanned)) {
-                    fraction = @max(fraction, self.fractionOf(spanned, need.size.max));
+                if (need.flexible) {
+                    fraction = @max(fraction, try self.fractionOf(need.span.of(self.tracks), need.size.max));
                 }
             }
             var whole = self.total();
@@ -1311,7 +1582,7 @@ const Side = struct {
             if (size <= self.total()) {
                 return;
             }
-            fraction = self.fractionOf(self.tracks, size);
+            fraction = try self.fractionOf(self.tracks, size);
         }
         // In whole layout units: what one track loses goes to the next
         var lost: f64 = 0;
@@ -1332,12 +1603,14 @@ const Side = struct {
 
     // The size of 1fr when these tracks fill `size` (§12.7.1): one its content
     // makes larger than its share counts as it is
-    fn fractionOf(self: *const Side, tracks: []Track, size: f64) f64 {
+    fn fractionOf(self: *const Side, tracks: []Track, size: f64) !f64 {
         for (tracks) |*track| {
             track.open = track.max == .fr;
         }
+        const available = size - self.gapsIn(tracks);
         while (true) {
-            var left = size - self.gapsIn(tracks);
+            try checkTerminated(self.owner);
+            var left = available;
             var factors: f64 = 0;
             for (tracks) |track| {
                 if (track.open) {
@@ -1361,17 +1634,59 @@ const Side = struct {
     }
 
     // Gives the auto tracks what's left of `size` (§12.8)
-    fn stretch(self: *Side, size: f64) void {
+    fn stretch(self: *Side, size: f64) !void {
         const free = size - self.total();
         for (self.tracks) |*track| {
             track.added = 0;
             track.open = track.max == .auto;
             track.room = inf;
         }
-        _ = share(self.tracks, free);
+        _ = try self.share(self.tracks, free);
         for (self.tracks) |*track| {
             track.size += track.added;
         }
+    }
+
+    // Shares `amount` among the open tracks equally, each no further than its
+    // room. Returns what none had room for.
+    fn share(self: *const Side, tracks: []Track, amount: f64) !f64 {
+        var left = amount;
+        while (left > 0) {
+            try checkTerminated(self.owner);
+            var open: f64 = 0;
+            for (tracks) |track| {
+                open += @floatFromInt(@intFromBool(track.open));
+            }
+            if (open == 0) {
+                return left;
+            }
+            // One with less room than its part leaves the rest to the others
+            const part = left / open;
+            var filled = false;
+            for (tracks) |*track| {
+                if (track.open and track.room <= part) {
+                    const given = @max(0, track.room);
+                    track.added += given;
+                    left -= given;
+                    track.open = false;
+                    filled = true;
+                }
+            }
+            if (filled) {
+                continue;
+            }
+            // In whole layout units: the last takes what that leaves
+            for (tracks) |*track| {
+                if (track.open) {
+                    const given = if (open == 1) left else floorUnit(left / open);
+                    track.added += given;
+                    left -= given;
+                    open -= 1;
+                }
+            }
+            return 0;
+        }
+        return 0;
     }
 
     // Lines the tracks up, where the grid's content alignment puts them (§10.5)
@@ -1401,48 +1716,76 @@ const Side = struct {
     }
 };
 
-// Shares `amount` among the open tracks equally, each no further than its
-// room. Returns what none had room for.
-fn share(tracks: []Track, amount: f64) f64 {
-    var left = amount;
-    while (left > 0) {
-        var open: f64 = 0;
-        for (tracks) |track| {
-            open += @floatFromInt(@intFromBool(track.open));
-        }
-        if (open == 0) {
-            return left;
-        }
-        // One with less room than its part leaves the rest to the others
-        const part = left / open;
-        var filled = false;
-        for (tracks) |*track| {
-            if (track.open and track.room <= part) {
-                const given = @max(0, track.room);
-                track.added += given;
-                left -= given;
-                track.open = false;
-                filled = true;
-            }
-        }
-        if (filled) {
-            continue;
-        }
-        // In whole layout units: the last takes what that leaves
-        for (tracks) |*track| {
-            if (track.open) {
-                const given = if (open == 1) left else floorUnit(left / open);
-                track.added += given;
-                left -= given;
-                open -= 1;
-            }
-        }
-        return 0;
-    }
-    return 0;
-}
-
 // In Chrome's 1/64px layout unit
 fn floorUnit(size: f64) f64 {
     return @floor(size * 64 + 1e-6) / 64;
+}
+
+const testing = @import("../testing.zig");
+test "GridLayout: grids inside one another share their tracks" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const style_manager = &frame._style_manager;
+    const grid = try testingGrid(frame);
+
+    try testing.expectEqual(5000, placeOnRows(grid, null, frame).?.content);
+    try testing.expectEqual(0, style_manager.grid_tracks);
+
+    // As if it were in others that have them all
+    style_manager.grid_tracks = max_open_tracks;
+    defer style_manager.grid_tracks = 0;
+    try testing.expectEqual(min_placed_tracks, placeOnRows(grid, null, frame).?.content);
+    try testing.expectEqual(max_open_tracks, style_manager.grid_tracks);
+}
+
+test "GridLayout: a script being stopped doesn't finish its layout" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const grid = try testingGrid(frame);
+
+    var ls: lp.js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    const env = frame.js.env;
+    defer env.cancelTerminate();
+    {
+        // As for a script that reads a size
+        var caller: lp.js.Caller = undefined;
+        caller.initWithContext(frame.js, ls.local.handle);
+        defer caller.deinit();
+
+        // Stopped once the items are in
+        const arena = try frame.getArena("GridLayout.test");
+        defer arena.release();
+        var self: GridLayout = .init(arena.allocator(), grid, frame);
+        defer self.close();
+        try self.collect();
+        env.requestTerminate();
+        try testing.expectError(error.Terminated, self.place(null, null));
+
+        // and before
+        try testing.expectEqual(null, placeOnRows(grid, null, frame));
+        try testing.expectEqual(null, contentWidth(grid, .full, frame));
+        try testing.expectEqual(0, layout.contentHeight(grid, frame));
+    }
+    try testing.expectEqual(0, frame._style_manager.grid_tracks);
+
+    // What it was told isn't kept, and the stopped page can be drawn
+    try testing.expectEqual(true, env.terminatePending());
+    try testing.expectEqual(5000, layout.contentHeight(grid, frame));
+}
+
+// One item, on the 5000th row
+fn testingGrid(frame: *Frame) !*Element {
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const grid = try doc.createElement("body", null, frame);
+    try grid.setStyle("display: grid; grid-auto-rows: 1px", frame);
+    _ = try html.appendChild(grid.asNode(), frame);
+    const item = try doc.createElement("div", null, frame);
+    try item.setStyle("grid-row: 5000", frame);
+    _ = try grid.asNode().appendChild(item.asNode(), frame);
+    return grid;
 }

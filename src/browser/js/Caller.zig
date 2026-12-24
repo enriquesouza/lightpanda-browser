@@ -112,6 +112,12 @@ pub fn deinit(self: *Caller) void {
     const call_depth = ctx.call_depth - 1;
     ctx.call_depth = call_depth;
 
+    if (ctx.env.terminatePending()) {
+        // A layout given up on for the stop (GridLayout.checkTerminated) left
+        // zeros in the memos
+        ctx.env.dropLayouts();
+    }
+
     // Because of callbacks, calls can be nested. Because of this, we
     // can't clear the call_arena after _every_ call. Imagine we have
     //    arr.forEach((i) => { console.log(i); }
