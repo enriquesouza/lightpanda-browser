@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<style>
+  body { margin: 0 }
+  .column { display: flex; flex-direction: column; width: 400px; box-sizing: border-box }
+</style>
+<body>
+<div id=root></div>
+
+<script>
+  const root = document.getElementById('root');
+  // The [top, height] of each element with an id, from the column's top
+  const boxes = () => {
+    const top = root.firstElementChild.getBoundingClientRect().top;
+    return Object.fromEntries(Array.from(root.querySelectorAll('[id]'), (el) => {
+      const rect = el.getBoundingClientRect();
+      return [el.id, [rect.top - top, rect.height]];
+    }));
+  };
+  const show = (style, items) => {
+    root.innerHTML = `<div class=column style="${style}">${items}</div>`;
+    return boxes();
+  };
+</script>
+
+<script id=grows_into_it>
+  // One that grows takes what a min-height leaves, as it does a height's
+  const items = '<div id=a style="height: 50px"></div><div id=b style="flex: 1"><div id=c style="height: 20px"></div></div><div id=d style="height: 60px"></div>';
+  testing.expectEqual({ a: [0, 50], b: [50, 390], c: [50, 20], d: [440, 60] }, show('min-height: 500px', items));
+  testing.expectEqual({ a: [0, 50], b: [50, 390], c: [50, 20], d: [440, 60] }, show('height: 500px', items));
+  // ... no less than its content
+  testing.expectEqual({ a: [0, 50], b: [50, 20], c: [50, 20], d: [70, 60] }, show('min-height: 100px', items));
+  testing.expectEqual(130, root.firstChild.offsetHeight);
+  testing.expectEqual({ a: [0, 50], b: [50, 20], c: [50, 20], d: [70, 60] }, show('', items));
+  // The gaps, margins and padding aren't free, and a maximum leaves the rest
+  // to the others
+  testing.expectEqual(
+    { a: [15, 50], b: [80, 160], c: [250, 40] },
+    show('min-height: 300px; padding: 10px 0; gap: 10px', '<div id=a style="height: 50px; margin: 5px 0"></div><div id=b style="flex: 1"></div><div id=c style="flex: 1; max-height: 40px"></div>'),
+  );
+</script>
+
+<script id=nested>
+  // So do its own flex items
+  testing.expectEqual(
+    { a: [0, 300], b: [0, 30], c: [30, 270], d: [30, 20] },
+    show('min-height: 300px', '<div id=a style="flex: 1; display: flex; flex-direction: column"><div id=b style="height: 30px"></div><div id=c style="flex: 1"><div id=d style="height: 20px"></div></div></div>'),
+  );
+  testing.expectEqual(
+    { a: [0, 300], b: [0, 300], c: [140, 20] },
+    show('min-height: 300px', '<div id=a style="flex: 1; display: flex"><div id=b><div style="height: 10px"></div></div><div id=c style="height: 20px; align-self: center"></div></div>'),
+  );
+  // A percentage doesn't: the column has no definite height
+  testing.expectEqual(
+    { a: [0, 190], b: [0, 10], c: [190, 10] },
+    show('min-height: 200px', '<div id=a style="flex: 1"><div id=b style="height: 50%"><div style="height: 10px"></div></div></div><div id=c style="height: 10px"></div>'),
+  );
+</script>
+
+<script id=shrinks_to_the_maximum>
+  testing.expectEqual(
+    { a: [0, 50], b: [50, 120], c: [170, 30] },
+    show('max-height: 200px', '<div id=a style="height: 50px; flex-shrink: 0"></div><div id=b style="overflow: auto"><div style="height: 500px"></div></div><div id=c style="height: 30px; flex-shrink: 0"></div>'),
+  );
+  testing.expectEqual(200, root.firstChild.offsetHeight);
+</script>
+
+<script id=in_a_grid>
+  // As tall as its area, within its limits
+  root.innerHTML = `
+    <div style="display: grid; width: 600px; grid-template-columns: 200px 400px; grid-template-rows: auto 1fr">
+      <div id=photo style="grid-column: 2; grid-row: 1 / span 2"><div id=media class=column style="height: 100%; min-height: 620px; max-height: 632px"><div id=stage style="flex: 1; min-height: 0"></div><div id=foot style="height: 90px"></div></div></div>
+      <div id=title style="height: 100px"></div>
+      <div id=text style="height: 600px"></div>
+    </div>`;
+  testing.expectEqual({ photo: [0, 700], media: [0, 632], stage: [0, 542], foot: [542, 90], title: [0, 100], text: [100, 600] }, boxes());
+  document.getElementById('text').style.height = '525px';
+  testing.expectEqual([0, 625], boxes().media);
+  testing.expectEqual([0, 535], boxes().stage);
+</script>
+
+<script id=follows_it>
+  show('min-height: 300px', '<div id=a style="flex: 1"></div><div id=b style="height: 40px"></div>');
+  const column = root.firstChild;
+  testing.expectEqual({ a: [0, 260], b: [260, 40] }, boxes());
+  column.style.minHeight = '200px';
+  testing.expectEqual({ a: [0, 160], b: [160, 40] }, boxes());
+  document.getElementById('b').style.height = '90px';
+  testing.expectEqual({ a: [0, 110], b: [110, 90] }, boxes());
+  document.getElementById('a').innerHTML = '<div style="height: 150px"></div>';
+  testing.expectEqual({ a: [0, 150], b: [150, 90] }, boxes());
+  column.style.minHeight = '';
+  column.style.height = '400px';
+  testing.expectEqual({ a: [0, 310], b: [310, 90] }, boxes());
+</script>

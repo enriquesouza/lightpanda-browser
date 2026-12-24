@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+<style>
+  body { margin: 0 }
+  .grid { display: grid; width: 600px }
+</style>
+<body>
+<div id=root></div>
+
+<script>
+  const root = document.getElementById('root');
+  // Each item's [left, top, width, height], from the grid's corner
+  const boxes = () => {
+    const grid = root.firstChild;
+    const corner = grid.getBoundingClientRect();
+    return Array.from(grid.children, (el) => {
+      const rect = el.getBoundingClientRect();
+      return [rect.left - corner.left, rect.top - corner.top, rect.width, rect.height];
+    });
+  };
+  const show = (style, items) => {
+    root.innerHTML = `<div class=grid style="${style}">${items.map((item) => `<div style="${item}"></div>`).join('')}</div>`;
+    return boxes();
+  };
+  const height = () => root.firstChild.getBoundingClientRect().height;
+</script>
+
+<script id=column_flow>
+  // A column after the other, each as wide as grid-auto-columns has it
+  testing.expectEqual([[0, 0, 50, 10], [50, 0, 80, 10], [130, 0, 50, 10]], show('grid-auto-flow: column; grid-auto-columns: 50px 80px', Array(3).fill('height: 10px')));
+  testing.expectEqual([[0, 0, 200, 10], [204, 0, 200, 10], [408, 0, 200, 10]], show('width: 608px; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 4px', Array(3).fill('height: 10px')));
+  // Down the rows first
+  testing.expectEqual(
+    [[0, 0, 100, 30], [0, 32, 100, 30], [106, 0, 100, 30], [106, 32, 100, 30], [212, 0, 100, 30]],
+    show('grid-auto-flow: column; grid-auto-columns: 100px; grid-template-rows: repeat(2, 30px); gap: 2px 6px', Array(5).fill('')),
+  );
+  testing.expectEqual(62, height());
+  // The shorthand
+  testing.expectEqual([[0, 0, 80, 30], [0, 30, 80, 40], [80, 0, 80, 30]], show('grid: 30px 40px / auto-flow 80px', ['', '', '']));
+</script>
+
+<script id=rows>
+  // A photo beside the others, first in the tree: it's on their rows
+  const photo = 'grid-column: 2; grid-row: 1 / span 4; height: 500px';
+  const beside = ['40', '50', '60', '70'].map((height) => `grid-column: 1; height: ${height}px`);
+  testing.expectEqual(
+    [[400, 0, 200, 500], [0, 0, 400, 40], [0, 40, 400, 50], [0, 90, 400, 60], [0, 150, 400, 70]],
+    show('grid-template-columns: minmax(0, 1fr) 200px; grid-template-rows: auto auto auto 1fr', [photo, ...beside]),
+  );
+  testing.expectEqual(500, height());
+
+  // One locked to a row doesn't move the others' cursor
+  testing.expectEqual(
+    [[0, 0, 200, 30], [0, 30, 200, 30], [200, 30, 200, 30], [200, 0, 200, 30], [0, 60, 200, 30]],
+    show('grid-template-columns: 200px 200px', ['grid-row: 1; height: 30px', 'grid-row: 2; height: 30px', 'grid-row: 2; height: 30px', 'height: 30px', 'height: 30px']),
+  );
+  testing.expectEqual(90, height());
+
+  // The rows a taller item spans share what it needs past them
+  testing.expectEqual(
+    [[0, 0, 100, 100], [110, 0, 100, 40], [220, 0, 100, 40], [110, 55, 100, 40], [220, 55, 100, 40], [0, 110, 100, 40]],
+    show('grid-template-columns: repeat(3, 100px); gap: 10px', ['grid-row: span 2; height: 100px', ...Array(5).fill('height: 40px')]),
+  );
+  testing.expectEqual(150, height());
+
+  // A cover, as in a photo mosaic
+  testing.expectEqual(
+    [[0, 0, 298, 104], [302, 0, 147, 50], [453, 0, 147, 50], [302, 54, 147, 50], [453, 54, 147, 50], [0, 108, 147, 50]],
+    show('grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: 50px; gap: 4px', ['grid-row: span 2; grid-column: span 2', '', '', '', '', '']),
+  );
+</script>
+
+<script id=lines>
+  // From the end of the explicit grid, on both axes
+  testing.expectEqual(
+    [[200, 0, 100, 50], [0, 20, 100, 30], [0, 0, 100, 20], [100, 0, 100, 20], [100, 20, 100, 30]],
+    show('grid-template-columns: 100px 100px 100px; grid-template-rows: 20px 30px', ['grid-row: 1 / -1; grid-column: -2', 'grid-row: -2; grid-column: 1', '', '', '']),
+  );
+  // Before its first line, and after its last
+  testing.expectEqual(
+    [[0, 0, 400, 10], [400, 0, 100, 10], [500, 0, 100, 10]],
+    show('grid-template-columns: 100px 100px', ['grid-column: -5 / 1; height: 10px', 'height: 10px', 'height: 10px']),
+  );
+  // With a name
+  testing.expectEqual(
+    [[100, 0, 500, 10], [0, 10, 600, 10]],
+    show('grid-template-columns: [ini] 100px [meio] 1fr [fim]', ['grid-column: meio / fim; height: 10px', 'grid-column: ini / fim; height: 10px']),
+  );
+  // Both in the same cell
+  testing.expectEqual(
+    [[0, 0, 600, 50], [0, 30, 600, 20], [285, 15, 30, 20]],
+    show('', ['grid-area: 1 / 1; height: 50px', 'grid-area: 1 / 1; height: 20px; align-self: end', 'grid-area: 1 / 1; height: 20px; width: 30px; place-self: center']),
+  );
+</script>
+
+<script id=areas>
+  testing.expectEqual(
+    [[160, 165, 440, 30], [0, 50, 150, 200], [160, 50, 440, 50], [0, 0, 600, 40], [0, 260, 150, 15]],
+    show("grid-template-columns: 150px 1fr; grid-template-areas: 'top top' 'side main' 'side end'; gap: 10px", [
+      'grid-area: end; height: 30px',
+      'grid-area: side; height: 200px',
+      'grid-area: main; height: 50px',
+      'grid-area: top; height: 40px',
+      'height: 15px',
+    ]),
+  );
+  testing.expectEqual(275, height());
+  // With the rows' and the columns' sizes, in the shorthand
+  testing.expectEqual(
+    [[0, 0, 100, 120], [100, 0, 500, 30], [100, 30, 500, 90]],
+    show("grid-template: 'a b' 30px 'a c' 1fr / 100px 1fr; height: 120px", ['grid-area: a', 'grid-area: b', 'grid-area: c']),
+  );
+</script>
+
+<script id=order>
+  // Dense fills the holes the wider ones left
+  testing.expectEqual(
+    [[0, 0, 200, 20], [0, 20, 200, 20], [200, 0, 100, 20], [200, 20, 100, 20], [200, 40, 100, 20]],
+    show('grid-template-columns: repeat(3, 100px); grid-auto-flow: dense; grid-auto-rows: 20px', ['grid-column: span 2', 'grid-column: span 2', '', '', 'grid-column: 3']),
+  );
+  testing.expectEqual(
+    [[0, 30, 100, 10], [0, 0, 100, 20], [100, 0, 200, 30]],
+    show('grid-template-columns: 100px 200px', ['order: 2; height: 10px', 'height: 20px', 'order: 1; height: 30px']),
+  );
+  testing.expectEqual(40, height());
+</script>
+
+<script id=through>
+  // The children of a display: contents one are the grid's, and an
+  // out-of-flow one takes no cell
+  root.innerHTML = '<div class=grid style="position: relative; grid-template-columns: 60px 1fr 40px; grid-auto-rows: 20px 30px"><p id=out style="position: absolute; margin: 0; width: 5px; height: 5px"></p><p id=a style="margin: 0"></p><div style="display: contents"><p id=b style="margin: 0"></p><p id=c style="margin: 0"></p></div><p id=d style="margin: 0; grid-column: 2"></p></div>';
+  const box = (id) => {
+    const rect = document.getElementById(id).getBoundingClientRect();
+    const corner = root.firstChild.getBoundingClientRect();
+    return [rect.left - corner.left, rect.top - corner.top, rect.width, rect.height];
+  };
+  testing.expectEqual([0, 0, 60, 20], box('a'));
+  testing.expectEqual([60, 0, 500, 20], box('b'));
+  testing.expectEqual([560, 0, 40, 20], box('c'));
+  testing.expectEqual([60, 20, 500, 30], box('d'));
+  testing.expectEqual([0, 0, 5, 5], box('out'));
+</script>
+
+<script id=follows_the_changes>
+  const steps = (style, items) => {
+    show(style, items);
+    const grid = root.firstChild;
+    return { grid, items: Array.from(grid.children) };
+  };
+  {
+    const { grid, items: [a, b, c, d] } = steps('grid-template-columns: repeat(3, 100px)', ['height: 20px', 'height: 30px', 'height: 10px', 'height: 15px']);
+    testing.expectEqual([[0, 0, 100, 20], [100, 0, 100, 30], [200, 0, 100, 10], [0, 30, 100, 15]], boxes());
+    // One spans rows: they aren't the flow's anymore
+    b.style.gridRow = 'span 2';
+    testing.expectEqual([[0, 0, 100, 20], [100, 0, 100, 30], [200, 0, 100, 10], [0, 20, 100, 15]], boxes());
+    testing.expectEqual(35, height());
+    b.style.gridRow = '';
+    testing.expectEqual([0, 30, 100, 15], boxes()[3]);
+    // A new one names its row
+    const added = document.createElement('div');
+    added.style.cssText = 'height: 25px; grid-row: 1';
+    grid.append(added);
+    testing.expectEqual([[100, 0, 100, 20], [200, 0, 100, 30], [0, 30, 100, 10], [100, 30, 100, 15], [0, 0, 100, 25]], boxes());
+    added.remove();
+    testing.expectEqual([[0, 0, 100, 20], [100, 0, 100, 30], [200, 0, 100, 10], [0, 30, 100, 15]], boxes());
+    // A class does
+    const sheet = document.createElement('style');
+    sheet.textContent = '.second { grid-row: 2 }';
+    document.head.append(sheet);
+    a.className = 'second';
+    testing.expectEqual([[0, 30, 100, 20], [0, 0, 100, 30], [100, 0, 100, 10], [200, 0, 100, 15]], boxes());
+    a.className = '';
+    testing.expectEqual([0, 0, 100, 20], boxes()[0]);
+    sheet.remove();
+  }
+  {
+    const { grid, items: [photo, a, b] } = steps('grid-template-columns: 200px 200px', ['grid-column: 2; grid-row: 1 / span 2', 'grid-column: 1; height: 20px', 'grid-column: 1; height: 30px']);
+    photo.innerHTML = '<div style="height: 90px"></div>';
+    testing.expectEqual([[200, 0, 200, 90], [0, 0, 200, 20], [0, 40, 200, 30]], boxes());
+    photo.firstChild.style.height = '200px';
+    testing.expectEqual([[200, 0, 200, 200], [0, 0, 200, 20], [0, 95, 200, 30]], boxes());
+    a.style.height = '170px';
+    testing.expectEqual([[200, 0, 200, 200], [0, 0, 200, 170], [0, 170, 200, 30]], boxes());
+    photo.firstChild.style.height = '10px';
+    a.style.height = '20px';
+    testing.expectEqual([[200, 0, 200, 50], [0, 0, 200, 20], [0, 20, 200, 30]], boxes());
+    grid.insertBefore(b, a);
+    testing.expectEqual([[200, 0, 200, 50], [0, 0, 200, 30], [0, 30, 200, 20]], boxes());
+    photo.style.display = 'none';
+    testing.expectEqual(50, height());
+  }
+  {
+    const { grid } = steps('grid-auto-flow: column; height: 10px', ['', '']);
+    testing.expectEqual([[0, 0, 300, 10], [300, 0, 300, 10]], boxes());
+    grid.append(document.createElement('div'));
+    testing.expectEqual([[0, 0, 200, 10], [200, 0, 200, 10], [400, 0, 200, 10]], boxes());
+    grid.style.width = '300px';
+    testing.expectEqual([200, 0, 100, 10], boxes()[2]);
+    grid.style.gridAutoFlow = 'row';
+    testing.expectEqual(0, boxes()[2][0]);
+    testing.expectEqual(300, boxes()[2][2]);
+  }
+</script>

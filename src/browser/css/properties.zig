@@ -101,6 +101,7 @@ pub const axis_shorthands = [_]AxisShorthand{
     .{ .name = .@"overscroll-behavior", .x = .@"overscroll-behavior-x", .y = .@"overscroll-behavior-y" },
     .{ .name = .@"place-items", .x = .@"align-items", .y = .@"justify-items" },
     .{ .name = .@"place-self", .x = .@"align-self", .y = .@"justify-self" },
+    .{ .name = .@"place-content", .x = .@"align-content", .y = .@"justify-content" },
 };
 
 /// The axis shorthand `id` is, if it is one.

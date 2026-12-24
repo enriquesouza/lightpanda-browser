@@ -3,6 +3,7 @@
 <script src="../testing.js"></script>
 <style>
   .bare { padding: 0; border: 0; margin: 0 }
+  input[type=date], input[type=time], input[type=month], input[type=week], input[type=datetime-local] { font: 16px Arial }
 </style>
 <div><input id=size1 class=bare size=1></div>
 <div><input id=size20 class=bare></div>
@@ -18,6 +19,8 @@
 <div><input id=file class=bare type=file></div>
 <div><input id=files class=bare type=file multiple></div>
 <div><label id=file_label>A file <input id=file_in_label class=bare type=file></label></div>
+<div><input id=date class=bare type=date><input id=date_value class=bare type=date value=2026-12-24><input id=date_padded class=bare type=date style="padding:0 14px"><input id=date_large class=bare type=date style="font-size:32px"></div>
+<div><input id=time class=bare type=time><input id=month class=bare type=month><input id=week class=bare type=week><input id=datetime class=bare type=datetime-local></div>
 <div><textarea id=cols20 class=bare></textarea></div>
 <div><textarea id=cols30 class=bare cols=30></textarea></div>
 <div><textarea id=cols40 class=bare cols=40></textarea></div>
@@ -45,6 +48,21 @@
   testing.expectEqual(300, width('percent'));
   testing.expectEqual(400, width('grows'));
   testing.expectEqual(width('wrapped'), width('wrapper'));
+}
+</script>
+
+<script id=temporal>
+{
+  const width = (id) => document.getElementById(id).getBoundingClientRect().width;
+  // Their fields and the picker's button, whatever the value
+  for (const [id, expected] of Object.entries({ date: 133, time: 76, month: 161, week: 150, datetime: 186 })) {
+    testing.expectTrue(Math.abs(width(id) - expected) <= 3, `${id}: ${width(id)}`);
+  }
+  testing.expectEqual(width('date'), width('date_value'));
+  testing.expectEqual(width('date') + 28, width('date_padded'));
+  testing.expectTrue(width('date_large') > width('date') * 1.8);
+  const height = document.getElementById('date').getBoundingClientRect().height;
+  testing.expectTrue(height > 15 && height < 25);
 }
 </script>
 

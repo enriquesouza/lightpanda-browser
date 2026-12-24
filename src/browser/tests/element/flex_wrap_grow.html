@@ -41,6 +41,24 @@
   }
 </script>
 
+<script id=fractions>
+  // One that takes what the others leave stays on their line, whatever the
+  // fraction of a pixel
+  for (const width of ['200.3px', '113.92px', '33.33px', '33.33%']) {
+    testing.expectEqual([0, 0], boxes('gap: 4px 16px', ['flex: 1 1 auto', `width: ${width}`]).map((box) => box[1]));
+    testing.expectEqual([0, 0, 0], boxes('gap: 4px 16px', ['flex: 1 1 auto', 'flex: 1 1 33.33px', `width: ${width}`]).map((box) => box[1]));
+  }
+  testing.expectEqual([0, 0, 0, 10], boxes('', Array(4).fill('width: 133.33px')).map((box) => box[1]));
+  // Text too, before it grows and after
+  for (const width of [555, 401.3, 333.33]) {
+    root.innerHTML = `<div class=row style="width: ${width}px; gap: 4px 16px; align-items: center"><h2 style="flex: 1 1 auto; margin: 0; font-size: 22px">When is it?</h2><button>The month</button></div>`;
+    const [heading, button] = Array.from(root.firstChild.children, (el) => el.getBoundingClientRect());
+    testing.expectTrue(button.left >= heading.right + 15.9);
+    testing.expectTrue(button.top < heading.bottom);
+    testing.expectTrue(Math.abs(button.right - width) < 0.1);
+  }
+</script>
+
 <script id=limits>
   // What a maximum leaves goes to the line's others, what a minimum takes
   // comes from them

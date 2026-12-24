@@ -156,7 +156,22 @@ pub fn naturalSize(self: *const Input, comptime axis: Element.Axis, font_size: f
             .width => text_measure.width("Choose File", font_size) + text_measure.width("No file chosen", font_size) + font_size * 1.25,
             .height => font_size * text_measure.LINE_HEIGHT,
         },
+        .date => temporalSize(axis, font_size, 7.68, 10.2),
+        .time => temporalSize(axis, font_size, 3.55, 19),
+        .month => temporalSize(axis, font_size, 9.5, 9),
+        .week => temporalSize(axis, font_size, 8.82, 8.8),
+        .@"datetime-local" => temporalSize(axis, font_size, 10.73, 14.7),
         else => null,
+    };
+}
+
+// The fields of a date or a time and the button of its picker, as Chrome sizes
+// them in Arial: each field holds its longest value whatever it shows, so the
+// width follows the font (`em`) and the padding inside (`px`), not the value.
+fn temporalSize(comptime axis: Element.Axis, font_size: f64, em: f64, px: f64) f64 {
+    return switch (axis) {
+        .width => font_size * em + px,
+        .height => font_size * text_measure.LINE_HEIGHT + 2,
     };
 }
 

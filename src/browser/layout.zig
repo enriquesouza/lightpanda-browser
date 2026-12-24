@@ -21,6 +21,7 @@ const lp = @import("lightpanda");
 const log = lp.log;
 
 const Frame = @import("Frame.zig");
+const GridLayout = @import("GridLayout.zig");
 const LayoutMemo = @import("LayoutMemo.zig");
 const StyleManager = @import("StyleManager.zig");
 
@@ -56,11 +57,10 @@ pub fn boxWidth(self: *Element, owner: *Frame) f64 {
         if (sizing == .contents) {
             break :blk 0;
         }
-        const edges: Edges = .of(self, .width, true, owner);
         if (style_manager.gridOf(self)) |grid| {
-            const width = if (own.explicit) edges.outer(own.value) else gridItemWidth(self, grid, edges, owner);
-            break :blk clampWidth(self, width, .box, edges, owner);
+            break :blk gridItemWidth(self, grid, owner);
         }
+        const edges: Edges = .of(self, .width, true, owner);
         if (style_manager.isFlexRowItem(self)) {
             const row = style_manager.boxParent(self).?;
             // The row's items size each other where rowFit and grownWidth
@@ -572,7 +572,10 @@ fn widthContribution(self: *Element, comptime mode: ContentMode, owner: *Frame) 
         .fill => edges.padding + if (mode != .full and mode != .clipped and style_manager.clipsOverflowX(self)) 0 else contentWidth(self, mode, owner),
         .contents => unreachable,
     };
-    return clampWidth(self, width, .contribution, edges, owner) + style_manager.inlineMargins(self, null);
+    const outer = clampWidth(self, width, .contribution, edges, owner);
+    // A flex item's is snapped as its base is (see flexBase): a row its items
+    // size holds them on one line
+    return (if (style_manager.isFlexRowItem(self)) snapWidth(outer) else outer) + style_manager.inlineMargins(self, null);
 }
 
 // widthContribution for a child of a row. A flex item's px basis limits it on
@@ -607,12 +610,66 @@ fn rowContribution(self: *Element, comptime mode: ContentMode, owner: *Frame) f6
     return clampWidth(self, width, .contribution, edges, owner) + margins;
 }
 
+/// What a grid item adds to the tracks its content sizes, its margins
+/// included (CSS Grid 1 §12.5).
+pub const GridContribution = struct {
+    // Its minimum contribution
+    least: f64,
+    // Its min-content and max-content ones
+    min: f64,
+    max: f64,
+};
+
+/// A grid item's, to its columns. `mode`: its max-content's. `automatic`:
+/// whether its automatic minimum is its content's in them (§6.6).
+pub fn widthContributions(self: *Element, comptime mode: ContentMode, automatic: bool, owner: *Frame) GridContribution {
+    const style_manager = &owner._style_manager;
+    const min = snapWidth(widthContribution(self, .min, owner));
+    const max = @max(min, snapWidth(widthContribution(self, mode, owner)));
+    const least = blk: {
+        if (self.getElementAxis(owner, .width).explicit or style_manager.widthSizing(self) == .fixed) {
+            break :blk min;
+        }
+        const limit = style_manager.widthLimits(self).min;
+        if (limit == null and automatic and style_manager.clipsOverflowX(self) == false) {
+            break :blk min;
+        }
+        // A percentage is of columns this sizes: of nothing yet
+        const edges: Edges = .of(self, .width, false, owner);
+        const size = if (limit) |length| edges.outer(@max(0, style_manager.boxLengthPx(self, length, 0) orelse 0)) else edges.padding;
+        break :blk @min(min, snapWidth(size + style_manager.inlineMargins(self, null)));
+    };
+    return .{ .least = least, .min = min, .max = max };
+}
+
+/// A grid item's, to its rows. `height`: the one it has on its own.
+pub fn heightContributions(self: *Element, height: f64, automatic: bool, owner: *Frame) GridContribution {
+    const style_manager = &owner._style_manager;
+    const above, const below = blockMargins(self, owner);
+    const outer = above + height + below;
+    const least = blk: {
+        if (self.getElementAxis(owner, .height).explicit) {
+            break :blk outer;
+        }
+        const limit = style_manager.heightLimits(self).min;
+        if (limit == null and automatic and style_manager.overflowClipAxes(self).y == false) {
+            break :blk outer;
+        }
+        const edges: Edges = .of(self, .height, true, owner);
+        const size = if (limit) |length| edges.outer(@max(0, style_manager.boxLengthPx(self, length, 0) orelse 0)) else edges.padding;
+        break :blk @min(outer, above + size + below);
+    };
+    return .{ .least = least, .min = outer, .max = outer };
+}
+
 /// What a display: contents item of a flex row takes on it: its children
 /// with their margins, unshrunk, as rowFit counts it.
 pub fn contentsItemWidth(self: *Element, owner: *Frame) f64 {
     return widthContribution(self, .full, owner);
 }
 
+// In whole layout units (see snapWidth), as Blink adds up a line: what fits
+// before the items flex then fits after, and their free space fills the line.
 const FlexBase = struct {
     base: f64, // The width before the row shrinks it
     floor: f64, // The least it shrinks to; base when it doesn't shrink
@@ -667,8 +724,8 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
         // (CSS Flexbox §4.5, §9.2)
         const start = switch (basis) {
             .auto => unreachable,
-            .content => contentWidth(self, .full, owner) + edges.padding,
-            .px => |px| edges.outer(px),
+            .content => snapWidth(contentWidth(self, .full, owner) + edges.padding),
+            .px => |px| floorWidth(edges.outer(px)),
             .percent => |percent| edges.outer(percentWidth(percent, row_width)),
         };
         const limit = if (own.explicit) edges.outer(own.value) else switch (sizing) {
@@ -678,7 +735,7 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
             else => if (self.getTag().isReplacedOrControl()) @max(own.value, edges.padding) else std.math.inf(f64),
         };
         const min = flexMinWidth(self, limit, edges.padding, owner);
-        const base = clampWidth(self, @max(start, min), .box, edges, owner);
+        const base = floorWidth(clampWidth(self, @max(start, min), .box, edges, owner));
         return .{
             .base = base,
             .floor = if (style_manager.flexShrinks(self)) @min(base, clampWidth(self, min, .box, edges, owner)) else base,
@@ -688,12 +745,12 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
     const width = if (own.explicit) edges.outer(own.value) else switch (sizing) {
         .fixed => |width| edges.outer(width),
         .percent => |percent| edges.outer(percentWidth(percent, row_width)),
-        .expr => if (style_manager.evalMathExpr(self, .width, row_width)) |px| edges.outer(@max(0, px)) else @max(own.value, contentWidth(self, .full, owner) + edges.padding),
-        .shrink, .grow, .intrinsic, .fill => @max(own.value, contentWidth(self, .full, owner) + edges.padding),
+        .expr => if (style_manager.evalMathExpr(self, .width, row_width)) |px| edges.outer(@max(0, px)) else snapWidth(@max(own.value, contentWidth(self, .full, owner) + edges.padding)),
+        .shrink, .grow, .intrinsic, .fill => snapWidth(@max(own.value, contentWidth(self, .full, owner) + edges.padding)),
         .contents => unreachable,
     };
-    const base = clampWidth(self, width, .box, edges, owner);
-    const grow_base = if (own.explicit == false and sizing == .grow) clampWidth(self, contentWidth(self, .full, owner) + edges.padding, .box, edges, owner) else base;
+    const base = floorWidth(clampWidth(self, width, .box, edges, owner));
+    const grow_base = if (own.explicit == false and sizing == .grow) floorWidth(clampWidth(self, snapWidth(contentWidth(self, .full, owner) + edges.padding), .box, edges, owner)) else base;
     if (style_manager.flexShrinks(self) == false) {
         return .{ .base = base, .floor = base, .grow_base = grow_base };
     }
@@ -701,9 +758,14 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
 }
 
 // A flex item's percentage of its row, snapped to Chrome's 1/64px layout unit.
-// Down, unlike snapWidth: three of 33.3333% fit on a line.
 fn percentWidth(percent: StyleManager.Percent, row_width: f64) f64 {
-    return @floor(@max(0, percent.of(row_width)) * 64 + 1e-6) / 64;
+    return floorWidth(@max(0, percent.of(row_width)));
+}
+
+// A declared width in Chrome's 1/64px layout unit. Down, unlike snapWidth:
+// three of 33.3333% fit on a line, and three of 133.33px in 400px.
+fn floorWidth(width: f64) f64 {
+    return @floor(width * 64 + 1e-6) / 64;
 }
 
 // min-width: auto on a flex item: no narrower than its content, or than its
@@ -720,7 +782,7 @@ fn flexMinWidth(self: *Element, base: f64, padding: f64, owner: *Frame) f64 {
         return base;
     }
     const own = self.getElementAxis(owner, .width);
-    const content = contentWidth(self, .min, owner) + padding;
+    const content = snapWidth(contentWidth(self, .min, owner) + padding);
     // An auto width's fallback stands in for an empty box
     return @min(base, if (own.explicit) content else @max(own.value, content));
 }
@@ -791,7 +853,7 @@ pub fn rowSpace(self: *Element, owner: *Frame) ?RowSpace {
     }
     const space = fit - 1;
     return switch (row.justify) {
-        .start => null,
+        .start, .stretch => null,
         .center, .end => .{ .lead = space },
         .space_between => .{ .between = space },
         .space_around => .{ .lead = space / 2, .between = space },
@@ -864,7 +926,7 @@ fn rowFit(self: *Element, owner: *Frame) f64 {
             break :blk -(free / autos);
         }
         const space = switch (row.justify) {
-            .start => break :blk 0,
+            .start, .stretch => break :blk 0,
             .center => free / 2,
             .end => free,
             .space_between => if (count > 1) free / (count - 1) else break :blk 0,
@@ -1375,7 +1437,7 @@ pub fn wrappedLeft(el: *Element, row: *Element, owner: *Frame) ?f64 {
     }
     const row_style = style_manager.flexRow(row) orelse return s.left;
     return s.left + switch (row_style.justify) {
-        .start => @as(f64, 0),
+        .start, .stretch => @as(f64, 0),
         .center => free / 2,
         .end => free,
         .space_between => if (line.count > 1) free * s.index / (line.count - 1) else 0,
@@ -1419,11 +1481,17 @@ fn clampWidth(self: *Element, width: f64, comptime of: enum { box, contribution 
 }
 
 fn resolveWidthLimit(self: *Element, limit: StyleManager.BoxLength, resolve_percent: bool, edges: Edges, owner: *Frame) ?f64 {
-    return edges.outer(switch (limit) {
-        // a calc() can go below 0, a limit can't
-        .px => |px| @max(0, px),
-        .percent => |percent| if (resolve_percent) @max(0, percent.of(containingBlockWidth(self, owner))) else return null,
-    });
+    const px = switch (limit) {
+        .px => |px| px,
+        .percent, .expr => blk: {
+            if (resolve_percent == false) {
+                return null;
+            }
+            break :blk owner._style_manager.boxLengthPx(self, limit, containingBlockWidth(self, owner)) orelse return null;
+        },
+    };
+    // a calc() can go below 0, a limit can't
+    return edges.outer(@max(0, px));
 }
 
 // A block in normal flow fills its containing block, less its margins; a
@@ -1638,9 +1706,9 @@ const GrowLine = struct {
     }
 };
 
-// The width the children would take unconstrained: the sum of their
-// contributions. In a flex row or grid they sit side by side, a row's with
-// its gaps between them; elsewhere
+// The width the children would take unconstrained: a grid's columns, or the
+// sum of their contributions. In a flex row they sit side by side with its
+// gaps between them; elsewhere
 // block-level children stack, so the widest counts, and inline-level ones
 // and text share one line. Boxes on a line never wrap (the dummy layout has
 // no line breaking, which keeps the "append until the lane outgrows its
@@ -1670,11 +1738,14 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
     defer StyleManager.fill_check.exit(fill);
 
     const child_flow = style_manager.childFlow(self);
+    if (child_flow == .grid) {
+        const width = if (comptime mode == .scrollable) gridOverflow(self, owner) else GridLayout.contentWidth(self, mode, owner) orelse 0;
+        style_manager.layout_memo.setCacheLayout(self, kind, width);
+        return width;
+    }
     const in_row = child_flow != .block;
     // A display: contents box's children are its box parent's items
     const row_box = if (child_flow == .row) style_manager.boxElement(self) orelse self else self;
-    // A wrapping grid's columns aren't counted: its items are summed as one
-    // line, already more than it takes
     const gap = if (child_flow == .row) style_manager.gap(row_box, .width) else 0;
     // At its least, or when computing scrollWidth of a wrapping flex row,
     // items wrap onto separate lines rather than summing onto one line.
@@ -2333,9 +2404,9 @@ pub const Anchor = struct {
 
         const base = style_manager.containingBlock(el);
         var offset = if (start) |s|
-            resolveInset(s, base, axis, owner)
+            resolveInset(el, s, base, axis, owner)
         else
-            containingSize(base, axis, owner) - resolveInset(end.?, base, axis, owner) - boxSize(el, axis, owner);
+            containingSize(base, axis, owner) - resolveInset(el, end.?, base, axis, owner) - boxSize(el, axis, owner);
         if (axis == .vertical) {
             // Its margin box is what the inset places
             const top, const bottom = blockMargins(el, owner);
@@ -2344,7 +2415,7 @@ pub const Anchor = struct {
             } else if (end != null and style_manager.margin(el, .top) == .auto) {
                 // Pinned on both sides: an auto margin takes what its height
                 // leaves between them, as on the horizontal axis
-                const free = containingSize(base, axis, owner) - offset - resolveInset(end.?, base, axis, owner) - boxSize(el, axis, owner);
+                const free = containingSize(base, axis, owner) - offset - resolveInset(el, end.?, base, axis, owner) - boxSize(el, axis, owner);
                 offset += if (style_manager.margin(el, .bottom) == .auto) @max(0, free) / 2 else @max(0, free - bottom);
             } else {
                 offset += top;
@@ -2357,7 +2428,7 @@ pub const Anchor = struct {
                 // Pinned on both sides: an auto margin takes what its width
                 // leaves between them
                 const containing = containingSize(base, axis, owner);
-                const free = containing - offset - resolveInset(end.?, base, axis, owner) - boxSize(el, axis, owner);
+                const free = containing - offset - resolveInset(el, end.?, base, axis, owner) - boxSize(el, axis, owner);
                 offset += autoMarginShare(el, free, containing, owner);
             } else {
                 offset += marginOn(el, .left, owner);
@@ -2461,14 +2532,8 @@ pub fn stickyShift(
         };
     };
 
-    const start_px: ?f64 = if (start) |s| switch (s) {
-        .px => |px| px,
-        .percent => |pct| pct.of(port_size),
-    } else null;
-    const end_px: ?f64 = if (end) |e| switch (e) {
-        .px => |px| px,
-        .percent => |pct| pct.of(port_size),
-    } else null;
+    const start_px = if (start) |s| style_manager.boxLengthPx(el, s, port_size) else null;
+    const end_px = if (end) |e| style_manager.boxLengthPx(el, e, port_size) else null;
 
     var cb = parent;
     while (style_manager.hasDisplayContents(cb)) {
@@ -2506,9 +2571,10 @@ pub fn stickyShift(
 
 // A relatively positioned box's inset in px.
 fn relativeInset(el: *Element, length: ?StyleManager.BoxLength, comptime axis: Axis, owner: *Frame) ?f64 {
-    return switch (length orelse return null) {
+    const inset = length orelse return null;
+    return switch (inset) {
         .px => |px| px,
-        .percent => |percent| percent.of(insetBase(el, axis, owner) orelse return null),
+        .percent, .expr => owner._style_manager.boxLengthPx(el, inset, insetBase(el, axis, owner) orelse return null),
     };
 }
 
@@ -2559,10 +2625,10 @@ pub fn placedInsets(el: *Element, comptime axis: Axis, owner: *Frame) [2]f64 {
     return .{ start, containingSize(base, axis, owner) - start - size };
 }
 
-fn resolveInset(length: StyleManager.BoxLength, base: ?*Element, comptime axis: Axis, owner: *Frame) f64 {
+fn resolveInset(el: *Element, length: StyleManager.BoxLength, base: ?*Element, comptime axis: Axis, owner: *Frame) f64 {
     return switch (length) {
         .px => |px| px,
-        .percent => |percent| percent.of(containingSize(base, axis, owner)),
+        .percent, .expr => owner._style_manager.boxLengthPx(el, length, containingSize(base, axis, owner)) orelse 0,
     };
 }
 
@@ -2633,7 +2699,7 @@ noinline fn mainShift(self: *Element, column: *Element, owner: *Frame) f64 {
         const above, const below = blockMargins(self, owner);
         const free = inner - above - boxHeight(self, owner) - below;
         return switch (justify) {
-            .start, .space_between => 0,
+            .start, .stretch, .space_between => 0,
             .center, .space_around, .space_evenly => free / 2,
             .end => free,
         };
@@ -2679,7 +2745,7 @@ noinline fn mainShift(self: *Element, column: *Element, owner: *Frame) f64 {
         return free * autos_above / autos;
     }
     return switch (justify) {
-        .start => 0,
+        .start, .stretch => 0,
         .center => free / 2,
         .end => free,
         .space_between => if (items > 1) free * before / (items - 1) else 0,
@@ -2795,6 +2861,10 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
 
     const start = contentStart(parent, .height, owner);
     var flow: Flow = .of(parent, owner);
+    if (flow.mode == .grid and style_manager.gridPlaced(parent)) {
+        const row = GridLayout.placeOnRows(parent, self, owner) orelse return .{ .offset = start };
+        return .{ .offset = row.offset };
+    }
     if (flow.mode == .row) {
         if (style_manager.flexWraps(parent)) {
             if (walkWrapped(self, parent, false, owner)) |item| {
@@ -3145,9 +3215,9 @@ fn gridResumePoint(self: *Element, parent: *Element, owner: *Frame) ?ResumePoint
 }
 
 /// The declared height, else one from around the box (a percentage of a
-/// definite containing block, a stretch to a definite flex row, a definite
-/// flex column's sizing), else the content's (within min-height and
-/// max-height). A wrapping row's item stretches to its line's.
+/// definite containing block, a stretch to a definite flex row or to a grid's
+/// rows, a definite flex column's sizing), else the content's (within
+/// min-height and max-height). A wrapping row's item stretches to its line's.
 pub fn boxHeight(self: *Element, owner: *Frame) f64 {
     if (comptime lp.IS_DEBUG) {
         if (StyleManager.Oracle.top(owner)) |oracle| {
@@ -3230,6 +3300,10 @@ fn naturalHeight(self: *Element, cached: LayoutMemo.CachedHeights, flex: StyleMa
     }
     if (flex == .column) {
         if (columnItemHeight(self, owner)) |height| {
+            return height;
+        }
+    } else if (flex.isGrid()) {
+        if (gridItemHeight(self, owner)) |height| {
             return height;
         }
     }
@@ -3345,17 +3419,26 @@ fn ratioHeight(self: *Element, aspect: StyleManager.UsedAspectRatio, edges: Edge
 
 // A percentage height of a containing block whose height is definite, as
 // the size `box-sizing` names; null for any other (it's auto, CSS 2
-// §10.5). An absolutely positioned box's is of the block's padding box.
+// §10.5).
 fn percentHeight(self: *Element, percent: StyleManager.Percent, owner: *Frame) ?f64 {
+    return @max(0, percent.of(percentBase(self, owner) orelse return null));
+}
+
+// What a percentage height of the box, or a limit on it, is of. An absolutely
+// positioned box's is the containing block's padding box.
+fn percentBase(self: *Element, owner: *Frame) ?f64 {
     const style_manager = &owner._style_manager;
+    if (gridAbove(self, owner) != null) {
+        // Its rows (see gridAreaHeight), which this can be asked for
+        return null;
+    }
     const base = style_manager.containingBlock(self) orelse {
-        return percent.of(@floatFromInt(owner.page.getViewport().height));
+        return @floatFromInt(owner.page.getViewport().height);
     };
-    const space = if (style_manager.isOutOfFlow(self)) blk: {
-        if (definiteFor(self, base, .percent, owner) == false) return null;
-        break :blk boxHeight(base, owner);
-    } else definiteInnerHeight(self, base, .percent, owner) orelse return null;
-    return @max(0, percent.of(space));
+    if (style_manager.isOutOfFlow(self)) {
+        return if (definiteFor(self, base, .percent, owner)) boxHeight(base, owner) else null;
+    }
+    return definiteInnerHeight(self, base, .percent, owner);
 }
 
 // A flex row's item that stretches to the row's height (see
@@ -3364,24 +3447,173 @@ fn percentHeight(self: *Element, percent: StyleManager.Percent, owner: *Frame) ?
 // which the line height already is.
 fn stretchedHeight(self: *Element, owner: *Frame) ?f64 {
     const row = owner._style_manager.boxParent(self) orelse return null;
-    const space = definiteInnerHeight(self, row, .item, owner) orelse return null;
+    const space = flexSpace(self, row, owner) orelse return null;
     const top, const bottom = blockMargins(self, owner);
-    return space - top - bottom;
+    return space.height - top - bottom;
 }
 
-// A definite flex column's item: the height sizeColumn gives it with the
-// others. Null when the column's isn't definite, and while it's sizing them.
+// The grid GridLayout sizes el's height in, el being an item that stretches to
+// its rows or has a percentage of them. Null for any other box.
+fn gridAbove(self: *Element, owner: *Frame) ?*Element {
+    const style_manager = &owner._style_manager;
+    if (flexOf(self, style_manager.layout_memo.getCachedHeights(self), owner).isGrid() == false) {
+        return null;
+    }
+    const grid = style_manager.boxParent(self) orelse return null;
+    return if (style_manager.gridPlaced(grid)) grid else null;
+}
+
+// The height such an item has in its rows. Null for any other box, and while
+// the grid is sizing them.
+fn gridItemHeight(self: *Element, owner: *Frame) ?f64 {
+    const grid = gridAbove(self, owner) orelse return null;
+    if (owner._style_manager.layout_memo.sizingItems(grid)) {
+        return null;
+    }
+    const row = GridLayout.placeOnRows(grid, self, owner) orelse return null;
+    return row.height;
+}
+
+/// Whether a grid's rows size an item of it, or what its limits are of: one
+/// that doesn't stretch and has no percentage keeps its own height.
+pub fn isSizedByGrid(self: *Element, owner: *Frame) bool {
+    return flexOf(self, owner._style_manager.layout_memo.getCachedHeights(self), owner).isGrid();
+}
+
+/// Whether they give it its height, whatever is in it
+pub fn takesAreaHeight(self: *Element, owner: *Frame) bool {
+    return switch (flexOf(self, owner._style_manager.layout_memo.getCachedHeights(self), owner)) {
+        .grid_percent => true,
+        // A replaced box keeps its natural height
+        .grid_stretch => self.getElementAxis(owner, .height).explicit == false,
+        else => false,
+    };
+}
+
+/// The height an item has in rows `area` tall, `own` being the one it has
+/// without them: a percentage is of the area, and one that stretches fills it.
+pub fn gridAreaHeight(self: *Element, area: f64, own: f64, owner: *Frame) f64 {
+    const style_manager = &owner._style_manager;
+    if (isSizedByGrid(self, owner) == false) {
+        return own;
+    }
+    const edges: Edges = .of(self, .height, true, owner);
+    const height = if (takesAreaHeight(self, owner) == false) own else if (style_manager.heightPercent(self)) |percent|
+        edges.outer(@max(0, percent.of(area)))
+    else blk: {
+        const above, const below = blockMargins(self, owner);
+        break :blk @max(edges.padding, area - above - below);
+    };
+    return limitInArea(self, height, style_manager.heightLimits(self), edges, area, owner);
+}
+
+// A size of a grid item within its limits on that axis, whose percentages are
+// of its area
+fn limitInArea(self: *Element, size: f64, limits: StyleManager.BoxLimits, edges: Edges, area: f64, owner: *Frame) f64 {
+    const style_manager = &owner._style_manager;
+    var limited = size;
+    if (limits.max) |max| {
+        if (style_manager.boxLengthPx(self, max, area)) |px| {
+            limited = @min(limited, edges.outer(@max(0, px)));
+        }
+    }
+    if (limits.min) |min| {
+        if (style_manager.boxLengthPx(self, min, area)) |px| {
+            limited = @max(limited, edges.outer(@max(0, px)));
+        }
+    }
+    return limited;
+}
+
+/// The height of grid's content box when something around it, or its own
+/// style, gives it one: what its rows share. `item` is one of its items,
+/// whose height follows it (see flexSpace).
+pub fn containerSpace(item: *Element, grid: *Element, owner: *Frame) ?f64 {
+    const space = flexSpace(item, grid, owner) orelse return null;
+    return space.height;
+}
+
+/// The least and the most min-height and max-height let the content box be
+pub fn innerHeightLimits(self: *Element, owner: *Frame) [2]f64 {
+    const limits = heightLimits(self, owner);
+    const edges: Edges = .of(self, .height, true, owner);
+    return .{
+        if (limits.min) |min| edges.inner(edges.outer(min)) else 0,
+        if (limits.max) |max| edges.inner(edges.outer(max)) else std.math.inf(f64),
+    };
+}
+
+// A flex column's item: the height sizeColumn gives it with the others. Null
+// when they have no other room than what they take, and while it's sizing
+// them.
 fn columnItemHeight(self: *Element, owner: *Frame) ?f64 {
     const style_manager = &owner._style_manager;
     const column = style_manager.boxParent(self) orelse return null;
     if (style_manager.layout_memo.sizingItems(column)) {
         return null;
     }
-    const space = definiteInnerHeight(self, column, .item, owner) orelse return null;
+    const space = flexSpace(self, column, owner);
+    if (space == null and limitsItems(column, owner) == false) {
+        return null;
+    }
     if (sizeColumn(column, space, owner) == false) {
         return null;
     }
     return style_manager.layout_memo.getCachedHeights(self).box;
+}
+
+// Whether a flex column its items size can make them grow or shrink: its
+// min-height leaves room to one that grows, its max-height can leave less
+// than they take (CSS Flexbox 1 §9.2, §9.7).
+fn limitsItems(column: *Element, owner: *Frame) bool {
+    const style_manager = &owner._style_manager;
+    const limits = heightLimits(column, owner);
+    if (limits.max != null) {
+        return true;
+    }
+    if (limits.min orelse 0 == 0) {
+        return false;
+    }
+    var children: TreeWalker.FlatChildren = .init(column.asNode(), .{ .frame = owner });
+    while (children.next()) |node| {
+        const el = node.is(Element) orelse continue;
+        if (style_manager.itemGrows(el) and flexOf(el, style_manager.layout_memo.getCachedHeights(el), owner) == .column) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The height of a flex container's content box, for its items to flex in or
+// to stretch to.
+const FlexSpace = struct {
+    height: f64,
+    // Whether a percentage resolves against it too
+    definite: bool,
+};
+
+// Null when nothing but the items gives the container its height.
+fn flexSpace(item: *Element, container: *Element, owner: *Frame) ?FlexSpace {
+    if (definiteInnerHeight(item, container, .item, owner)) |height| {
+        return .{ .height = height, .definite = true };
+    }
+    const height = flexedHeight(container, owner) orelse return null;
+    owner._style_manager.layout_memo.setHeightFrom(item, container);
+    return .{ .height = Edges.of(container, .height, true, owner).inner(height), .definite = false };
+}
+
+// The height a flex column that isn't definite gives its item once it flexed
+// it (see limitsItems): no percentage resolves against it, but the item's
+// own flex items take it (CSS Flexbox 1 §9.8). Null for any other box.
+fn flexedHeight(self: *Element, owner: *Frame) ?f64 {
+    const style_manager = &owner._style_manager;
+    if (style_manager.layout_memo.getCachedFlexedHeight(self)) |height| {
+        return height;
+    }
+    if (flexOf(self, style_manager.layout_memo.getCachedHeights(self), owner) != .column) {
+        return null;
+    }
+    return columnItemHeight(self, owner);
 }
 
 // Whether the box's height is known without laying out its content (CSS
@@ -3415,6 +3647,13 @@ fn findDefinite(self: *Element, owner: *Frame) ?bool {
         // (see ownHeight)
         return style_manager.heightPercent(self) != null or style_manager.heightInsets(self) != null;
     }
+    if (gridAbove(self, owner)) |grid| {
+        if (style_manager.layout_memo.sizingItems(grid)) {
+            return null;
+        }
+        // Its rows give it one, once they're sized (CSS Grid 1 §6.2)
+        return takesAreaHeight(self, owner) and gridItemHeight(self, owner) != null;
+    }
     if (style_manager.heightPercent(self) != null) {
         const base = style_manager.containingBlock(self) orelse return true;
         if (knownDefiniteFor(self, base, .percent, owner) orelse return null) {
@@ -3422,7 +3661,15 @@ fn findDefinite(self: *Element, owner: *Frame) ?bool {
         }
     }
     switch (flexOf(self, style_manager.layout_memo.getCachedHeights(self), owner)) {
-        .row => return knownDefiniteFor(self, style_manager.boxParent(self) orelse return false, .item, owner),
+        .row => {
+            const row = style_manager.boxParent(self) orelse return false;
+            if (knownDefiniteFor(self, row, .item, owner) orelse return null) {
+                return true;
+            }
+            // A stretched item is, once its row has a height (CSS Flexbox 1
+            // §9.4)
+            return flexSpace(self, row, owner) != null;
+        },
         .column => {
             // A definite column's items are, once it sized them
             const column = style_manager.boxParent(self) orelse return false;
@@ -3431,7 +3678,7 @@ fn findDefinite(self: *Element, owner: *Frame) ?bool {
             }
             return knownDefiniteFor(self, column, .item, owner);
         },
-        .unknown, .none, .line => return false,
+        .unknown, .none, .line, .grid_stretch, .grid_percent, .grid_limits => return false,
     }
 }
 
@@ -3443,7 +3690,8 @@ const Reader = enum { percent, item };
 // whether it has one) follows: so a change there drops reader's (see
 // LayoutMemo.heightWritten). A flex item takes nothing from a container
 // that isn't definite: one getting a height drops its items without a mark,
-// which most rows, never definite, are spared.
+// which most rows, never definite, are spared. One that isn't known to be yet
+// is marked: it's read again once it is.
 fn definiteFor(reader: *Element, container: *Element, comptime how: Reader, owner: *Frame) bool {
     return knownDefiniteFor(reader, container, how, owner) orelse false;
 }
@@ -3451,7 +3699,7 @@ fn definiteFor(reader: *Element, container: *Element, comptime how: Reader, owne
 // definiteFor, null while a column above sizes its items (see knownDefinite)
 fn knownDefiniteFor(reader: *Element, container: *Element, comptime how: Reader, owner: *Frame) ?bool {
     const definite = knownDefinite(container, owner);
-    if (how == .percent or definite == true) {
+    if (how == .percent or definite != false) {
         owner._style_manager.layout_memo.setHeightFrom(reader, container);
     }
     return definite;
@@ -3474,12 +3722,13 @@ fn definiteInnerHeight(reader: *Element, container: *Element, comptime how: Read
     return height;
 }
 
-// Sizes a flex column's items from its definite content height (CSS
-// Flexbox 1 §9.7, with every grow and shrink factor 1: only whether one is
-// 0 is known): they grow into the free space, or shrink out of the
-// overflow in proportion to their bases, no further than their min-height.
-// Caches each item's height. False when that can't be remembered.
-fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
+// Sizes a flex column's items from its content height (CSS Flexbox 1 §9.7,
+// with every grow and shrink factor 1: only whether one is 0 is known):
+// they grow into the free space, or shrink out of the overflow in proportion
+// to their bases, no further than their min-height. Without a height from
+// around it, the column's is what they take, within its min-height and
+// max-height. Caches each item's height. False when that can't be remembered.
+fn sizeColumn(column: *Element, around: ?FlexSpace, owner: *Frame) bool {
     const style_manager = &owner._style_manager;
     const Item = struct {
         el: *Element,
@@ -3491,6 +3740,9 @@ fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
         size: f64 = 0,
         frozen: bool = false,
     };
+    // A percentage of a height that isn't definite is as good as auto, and so
+    // is flex: 1's 0%
+    const definite = if (around) |space| space.definite else false;
     var items: std.ArrayList(Item) = .empty;
     var taken: f64 = 0;
     {
@@ -3510,7 +3762,12 @@ fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
             // (a percentage, a ratio) within it, for its minimum
             var base = edges.padding;
             var specified = std.math.inf(f64);
-            const basis = style_manager.flexBasis(el);
+            const declared = style_manager.flexBasis(el);
+            const basis: StyleManager.FlexBasis = if (definite) declared else switch (declared) {
+                .auto, .content => declared,
+                .px => |px| if (px > 0) declared else .auto,
+                .percent => .auto,
+            };
             if (basis == .auto) {
                 const own = ownHeight(el, .column, null, owner);
                 base = own.height;
@@ -3527,7 +3784,7 @@ fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
                         base = contentHeight(el, owner) + edges.padding;
                     },
                     .px => |px| base = edges.outer(px),
-                    .percent => |percent| base = edges.outer(@max(0, percent.of(space))),
+                    .percent => |percent| base = edges.outer(@max(0, percent.of(around.?.height))),
                 }
                 const own = el.getElementAxis(owner, .height);
                 if (own.explicit) {
@@ -3561,9 +3818,17 @@ fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
             item.size = std.math.clamp(item.base, item.min, @max(item.min, item.max));
             limited_bases += item.size;
         }
+        var limited = true;
+        const space = if (around) |a| a.height else blk: {
+            const edges: Edges = .of(column, .height, true, owner);
+            const own = taken + limited_bases + edges.padding;
+            const height = clampHeight(column, own, edges, owner);
+            limited = height != own;
+            break :blk edges.inner(height);
+        };
         const grows = space - taken - limited_bases >= 0;
         for (items.items) |*item| {
-            const flexes = if (grows) style_manager.itemGrows(item.el) else style_manager.flexShrinks(item.el) and item.base > 0;
+            const flexes = limited and if (grows) style_manager.itemGrows(item.el) else style_manager.flexShrinks(item.el) and item.base > 0;
             // One its limit already moved the other way stays there
             const settled = if (grows) item.base > item.size else item.base < item.size;
             item.frozen = flexes == false or settled;
@@ -3593,9 +3858,8 @@ fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
                 }
                 const share = if (grows) free / count else if (weights > 0) free * item.base / weights else 0;
                 const size = item.base + share;
-                const limited = std.math.clamp(size, item.min, @max(item.min, item.max));
-                item.size = limited;
-                if (limited != size) {
+                item.size = std.math.clamp(size, item.min, @max(item.min, item.max));
+                if (item.size != size) {
                     item.frozen = true;
                     clamped = true;
                 }
@@ -3606,7 +3870,7 @@ fn sizeColumn(column: *Element, space: f64, owner: *Frame) bool {
         }
     }
     for (items.items) |item| {
-        style_manager.layout_memo.setCacheItemHeight(item.el, @max(0, item.size), item.content);
+        style_manager.layout_memo.setCacheItemHeight(item.el, @max(0, item.size), item.content, definite);
     }
     return true;
 }
@@ -3619,7 +3883,7 @@ fn insetHeight(self: *Element, edges: Edges, owner: *Frame) ?f64 {
     const top, const bottom = style_manager.heightInsets(self) orelse return null;
     const base = style_manager.containingBlock(self);
     const margin_top, const margin_bottom = blockMargins(self, owner);
-    const spanned = containingSize(base, .vertical, owner) - resolveInset(top, base, .vertical, owner) - resolveInset(bottom, base, .vertical, owner) - margin_top - margin_bottom;
+    const spanned = containingSize(base, .vertical, owner) - resolveInset(self, top, base, .vertical, owner) - resolveInset(self, bottom, base, .vertical, owner) - margin_top - margin_bottom;
     return clampHeight(self, @max(spanned, edges.padding), edges, owner);
 }
 
@@ -3632,10 +3896,13 @@ fn heightLimits(self: *Element, owner: *Frame) struct { min: ?f64, max: ?f64 } {
 }
 
 fn heightLimitPx(self: *Element, limit: ?StyleManager.BoxLength, owner: *Frame) ?f64 {
-    return switch (limit orelse return null) {
+    const length = limit orelse return null;
+    const px = switch (length) {
         .px => |px| px,
-        .percent => |percent| percentHeight(self, percent, owner),
+        .percent, .expr => owner._style_manager.boxLengthPx(self, length, percentBase(self, owner) orelse return null) orelse return null,
     };
+    // a calc() can go below 0, a limit can't
+    return @max(0, px);
 }
 
 // Like the height, the limits are of the box `box-sizing` names
@@ -3697,6 +3964,10 @@ fn measureContentHeight(self: *Element, owner: *Frame) f64 {
     var keeps_newlines: ?bool = null;
 
     var flow: Flow = .of(self, owner);
+    if (flow.mode == .grid and style_manager.gridPlaced(self)) {
+        const row = GridLayout.placeOnRows(self, null, owner) orelse return 0;
+        return row.content;
+    }
     if (flow.mode == .row and style_manager.wrappingRow(self) != null) {
         // display: contents: its children are on the lines of its box parent,
         // whose height they can take
@@ -4258,7 +4529,7 @@ const Flow = struct {
     }
 
     // A line's column index, null for auto
-    fn gridLine(line: i8, tracks: u32) ?u32 {
+    fn gridLine(line: i16, tracks: u32) ?u32 {
         if (line > 0) {
             return @as(u32, @intCast(line)) - 1;
         }
@@ -4270,23 +4541,61 @@ const Flow = struct {
     }
 };
 
-// A wrapping grid's item is as wide as the columns it spans and the gaps
-// between them, less its margins; one that doesn't stretch fits in that.
-fn gridItemWidth(item: *Element, grid: *Element, edges: Edges, owner: *Frame) f64 {
+// How wide a grid's item is
+fn gridItemWidth(item: *Element, grid: *Element, owner: *Frame) f64 {
+    if (owner._style_manager.gridPlaced(grid)) {
+        const column = GridLayout.placeOnColumns(grid, item, owner) orelse return 0;
+        return column.width;
+    }
+    return gridAreaWidth(item, grid, gridArea(item, grid, owner), owner);
+}
+
+// The width of the columns an item spans in a grid Flow lays out, with the
+// gaps between them
+fn gridArea(item: *Element, grid: *Element, owner: *Frame) f64 {
     const style_manager = &owner._style_manager;
     const tracks = gridTrackCount(grid, owner);
     const gap = style_manager.gap(grid, .width);
-    const placed = style_manager.gridItem(item, grid);
-    const span = Flow.gridSpan(placed.column, tracks);
-    const area = if (gridWidths(grid, tracks, gap, owner)) |w| blk: {
-        // The columns it's placed in, from the one gridItemLeft finds
-        const column = @min(gridColumnOf(item, grid, tracks, owner), tracks - 1);
-        var sum: f64 = gap * @as(f64, @floatFromInt(span - 1));
-        for (column..@min(column + span, tracks)) |c| sum += w.width[c];
-        break :blk sum;
-    } else gridTrackWidth(grid, tracks, gap, owner) * @as(f64, @floatFromInt(span)) + gap * @as(f64, @floatFromInt(span - 1));
-    const width = @max(0, area - style_manager.inlineMargins(item, area));
-    return if (placed.fits) fitContent(item, width, edges, owner) else width;
+    const span = Flow.gridSpan(style_manager.gridColumn(item), tracks);
+    const gaps = gap * @as(f64, @floatFromInt(span - 1));
+    const widths = gridWidths(grid, tracks, gap, owner) orelse {
+        return gridTrackWidth(grid, tracks, gap, owner) * @as(f64, @floatFromInt(span)) + gaps;
+    };
+    // The columns it's placed in, from the one gridItemLeft finds
+    const column = @min(gridColumnOf(item, grid, tracks, owner), tracks - 1);
+    var sum = gaps;
+    for (column..@min(column + span, tracks)) |c| {
+        sum += widths[c];
+    }
+    return sum;
+}
+
+/// How wide a grid's item is in columns `area` wide: its percentages are of
+/// them, and without a width it fills them, less its margins, unless it's
+/// aligned in them.
+pub fn gridAreaWidth(self: *Element, grid: *Element, area: f64, owner: *Frame) f64 {
+    const style_manager = &owner._style_manager;
+    const own = self.getElementAxis(owner, .width);
+    const edges: Edges = .of(self, .width, true, owner);
+    const room = @max(0, area - style_manager.inlineMargins(self, area));
+    const width = if (own.explicit) edges.outer(own.value) else switch (style_manager.widthSizing(self)) {
+        .fixed => |width| edges.outer(width),
+        .percent => |percent| edges.outer(@max(0, percent.of(area))),
+        .expr => if (style_manager.evalMathExpr(self, .width, area)) |px| edges.outer(@max(0, px)) else room,
+        .intrinsic => @max(own.value, intrinsicWidth(self, edges, owner)),
+        .fill, .grow, .shrink => blk: {
+            if (style_manager.gridItem(self, grid).fits == false and style_manager.autoMargins(self) == 0) {
+                break :blk room;
+            }
+            // A control keeps its own size, a select its longest option's
+            break :blk if (self.getTag().isReplacedOrControl() and self.getTag() != .button)
+                @max(own.value, intrinsicWidth(self, edges, owner))
+            else
+                fitContent(self, room, edges, owner);
+        },
+        .contents => unreachable,
+    };
+    return limitInArea(self, width, style_manager.widthLimits(self), edges, area, owner);
 }
 
 // Its content's width, its text unwrapped.
@@ -4313,22 +4622,38 @@ fn gridTrackWidth(grid: *Element, tracks: u32, gap: f64, owner: *Frame) f64 {
     return @max(0, innerWidth(grid, owner) - gap * (count - 1)) / count;
 }
 
-/// A wrapping grid's item: its left from the grid's, at its column, which
-/// boxOffset caches with its offset.
+/// The left of a grid's item, its margin box's, from the grid's content box:
+/// at its column, which boxOffset caches with its offset, or where GridLayout
+/// puts it.
 pub fn gridItemLeft(item: *Element, grid: *Element, owner: *Frame) f64 {
     const style_manager = &owner._style_manager;
+    if (style_manager.gridPlaced(grid)) {
+        if (style_manager.layout_memo.getCachedGridLeft(item)) |left| {
+            return left;
+        }
+        const column = GridLayout.placeOnColumns(grid, item, owner) orelse return 0;
+        return column.left;
+    }
     const tracks = switch (Flow.of(grid, owner).mode) {
         .grid => |tracks| tracks,
         .block, .row => return 0,
     };
     const column = gridColumnOf(item, grid, tracks, owner);
     const gap = style_manager.gap(grid, .width);
-    if (gridWidths(grid, tracks, gap, owner)) |w| {
-        var left: f64 = 0;
-        for (0..@min(column, tracks)) |c| left += w.width[c] + gap;
+    var left: f64 = 0;
+    if (gridWidths(grid, tracks, gap, owner)) |widths| {
+        for (0..@min(column, tracks)) |c| {
+            left += widths[c] + gap;
+        }
+    } else {
+        left = (gridTrackWidth(grid, tracks, gap, owner) + gap) * @as(f64, @floatFromInt(column));
+    }
+    if (style_manager.gridItem(item, grid).fits == false and style_manager.autoMargins(item) == 0) {
         return left;
     }
-    return (gridTrackWidth(grid, tracks, gap, owner) + gap) * @as(f64, @floatFromInt(column));
+    const area = gridArea(item, grid, owner);
+    const free = area - boxWidth(item, owner) - style_manager.inlineMargins(item, area);
+    return left + free * style_manager.gridShift(item, grid, .width, free);
 }
 
 fn gridColumnOf(item: *Element, grid: *Element, tracks: u32, owner: *Frame) u32 {
@@ -4336,131 +4661,98 @@ fn gridColumnOf(item: *Element, grid: *Element, tracks: u32, owner: *Frame) u32 
     return if (owner._style_manager.layout_memo.getCachedPlacement(item, grid)) |placement| placement.column else gridColumnByWalk(item, grid, tracks, owner);
 }
 
-const GridWidths = struct { width: [8]f64 = @splat(0) };
-
-// A wrapping grid's column widths from the sizes it declares (StyleManager.gridTrackSizes):
-// lengths and percentages (of its width) first, an auto or min-content one its first item's
-// content; what's left goes to the fr ones by their fr and to the capped ones
-// (minmax(0, 948px)), no wider than their cap. Null when the sizes aren't known: the columns then
-// share the width evenly (gridTrackWidth).
-fn gridWidths(grid: *Element, tracks: u32, gap: f64, owner: *Frame) ?GridWidths {
+// The widths of the columns of a grid Flow lays out, from the sizes it
+// declares (see StyleManager.gridTrackSizes): the lengths and percentages as
+// they are, then the capped ones (minmax(0, 948px)) up to their caps (CSS
+// Grid 1 §12.6), and the fr ones what that leaves (§12.7). Null when they
+// share the grid's evenly (gridTrackWidth).
+fn gridWidths(grid: *Element, tracks: u32, gap: f64, owner: *Frame) ?[8]f64 {
     const style_manager = &owner._style_manager;
-    const sizes = style_manager.gridTrackSizes(grid);
-    if (sizes == 0 or tracks == 0 or tracks > 8) {
-        return null;
-    }
-    const Kind = StyleManager.GridTrackKind;
+    const sizes = style_manager.gridTrackSizes(grid) orelse return null;
+    // An item's width is its column's, which the items before it decide
+    style_manager.layout_memo.setPlacesItems(grid);
     const inner = innerWidth(grid, owner);
-    var out: GridWidths = .{};
-    var kinds: [8]Kind = @splat(.none);
-    var values: [8]f64 = @splat(0);
-    var fixed: f64 = 0;
-    for (0..tracks) |i| {
-        const encoded: u16 = @truncate(sizes >> @as(u7, @intCast(i * 16)));
-        kinds[i] = @fromBackingInt(@intCast(encoded >> 13));
-        values[i] = @floatFromInt(encoded & 0x1fff);
-        out.width[i] = switch (kinds[i]) {
-            .none => return null,
-            .px => values[i],
-            .percent => inner * values[i] / 1000,
-            .auto, .min_content => gridColumnContent(grid, @intCast(i), tracks, kinds[i] == .min_content, owner),
-            .fr, .capped => 0,
-            .expr => blk: {
-                const bits: u16 = @intFromFloat(values[i]);
-                const is_capped = (bits & 1) != 0;
-                const source: StyleManager.GridTrackSource = @fromBackingInt(@intCast(@as(u2, @truncate(bits >> 1))));
-                if (style_manager.evalGridTrack(grid, @intCast(i), source, inner)) |px| {
-                    if (is_capped) {
-                        kinds[i] = .capped;
-                        values[i] = px;
-                        break :blk 0;
-                    }
-                    break :blk px;
+    var widths: [8]f64 = @splat(0);
+    var caps: [8]f64 = @splat(0);
+    var capped: f64 = 0;
+    var factors: f64 = 0;
+    var rest = inner - gap * @as(f64, @floatFromInt(tracks - 1));
+    for (sizes[0..tracks], 0..) |track, i| {
+        const value: f64 = @floatFromInt(track.value);
+        switch (track.kind) {
+            .none => {},
+            .px => widths[i] = value,
+            .percent => widths[i] = inner * value / 1000,
+            .expr => widths[i] = style_manager.evalGridTrack(grid, @intCast(i), inner) orelse 0,
+            .fr => factors += value,
+            .capped => caps[i] = value,
+            .capped_expr => caps[i] = style_manager.evalGridTrack(grid, @intCast(i), inner) orelse 0,
+        }
+        if (caps[i] > 0) {
+            capped += 1;
+        }
+        rest -= widths[i];
+    }
+    // Those whose cap is under an equal part leave the rest to the others
+    while (capped > 0 and rest > 0) {
+        const part = rest / capped;
+        var filled = false;
+        for (&widths, caps) |*width, cap| {
+            if (width.* == 0 and cap > 0 and cap <= part) {
+                width.* = cap;
+                rest -= cap;
+                capped -= 1;
+                filled = true;
+            }
+        }
+        if (filled == false) {
+            for (&widths, caps) |*width, cap| {
+                if (width.* == 0 and cap > 0) {
+                    width.* = part;
                 }
-                kinds[i] = .auto;
-                break :blk gridColumnContent(grid, @intCast(i), tracks, false, owner);
-            },
-        };
-        fixed += out.width[i];
-    }
-    var rest = inner - gap * @as(f64, @floatFromInt(tracks - 1)) - fixed;
-    // The flexible ones: fr by their fr, a capped one as 1fr until it reaches its cap
-    var capped_done: [8]bool = @splat(false);
-    var any_flex = false;
-    while (true) {
-        var weight: f64 = 0;
-        for (0..tracks) |i| switch (kinds[i]) {
-            .fr => weight += values[i] / 100,
-            .capped => if (!capped_done[i]) {
-                weight += 1;
-            },
-            else => {},
-        };
-        if (weight == 0) break;
-        any_flex = true;
-        const share = @max(0, rest) / weight;
-        // A cap below its share: it takes its cap, and the others share what's left again
-        var capped_one = false;
-        for (0..tracks) |i| {
-            if (kinds[i] == .capped and !capped_done[i] and share > values[i]) {
-                out.width[i] = values[i];
-                capped_done[i] = true;
-                rest -= values[i];
-                capped_one = true;
             }
+            rest = 0;
         }
-        if (capped_one) continue;
-        for (0..tracks) |i| switch (kinds[i]) {
-            .fr => out.width[i] = share * values[i] / 100,
-            .capped => if (!capped_done[i]) {
-                out.width[i] = share;
-            },
-            else => {},
-        };
-        break;
     }
-    // No flexible column: the auto ones share what's left (stretched, as justify-content: normal)
-    if (!any_flex and rest > 0) {
-        var autos: f64 = 0;
-        for (0..tracks) |i| {
-            if (kinds[i] == .auto) autos += 1;
-        }
-        if (autos > 0) {
-            for (0..tracks) |i| {
-                if (kinds[i] == .auto) out.width[i] += rest / autos;
+    if (rest > 0) {
+        for (sizes[0..tracks], widths[0..tracks]) |track, *width| {
+            if (track.kind == .fr) {
+                width.* = rest * @as(f64, @floatFromInt(track.value)) / factors;
             }
         }
     }
-    return out;
+    return widths;
 }
 
-// The content width of a grid's first item placed alone in column `column`: its min-content or
-// max-content width, with its padding and margins; 0 when none is
-fn gridColumnContent(grid: *Element, column: u32, tracks: u32, min: bool, owner: *Frame) f64 {
+// How far right a grid's items reach, from its content's left: what it
+// overflows by is to that side. An out-of-flow child counts from there.
+fn gridOverflow(grid: *Element, owner: *Frame) f64 {
     const style_manager = &owner._style_manager;
-    var flow: Flow = .{ .mode = .{ .grid = tracks } };
+    var widest: f64 = 0;
+    var text: LineText(.scrollable) = .{ .parent = grid };
     var next = grid.asNode().flatFirstChild(owner);
     var through = false;
     while (next) |node| : (next = flowNext(node, grid, through, owner)) {
         through = false;
-        const el = node.is(Element) orelse continue;
+        const el = node.is(Element) orelse {
+            if (node.is(Node.CData.Text)) |run| {
+                text.add(run.ownData(), owner);
+            }
+            continue;
+        };
         const role = style_manager.flowRole(el);
-        if (role == .line and style_manager.flowsThrough(el)) {
+        if (role == .none) {
+            continue;
+        }
+        if (style_manager.flowsThrough(el)) {
             through = true;
             continue;
         }
-        switch (role) {
-            .none, .out_of_flow => continue,
-            .block, .line, .float, .line_break => {},
-        }
-        const cell = flow.gridCell(el, tracks, owner);
-        flow.column = cell.column + cell.span;
-        if (cell.column != column or cell.span != 1) continue;
-        const edges: Edges = .of(el, .width, false, owner);
-        const content = if (min) contentWidth(el, .min, owner) else contentWidth(el, .clipped, owner);
-        return content + edges.padding + inlineMargins(el, owner);
+        const left = if (role == .out_of_flow) 0 else gridItemLeft(el, grid, owner);
+        const width = @max(widthContribution(el, .scrollable, owner), boxWidth(el, owner) + style_manager.inlineMargins(el, null));
+        widest = @max(widest, text.end(), left + width);
     }
-    return 0;
+    return @max(widest, text.end());
 }
 
 // The item's column without the cache: the row replayed from its first item
