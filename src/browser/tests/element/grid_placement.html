@@ -311,6 +311,12 @@
   // One line has a name once
   testing.expectEqual(20, show('grid-template-columns: [a a] 10px [a] 10px [a a a] 10px', ['grid-column: a 3'])[0][0]);
 
+  // Distinct named lines do not collide under hashing (e.g. h0700 among 1000 named lines)
+  const manyNamed = Array.from({ length: 1000 }, (_, i) => `[h${String(i).padStart(4, '0')}] 40px`).join(' ');
+  testing.expectEqual(7 * 40, show(`grid-template-rows: ${manyNamed}`, ['grid-row: h0007'])[0][1]);
+  testing.expectEqual(700 * 40, show(`grid-template-rows: ${manyNamed}`, ['grid-row: h0700'])[0][1]);
+  testing.expectEqual(999 * 40, show(`grid-template-rows: ${manyNamed}`, ['grid-row: h0999'])[0][1]);
+
   // Past a huge one on every row it's on, without a look at each
   testing.expectEqual(7, showOne('', ['grid-row: 5000; grid-column: 1 / span 10000; height: 7px', 'grid-row: span 5000; grid-column: span 5000; height: 10px'], 1)[1]);
 

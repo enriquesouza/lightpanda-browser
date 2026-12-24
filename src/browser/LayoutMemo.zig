@@ -112,7 +112,13 @@ pub const Entry = struct {
         // A grid whose items' columns, and so their widths, follow their
         // siblings: one that comes, goes or is restyled can change them all
         places_items: bool = false,
-        _: u6 = 0,
+        // Whether a flex/grid container has any child with non-zero CSS `order`
+        // (cached so sibling walks stay O(n) instead of rescanning children)
+        ordered_children: enum(u2) { unknown, none, some } = .unknown,
+        // A descendant evaluated `cqh`/`cqb`/`cqmin`/`cqmax` against this
+        // container's block size: changing its height invalidates subtree widths
+        reads_container_height: bool = false,
+        _: u3 = 0,
     };
 
     const Heights = packed struct(u8) {
@@ -676,6 +682,40 @@ pub fn setWrapsItems(self: *LayoutMemo, el: *Element) bool {
     return entry.marks.walks_through;
 }
 
+/// Cached result of whether a flex/grid container has any child with CSS `order != 0`.
+pub fn orderedChildren(self: *LayoutMemo, parent: *Element) ?bool {
+    if (self.fresh() == false) {
+        return null;
+    }
+    const entry = self.map.getPtr(parent) orelse return null;
+    return switch (entry.marks.ordered_children) {
+        .unknown => null,
+        .none => false,
+        .some => true,
+    };
+}
+
+pub fn setOrderedChildren(self: *LayoutMemo, parent: *Element, has_ordered: bool) void {
+    if (self.fresh() == false) {
+        return;
+    }
+    const entry = self.layoutEntry(parent) orelse return;
+    entry.marks.ordered_children = if (has_ordered) .some else .none;
+}
+
+/// Marks `container` as having a descendant whose layout read its block size
+/// via container query units (`cqh`/`cqb`/`cqmin`/`cqmax`).
+pub fn setReadsContainerHeight(self: *LayoutMemo, container: *Element) void {
+    if (self.fresh() == false) {
+        return;
+    }
+    if (self.layoutEntry(container)) |entry| {
+        entry.marks.reads_container_height = true;
+    } else {
+        self.unscoped_sizing = true;
+    }
+}
+
 /// A width being cached reads el's content, or its children (see
 /// Entry.Marks.sizes_others).
 pub fn setSizesOthers(self: *LayoutMemo, el: *Element) void {
@@ -929,7 +969,10 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
         entry.heights.definite = .unknown;
         entry.forgetEscapes();
         entry.drop(.box_height);
-        if (entry.heights.read) {
+        if (entry.marks.reads_container_height) {
+            entry.marks.reads_container_height = false;
+            self.dropLayout(el.asNode(), .{ .widths = true, .heights = true });
+        } else if (entry.heights.read) {
             self.dropReaders(el);
         }
     }
@@ -970,7 +1013,10 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
 // theirs from it. One that isn't definite gave them nothing but that.
 fn boxHeightChanged(self: *LayoutMemo, el: *Element, entry: *Entry) void {
     entry.drop(.box_height);
-    if (entry.heights.flowsDown()) {
+    if (entry.marks.reads_container_height) {
+        entry.marks.reads_container_height = false;
+        self.dropLayout(el.asNode(), .{ .widths = true, .heights = true });
+    } else if (entry.heights.flowsDown()) {
         self.dropReaders(el);
     }
 }
@@ -993,9 +1039,12 @@ fn redefineItems(self: *LayoutMemo, el: *Element) void {
         .flex => self.itemsRedefined(el),
         .grid => {
             const entry = self.map.getPtr(el) orelse return;
-            if (entry.heights.sizes_items) {
+            if (entry.heights.sizes_items or entry.marks.grid == .placed or entry.marks.places_items) {
                 entry.drop(.content_height);
+                entry.marks.grid = .unknown;
                 self.itemsRedefined(el);
+                // Column tracks in auto-flow:column / placed grids can depend on the grid's height
+                self.dropLayout(el.asNode(), .{ .widths = true, .heights = true });
             }
         },
         .none, .other => {},
@@ -1070,14 +1119,25 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
             if (entry.marks.sizes_others) {
                 sizing = el;
             }
-            if (direct and entry.marks.grid != .unknown) {
-                if (entry.marks.places_items) {
-                    sizing = el;
+            if (direct) {
+                if (entry.marks.grid != .unknown) {
+                    if (entry.marks.places_items) {
+                        sizing = el;
+                    }
+                    if (entry.marks.grid == .placed) {
+                        entry.marks.grid = .unknown;
+                    } else if (changed) |node| {
+                        self.unsettled.append(sm.arena.allocator(), node) catch return false;
+                    }
                 }
-                if (entry.marks.grid == .placed) {
-                    entry.marks.grid = .unknown;
-                } else if (changed) |node| {
-                    self.unsettled.append(sm.arena.allocator(), node) catch return false;
+                const was_ordered = entry.marks.ordered_children == .some;
+                if (entry.marks.ordered_children != .unknown) {
+                    entry.marks.ordered_children = .unknown;
+                }
+                if (was_ordered or sm.hasOrderedChildren(el)) {
+                    // An ordered flex/grid item can land before earlier DOM siblings
+                    from = 0;
+                    first = el.asNode().flatFirstChild(sm.frame);
                 }
             }
             if (from) |i| {

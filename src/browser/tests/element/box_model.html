@@ -712,3 +712,70 @@
   wrap.remove();
 }
 </script>
+
+<script id="layoutCacheAndPseudoVars">
+{
+  // 1. ::before resolving custom property declared on ::before itself
+  const style = document.createElement('style');
+  style.textContent =
+    '#pv-box { --host: "from-host"; --host-col: rgb(1, 2, 3); }' +
+    '#pv-box::before { --own: "from-pseudo"; --chained: var(--own); content: var(--chained); color: var(--own-col, var(--host-col)); }' +
+    '#pv-box::after { --own-col: rgb(9, 8, 7); content: var(--host); color: var(--own-col); }';
+  document.head.appendChild(style);
+  const pv = document.createElement('div');
+  pv.id = 'pv-box';
+  document.body.appendChild(pv);
+  testing.expectEqual('"from-pseudo"', getComputedStyle(pv, '::before').content);
+  testing.expectEqual('rgb(1, 2, 3)', getComputedStyle(pv, '::before').color);
+  testing.expectEqual('"from-host"', getComputedStyle(pv, '::after').content);
+  testing.expectEqual('rgb(9, 8, 7)', getComputedStyle(pv, '::after').color);
+  pv.remove();
+  style.remove();
+
+  // 2. Flex column `order` cache invalidation after inserting an ordered child
+  const col = document.createElement('div');
+  col.style.cssText = 'display: flex; flex-direction: column; width: 200px';
+  const a = document.createElement('div');
+  a.style.height = '40px';
+  const b = document.createElement('div');
+  b.style.height = '40px';
+  col.append(a, b);
+  document.body.appendChild(col);
+  const colTop = col.getBoundingClientRect().top;
+  testing.expectEqual(0, a.getBoundingClientRect().top - colTop);
+  testing.expectEqual(40, b.getBoundingClientRect().top - colTop);
+  const first = document.createElement('div');
+  first.style.cssText = 'height: 30px; order: -1';
+  col.appendChild(first);
+  testing.expectEqual(0, first.getBoundingClientRect().top - colTop);
+  testing.expectEqual(30, a.getBoundingClientRect().top - colTop);
+  testing.expectEqual(70, b.getBoundingClientRect().top - colTop);
+  col.remove();
+
+  // 3. cqh width updates after container height changes
+  const cqc = document.createElement('div');
+  cqc.style.cssText = 'container-type: size; width: 400px; height: 200px';
+  const cqi = document.createElement('div');
+  cqi.style.cssText = 'width: 50cqh; height: 10px';
+  cqc.appendChild(cqi);
+  document.body.appendChild(cqc);
+  testing.expectEqual(100, cqi.getBoundingClientRect().width);
+  cqc.style.height = '400px';
+  testing.expectEqual(200, cqi.getBoundingClientRect().width);
+  cqc.remove();
+
+  // 4. Grid column tracks update after grid height changes (grid-auto-flow: column)
+  const gcol = document.createElement('div');
+  gcol.style.cssText = 'display: grid; grid-auto-flow: column; grid-template-rows: 50px 50px; grid-auto-columns: 80px; height: 100px';
+  gcol.innerHTML = '<div id="gc1"></div><div id="gc2"></div><div id="gc3"></div>';
+  document.body.appendChild(gcol);
+  const gLeft = gcol.getBoundingClientRect().left;
+  testing.expectEqual(0, $('#gc1').getBoundingClientRect().left - gLeft);
+  testing.expectEqual(0, $('#gc2').getBoundingClientRect().left - gLeft);
+  testing.expectEqual(80, $('#gc3').getBoundingClientRect().left - gLeft);
+  gcol.style.height = '150px';
+  gcol.style.gridTemplateRows = '50px 50px 50px';
+  testing.expectEqual(0, $('#gc3').getBoundingClientRect().left - gLeft);
+  gcol.remove();
+}
+</script>

@@ -4872,3 +4872,45 @@ fn gridTrackCount(grid: *Element, owner: *Frame) u32 {
     }
     return @max(count, 1);
 }
+
+const testing = @import("../testing.zig");
+const js = @import("js/js.zig");
+
+test "layout: positioning thousands of siblings stays O(n)" {
+    var page = try testing.pageTest("hi.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    // 2000 block siblings and 2000 flex-column siblings: each sibling placed once (O(n))
+    const ok = try ls.local.exec(
+        \\(() => {
+        \\  const make = (css) => {
+        \\    const wrap = document.createElement('div');
+        \\    wrap.style.cssText = css;
+        \\    const frag = document.createDocumentFragment();
+        \\    for (let i = 0; i < 2000; i++) {
+        \\      const d = document.createElement('div');
+        \\      d.style.height = '10px';
+        \\      frag.appendChild(d);
+        \\    }
+        \\    wrap.appendChild(frag);
+        \\    document.body.appendChild(wrap);
+        \\    const base = wrap.getBoundingClientRect().top;
+        \\    let good = true;
+        \\    for (let i = 0; i < 2000; i++) {
+        \\      if (wrap.children[i].getBoundingClientRect().top - base !== i * 10) good = false;
+        \\    }
+        \\    wrap.remove();
+        \\    return good;
+        \\  };
+        \\  return make('width: 200px') && make('display: flex; flex-direction: column; width: 200px');
+        \\})()
+    , null);
+    try testing.expectEqual(true, ok.toBool());
+    // 2000 + 2000 children + wrapper boxes: must be linear, not quadratic (~4,000,000)
+    try testing.expect(frame._style_manager.offsets_placed < 10_000);
+}

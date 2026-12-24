@@ -6284,11 +6284,24 @@ pub fn flexOrder(self: *StyleManager, el: *Element) i32 {
 pub fn hasOrderedChildren(self: *StyleManager, parent: *Element) bool {
     self.assertOwns(parent);
     self.rebuildIfDirty() catch return false;
+    switch (self.visibilityProps(parent).display) {
+        .flex, .grid => {},
+        .none, .other => return false,
+    }
+    if (self.layout_memo.orderedChildren(parent)) |cached| {
+        return cached;
+    }
+    const ordered = self.scanOrderedChildren(parent);
+    self.layout_memo.setOrderedChildren(parent, ordered);
+    return ordered;
+}
+
+fn scanOrderedChildren(self: *StyleManager, parent: *Element) bool {
     var next = parent.asNode().flatFirstChild(self.frame);
     while (next) |node| : (next = node.flatNextSibling(self.frame)) {
         const el = node.is(Element) orelse continue;
         if (self.flowsThrough(el)) {
-            if (self.hasOrderedChildren(el)) return true;
+            if (self.scanOrderedChildren(el)) return true;
             continue;
         }
         if (self.flexOrder(el) != 0) return true;
@@ -6338,7 +6351,10 @@ fn containerQueryAxis(self: *StyleManager, el: *Element, comptime axis: enum { i
         defer _ = self.querying.pop();
         return switch (axis) {
             .inline_size => layout.innerWidth(ancestor, self.frame),
-            .block_size => layout.queryHeight(ancestor, self.frame),
+            .block_size => blk: {
+                self.layout_memo.setReadsContainerHeight(ancestor);
+                break :blk layout.queryHeight(ancestor, self.frame);
+            },
         };
     }
     return fallback;
@@ -12306,16 +12322,16 @@ const Grid = struct {
 
     /// What one side of an item's placement names: a line by its number or its
     /// name, or how many tracks from its other side's. All 0 for auto.
-    pub const Line = packed struct(u48) {
+    pub const Line = packed struct(u64) {
         // Negative from the end
         number: i16 = 0,
         span: u16 = 0,
         // See nameHash
-        name: u16 = 0,
+        name: u32 = 0,
 
         fn parse(value: []const u8) Line {
             var number: i32 = 0;
-            var name: u16 = 0;
+            var name: u32 = 0;
             var is_span = false;
             var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
             while (it.next()) |token| {
@@ -12350,8 +12366,8 @@ const Grid = struct {
     }
 
     /// A line's or an area's name, 0 being none
-    pub fn nameHash(name: []const u8) u16 {
-        const hash: u16 = @truncate(std.hash.Wyhash.hash(0, name));
+    pub fn nameHash(name: []const u8) u32 {
+        const hash: u32 = @truncate(std.hash.Wyhash.hash(0, name));
         return if (hash == 0) 1 else hash;
     }
 
@@ -13222,12 +13238,12 @@ pub fn cascadedPseudoValue(self: *StyleManager, allocator: Allocator, el: *Eleme
         }
         var buf: Var.Buffer = undefined;
         var out: Var.Out = .{ .buf = &buf, .separate = false };
-        if (self.expandVars(el, .empty, declared.value, &out, 0) == false) {
+        if (self.expandVarsFor(el, pseudo, .empty, declared.value, &out, 0) == false) {
             return "";
         }
         return allocator.dupe(u8, buf[0..out.len]) catch "";
     }
-    const value = self.substituted(allocator, el, id, declared) orelse return null;
+    const value = self.substitutedFor(allocator, el, pseudo, id, declared) orelse return null;
     if (declared.base != 0 and id == .@"background-image") {
         return image.computed(allocator, value, self.sheet_bases.items[declared.base - 1]);
     }
@@ -13235,6 +13251,10 @@ pub fn cascadedPseudoValue(self: *StyleManager, allocator: Allocator, el: *Eleme
 }
 
 fn substituted(self: *StyleManager, allocator: Allocator, el: *Element, id: properties.Id, declared: Cascade.Declared) ?[]const u8 {
+    return self.substitutedFor(allocator, el, .none, id, declared);
+}
+
+fn substitutedFor(self: *StyleManager, allocator: Allocator, el: *Element, pseudo: Element.PseudoElement, id: properties.Id, declared: Cascade.Declared) ?[]const u8 {
     if (declared.shorthand == null and Var.in(declared.value) == false) {
         return declared.value;
     }
@@ -13243,7 +13263,7 @@ fn substituted(self: *StyleManager, allocator: Allocator, el: *Element, id: prop
     if (Var.in(declared.value)) {
         var out: Var.Out = .{ .buf = &buf };
         // No memo keeps the result: the variables it reads reach nothing
-        if (self.expandVars(el, .empty, declared.value, &out, 0) == false) {
+        if (self.expandVarsFor(el, pseudo, .empty, declared.value, &out, 0) == false) {
             return Var.invalid;
         }
         expanded = std.mem.trim(u8, buf[0..out.len], &std.ascii.whitespace);
@@ -13341,6 +13361,10 @@ pub fn customPropertyValue(self: *StyleManager, allocator: Allocator, el: *Eleme
 // `el`, or its fallback. `reach`: the memos of the property this is for.
 // False for an invalid value: a variable nothing declares, a cycle.
 fn expandVars(self: *StyleManager, el: *Element, reach: Memos, value: []const u8, out: *Var.Out, depth: u8) bool {
+    return self.expandVarsFor(el, .none, reach, value, out, depth);
+}
+
+fn expandVarsFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, reach: Memos, value: []const u8, out: *Var.Out, depth: u8) bool {
     var rest = value;
     while (Var.find(rest)) |start| {
         const args_start = start + "var(".len;
@@ -13360,11 +13384,11 @@ fn expandVars(self: *StyleManager, el: *Element, reach: Memos, value: []const u8
         }
         const mark = out.len;
         const pending = out.pending_comment;
-        if (self.expandVar(el, reach, name, out, depth) == false) {
+        if (self.expandVarFor(el, pseudo, reach, name, out, depth) == false) {
             out.len = mark;
             out.pending_comment = pending;
             const fallback = args[(comma orelse return false) + 1 ..];
-            if (self.expandVars(el, reach, std.mem.trim(u8, fallback, &std.ascii.whitespace), out, depth) == false) {
+            if (self.expandVarsFor(el, pseudo, reach, std.mem.trim(u8, fallback, &std.ascii.whitespace), out, depth) == false) {
                 return false;
             }
         }
@@ -13384,9 +13408,10 @@ fn expandVars(self: *StyleManager, el: *Element, reach: Memos, value: []const u8
     return out.append(rest);
 }
 
-// Appends the value of the custom property `name` on `el`: the nearest
-// declaration up the flat tree, its own variables resolved where it's declared.
-fn expandVar(self: *StyleManager, el: *Element, reach: Memos, name: []const u8, out: *Var.Out, depth: u8) bool {
+// Appends the value of the custom property `name` on `el` (or its `pseudo`
+// element first when `pseudo != .none`): the nearest declaration up the flat
+// tree, its own variables resolved where it's declared.
+fn expandVarFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, reach: Memos, name: []const u8, out: *Var.Out, depth: u8) bool {
     if (depth == Var.max_depth or name.len < 3 or std.mem.startsWith(u8, name, "--") == false) {
         return false;
     }
@@ -13396,6 +13421,20 @@ fn expandVar(self: *StyleManager, el: *Element, reach: Memos, name: []const u8, 
     const id = (page.group.css_custom_names.intern(page.arena, name) catch return false) orelse return false;
     const rules = self.parsedRules(self.lazy_rules.getPtr(id)) catch return false;
     self.varRead(id, reach, rules);
+
+    if (pseudo == .before or pseudo == .after) {
+        if (self.cascade.declaredForPseudo(el, pseudo, id, self)) |decl| {
+            if (inheritsKeyword(decl.value) == false) {
+                if (std.ascii.eqlIgnoreCase(decl.value, "initial")) {
+                    return false;
+                }
+                if (Var.in(decl.value)) {
+                    return self.expandVarsFor(el, pseudo, reach, decl.value, out, depth + 1);
+                }
+                return out.append(decl.value);
+            }
+        }
+    }
 
     var current: ?*Element = el;
     while (current) |elem| : (current = elem.asNode().flatTreeParentElement(self.frame)) {

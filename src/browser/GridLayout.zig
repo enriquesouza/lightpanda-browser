@@ -1262,7 +1262,7 @@ const Phase = enum {
 };
 
 const Name = struct {
-    hash: u16,
+    hash: u32,
     edge: Edge,
     line: u32,
 
@@ -1275,7 +1275,7 @@ const Name = struct {
         return if (order == .eq) a.line < b.line else order == .lt;
     }
 
-    fn compare(self: Name, hash: u16, edge: Edge) std.math.Order {
+    fn compare(self: Name, hash: u32, edge: Edge) std.math.Order {
         const order = std.math.order(self.hash, hash);
         return if (order == .eq) std.math.order(@backingInt(self.edge), @backingInt(edge)) else order;
     }
@@ -1321,9 +1321,9 @@ const Side = struct {
     }
 
     // The lines of that name, in order
-    fn linesNamed(self: *const Side, hash: u16, edge: Name.Edge) []const Name {
+    fn linesNamed(self: *const Side, hash: u32, edge: Name.Edge) []const Name {
         const Key = struct {
-            hash: u16,
+            hash: u32,
             edge: Name.Edge,
 
             fn compare(key: @This(), name: Name) std.math.Order {
