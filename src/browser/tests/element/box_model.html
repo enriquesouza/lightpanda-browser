@@ -664,3 +664,51 @@
   box.remove();
 }
 </script>
+
+<script id="mixedUnitCalcAndEnv">
+{
+  // Chromium-verified mixed-unit calc(), min()/clamp() font-size, and env()
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'position: relative; width: 400px; height: 200px';
+  wrap.innerHTML =
+    '<div style="display: flex; width: 600px"><div id="mc-flex" style="flex: 0 0 calc(50% - 1rem); height: 20px"></div></div>' +
+    '<div id="mc-h" style="height: calc(100% - 2rem)"></div>' +
+    '<div id="mc-p" style="padding-left: calc(5% + 1rem)"></div>' +
+    '<div id="mc-mh" style="min-height: calc(100vh - 4rem)"></div>' +
+    '<div id="mc-m" style="margin-left: calc(5% + 1rem)"></div>' +
+    '<div id="mc-t" style="width: 100px; transform: translateX(calc(5% + 1rem))"></div>' +
+    '<div id="mc-fs1" style="font-size: min(10vw, 40px)">x</div>' +
+    '<div id="mc-fs2" style="font-size: clamp(12px, 10vw, 40px)">x</div>' +
+    '<div id="mc-env1" style="padding-top: env(safe-area-inset-top, 10px)"></div>' +
+    '<div id="mc-env2" style="padding-top: env(safe-area-inset-top, 0)"></div>' +
+    '<div id="mc-env3" style="padding-top: calc(env(safe-area-inset-top, 0) + 12px)"></div>' +
+    '<div id="mc-env4" style="padding-top: env(--unknown-env, 10px)"></div>' +
+    '<div id="mc-env5" style="padding-top: env(--unknown-env, 0)"></div>';
+  document.body.appendChild(wrap);
+
+  const wLeft = wrap.getBoundingClientRect().left;
+  testing.expectEqual(284, $('#mc-flex').getBoundingClientRect().width);
+  testing.expectEqual(168, $('#mc-h').getBoundingClientRect().height);
+  testing.expectEqual('36px', getComputedStyle($('#mc-p')).paddingLeft);
+  testing.expectEqual(innerHeight - 64, $('#mc-mh').getBoundingClientRect().height);
+  testing.expectEqual(36, $('#mc-m').getBoundingClientRect().left - wLeft);
+  testing.expectEqual(21, $('#mc-t').getBoundingClientRect().left - wLeft);
+  testing.expectEqual('40px', getComputedStyle($('#mc-fs1')).fontSize);
+  testing.expectEqual('40px', getComputedStyle($('#mc-fs2')).fontSize);
+  testing.expectEqual('0px', getComputedStyle($('#mc-env1')).paddingTop);
+  testing.expectEqual('0px', getComputedStyle($('#mc-env2')).paddingTop);
+  testing.expectEqual('12px', getComputedStyle($('#mc-env3')).paddingTop);
+  testing.expectEqual('10px', getComputedStyle($('#mc-env4')).paddingTop);
+  testing.expectEqual('0px', getComputedStyle($('#mc-env5')).paddingTop);
+
+  // Also verify live rem scaling when root html font-size changes (e.g. 10px)
+  const prevRoot = document.documentElement.style.fontSize;
+  document.documentElement.style.fontSize = '10px';
+  testing.expectEqual(290, $('#mc-flex').getBoundingClientRect().width);
+  testing.expectEqual(180, $('#mc-h').getBoundingClientRect().height);
+  testing.expectEqual(innerHeight - 40, $('#mc-mh').getBoundingClientRect().height);
+  document.documentElement.style.fontSize = prevRoot;
+
+  wrap.remove();
+}
+</script>

@@ -295,7 +295,7 @@ fn walk(allocator: Allocator, value: []const u8, percent_base: ?f64, quirks: boo
 }
 
 fn isMath(name: []const u8) bool {
-    for ([_][]const u8{ "calc", "min", "max", "clamp", "-webkit-calc" }) |math| {
+    for ([_][]const u8{ "calc", "min", "max", "clamp", "env", "-webkit-calc" }) |math| {
         if (std.ascii.eqlIgnoreCase(name, math)) return true;
     }
     return false;

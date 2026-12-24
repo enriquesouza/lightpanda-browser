@@ -587,7 +587,7 @@ fn rowContribution(self: *Element, comptime mode: ContentMode, owner: *Frame) f6
     const counts = switch (basis) {
         .auto => false,
         .px => |px| px > 0,
-        .content, .percent => mode == .scrollable,
+        .content, .percent, .expr => mode == .scrollable,
     };
     if (counts == false or style_manager.isFlexRowItem(self) == false or style_manager.widthSizing(self) == .contents) {
         return widthContribution(self, mode, owner);
@@ -727,6 +727,10 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
             .content => snapWidth(contentWidth(self, .full, owner) + edges.padding),
             .px => |px| floorWidth(edges.outer(px)),
             .percent => |percent| edges.outer(percentWidth(percent, row_width)),
+            .expr => if (style_manager.evalMathExpr(self, .@"flex-basis", row_width)) |px|
+                edges.outer(@max(0, px))
+            else
+                snapWidth(contentWidth(self, .full, owner) + edges.padding),
         };
         const limit = if (own.explicit) edges.outer(own.value) else switch (sizing) {
             .percent => |percent| edges.outer(percentWidth(percent, row_width)),
@@ -3776,7 +3780,7 @@ fn sizeColumn(column: *Element, around: ?FlexSpace, owner: *Frame) bool {
             const basis: StyleManager.FlexBasis = if (definite) declared else switch (declared) {
                 .auto, .content => declared,
                 .px => |px| if (px > 0) declared else .auto,
-                .percent => .auto,
+                .percent, .expr => .auto,
             };
             if (basis == .auto) {
                 const own = ownHeight(el, .column, null, owner);
@@ -3795,6 +3799,10 @@ fn sizeColumn(column: *Element, around: ?FlexSpace, owner: *Frame) bool {
                     },
                     .px => |px| base = edges.outer(px),
                     .percent => |percent| base = edges.outer(@max(0, percent.of(around.?.height))),
+                    .expr => base = if (style_manager.evalMathExpr(el, .@"flex-basis", around.?.height)) |px|
+                        edges.outer(@max(0, px))
+                    else
+                        contentHeight(el, owner) + edges.padding,
                 }
                 const own = el.getElementAxis(owner, .height);
                 if (own.explicit) {

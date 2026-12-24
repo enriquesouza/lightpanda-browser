@@ -5214,6 +5214,8 @@ pub const FlexBasis = union(enum) {
     content,
     px: f64,
     percent: Percent,
+    // Non-linear mixed-unit expression (e.g. min(50%, 200px))
+    expr,
 };
 
 pub fn flexBasis(self: *StyleManager, el: *Element) FlexBasis {
@@ -5235,9 +5237,10 @@ pub fn flexBasis(self: *StyleManager, el: *Element) FlexBasis {
         return .{ .px = @max(0, px) };
     }
     if (basis.unit == .expr) {
-        if (self.evalMathExpr(el, .@"flex-basis", null)) |px| {
-            return .{ .px = @max(0, px) };
+        if (self.evalMathLinear(el, .@"flex-basis")) |p| {
+            return if (p.fraction != 0) .{ .percent = p } else .{ .px = @max(0, p.px) };
         }
+        return .expr;
     }
     return if (basis.unit == .content) .content else .auto;
 }
@@ -5260,7 +5263,7 @@ pub fn inlineMargins(self: *StyleManager, el: *Element, containing_width: ?f64) 
     self.assertOwns(el);
     self.rebuildIfDirty() catch return 0;
     const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
-    return self.inlineSum(el, left, right, containing_width);
+    return self.inlineSum(el, left, right, .@"margin-left", .@"margin-right", containing_width);
 }
 
 /// The left and right offsets of a positioned box, 0 for one in flow. A
@@ -5272,17 +5275,21 @@ pub fn inlineInsets(self: *StyleManager, el: *Element, containing_width: f64) f6
         return 0;
     }
     const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "left", "right", self.frame);
-    return self.inlineSum(el, left, right, containing_width);
+    return self.inlineSum(el, left, right, .left, .right, containing_width);
 }
 
 // A left and right length together, in px. A percentage resolves against
 // the containing block's width (0 when it isn't known); auto and values
 // that need layout are 0.
-fn inlineSum(self: *StyleManager, el: *Element, left: Length, right: Length, containing_width: ?f64) f64 {
+fn inlineSum(self: *StyleManager, el: *Element, left: Length, right: Length, left_id: properties.Id, right_id: properties.Id, containing_width: ?f64) f64 {
     var total: f64 = 0;
-    for ([_]Length{ left, right }) |length| {
-        total += length.resolve(self, el) orelse
-            if (length.percentage()) |percent| (if (containing_width) |width| percent.of(width) else 0) else 0;
+    for ([_]Length{ left, right }, [_]properties.Id{ left_id, right_id }) |length, id| {
+        if (length.unit == .expr) {
+            total += self.evalMathExpr(el, id, containing_width) orelse 0;
+        } else {
+            total += length.resolve(self, el) orelse
+                if (length.percentage()) |percent| (if (containing_width) |width| percent.of(width) else 0) else 0;
+        }
     }
     return total;
 }
@@ -5320,7 +5327,14 @@ pub fn boxEdges(self: *StyleManager, el: *Element, comptime axis: Element.Axis) 
             edges.padding.fraction += percent.fraction;
             edges.padding.px += percent.px;
         } else if (length.unit == .expr) {
-            edges.padding.px += @max(0, self.evalMathExpr(el, id, null) orelse 0);
+            if (self.evalMathLinear(el, id)) |p| {
+                if (p.fraction != 0) {
+                    edges.padding.fraction += p.fraction;
+                    edges.padding.px += p.px;
+                } else {
+                    edges.padding.px += @max(0, p.px);
+                }
+            }
         } else {
             edges.padding.px += @max(0, length.resolve(self, el) orelse 0);
         }
@@ -5351,7 +5365,10 @@ pub fn paddingStart(self: *StyleManager, el: *Element, comptime axis: Element.Ax
         return percent;
     }
     if (start.unit == .expr) {
-        return .{ .fraction = 0, .px = @max(0, self.evalMathExpr(el, id, null) orelse 0) };
+        if (self.evalMathLinear(el, id)) |p| {
+            return if (p.fraction != 0) p else .{ .fraction = 0, .px = @max(0, p.px) };
+        }
+        return .{ .fraction = 0 };
     }
     return .{ .fraction = 0, .px = @max(0, start.resolve(self, el) orelse 0) };
 }
@@ -5380,6 +5397,12 @@ pub fn margin(self: *StyleManager, el: *Element, comptime side: Side) Margin {
         .bottom => .@"margin-bottom",
         .left => .@"margin-left",
     };
+    if (length.unit == .expr) {
+        if (self.evalMathLinear(el, margin_id)) |p| {
+            return .{ .length = p };
+        }
+        return .{ .length = .{ .fraction = 0 } };
+    }
     return .{ .length = .{ .fraction = 0, .px = self.resolveDeclared(el, length, margin_id) orelse 0 } };
 }
 
@@ -5419,7 +5442,11 @@ pub fn blockMargins(self: *StyleManager, el: *Element) [2]Percent {
         if (length.unit == .auto) {
             continue;
         }
-        side.* = length.percentage() orelse .{ .fraction = 0, .px = self.resolveDeclared(el, length, id) orelse 0 };
+        if (length.unit == .expr) {
+            side.* = self.evalMathLinear(el, id) orelse .{ .fraction = 0 };
+        } else {
+            side.* = length.percentage() orelse .{ .fraction = 0, .px = self.resolveDeclared(el, length, id) orelse 0 };
+        }
     }
     return result;
 }
@@ -5621,13 +5648,13 @@ pub fn flexHeight(self: *StyleManager, el: *Element) FlexHeight {
     }
     if (row_props.display == .grid) {
         const geometry = self.geometryProps(el);
-        if (geometry.height.percentage() != null) {
+        if (geometry.height.percentage() != null or (geometry.height.unit == .expr and self.heightPercent(el) != null)) {
             return .grid_percent;
         }
         if (stretches and geometry.height.unit == .auto and geometry.aspect_ratio.isNone()) {
             return .grid_stretch;
         }
-        return if (geometry.min_height.percentage() != null or geometry.max_height.percentage() != null) .grid_limits else .none;
+        return if (geometry.min_height.percentage() != null or geometry.max_height.percentage() != null or geometry.min_height.unit == .expr or geometry.max_height.unit == .expr) .grid_limits else .none;
     }
     if (stretches == false) {
         return .none;
@@ -5640,7 +5667,14 @@ pub fn flexHeight(self: *StyleManager, el: *Element) FlexHeight {
 pub fn heightPercent(self: *StyleManager, el: *Element) ?Percent {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return null;
-    return self.geometry.ownProp(self.arena.allocator(), el, "height", self.frame).percentage();
+    const h = self.geometry.ownProp(self.arena.allocator(), el, "height", self.frame);
+    if (h.percentage()) |p| return p;
+    if (h.unit == .expr) {
+        if (self.evalMathLinear(el, .height)) |p| {
+            if (p.fraction != 0) return p;
+        }
+    }
+    return null;
 }
 
 /// What places a flex row's free space.
@@ -6271,6 +6305,16 @@ pub fn evalMathExpr(self: *StyleManager, el: *Element, id: properties.Id, percen
     return Calc.eval(trimmed, self, el, percent_base);
 }
 
+/// Evaluates a mixed-unit CSS math expression into a linear `fraction * % + px`
+/// representation (using live em/rem/vw/vh/cq* sizes). Returns null when the
+/// expression is non-linear in `%` (e.g. `min(50%, 200px)`).
+pub fn evalMathLinear(self: *StyleManager, el: *Element, id: properties.Id) ?Percent {
+    const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse return null;
+    const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+    if (trimmed.len == 0) return null;
+    return Calc.evalLinear(trimmed, self, el);
+}
+
 fn containerQueryAxis(self: *StyleManager, el: *Element, comptime axis: enum { inline_size, block_size }) f64 {
     const layout = @import("layout.zig");
     const viewport = self.frame.page.getViewport();
@@ -6688,11 +6732,85 @@ pub noinline fn translation(self: *StyleManager, el: *Element) ?[2]Percent {
     }
     var x: Percent = .{ .fraction = 0 };
     var y: Percent = .{ .fraction = 0 };
-    self.addTranslation(el, &x, own.transform_x);
-    self.addTranslation(el, &x, own.translate_x);
-    self.addTranslation(el, &y, own.transform_y);
-    self.addTranslation(el, &y, own.translate_y);
+    if (own.transform_x.unit == .expr or own.transform_y.unit == .expr) {
+        self.evalTransformTranslation(el, &x, &y);
+    } else {
+        self.addTranslation(el, &x, own.transform_x);
+        self.addTranslation(el, &y, own.transform_y);
+    }
+    if (own.translate_x.unit == .expr or own.translate_y.unit == .expr) {
+        self.evalTranslateProp(el, &x, &y);
+    } else {
+        self.addTranslation(el, &x, own.translate_x);
+        self.addTranslation(el, &y, own.translate_y);
+    }
     return .{ x, y };
+}
+
+fn evalTransformTranslation(self: *StyleManager, el: *Element, x: *Percent, y: *Percent) void {
+    const raw = self.cascadedValue(self.frame.local_arena, el, .transform) orelse return;
+    var rest = raw;
+    while (std.mem.findScalar(u8, rest, '(')) |open| {
+        var name = std.mem.trim(u8, rest[0..open], &std.ascii.whitespace);
+        if (std.mem.findLastAny(u8, name, &std.ascii.whitespace)) |space| {
+            name = name[space + 1 ..];
+        }
+        var depth: usize = 0;
+        var close: ?usize = null;
+        for (rest[open..], open..) |c, i| {
+            if (c == '(') depth += 1;
+            if (c == ')') {
+                depth -= 1;
+                if (depth == 0) {
+                    close = i;
+                    break;
+                }
+            }
+        }
+        const end = close orelse break;
+        var parts = Transform.Arguments{ .value = rest[open + 1 .. end] };
+        rest = rest[end + 1 ..];
+        const eql = std.ascii.eqlIgnoreCase;
+        if (eql(name, "translate") or eql(name, "translate3d")) {
+            self.addTranslationText(el, x, parts.next() orelse "0");
+            self.addTranslationText(el, y, parts.next() orelse "0");
+        } else if (eql(name, "translatex")) {
+            self.addTranslationText(el, x, parts.next() orelse "0");
+        } else if (eql(name, "translatey")) {
+            self.addTranslationText(el, y, parts.next() orelse "0");
+        } else if (eql(name, "matrix")) {
+            var args: [6][]const u8 = undefined;
+            var n: usize = 0;
+            while (parts.next()) |part| : (n += 1) {
+                if (n == 6) break;
+                args[n] = part;
+            }
+            if (n == 6) {
+                self.addTranslationText(el, x, args[4]);
+                self.addTranslationText(el, y, args[5]);
+            }
+        }
+    }
+}
+
+fn evalTranslateProp(self: *StyleManager, el: *Element, x: *Percent, y: *Percent) void {
+    const raw = self.cascadedValue(self.frame.local_arena, el, .translate) orelse return;
+    var parts = Transform.Arguments{ .value = raw };
+    self.addTranslationText(el, x, parts.next() orelse "0");
+    self.addTranslationText(el, y, parts.next() orelse "0");
+}
+
+fn addTranslationText(self: *StyleManager, el: *Element, sum: *Percent, text: []const u8) void {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    if (Calc.evalLinear(trimmed, self, el)) |p| {
+        sum.fraction += p.fraction;
+        sum.px += p.px;
+        return;
+    }
+    const number = std.fmt.parseFloat(f64, trimmed) catch return;
+    if (std.math.isFinite(number)) {
+        sum.px += number;
+    }
 }
 
 fn addTranslation(self: *StyleManager, el: *Element, sum: *Percent, length: Length) void {
@@ -6728,7 +6846,10 @@ fn boxLength(self: *StyleManager, el: *Element, length: Length, id: properties.I
         return .{ .percent = percent };
     }
     if (length.unit == .expr) {
-        return if (self.evalMathExpr(el, id, null)) |px| .{ .px = px } else .{ .expr = id };
+        if (self.evalMathLinear(el, id)) |p| {
+            return if (p.fraction != 0) .{ .percent = p } else .{ .px = p.px };
+        }
+        return .{ .expr = id };
     }
     return .{ .px = length.resolve(self, el) orelse return null };
 }
@@ -9236,14 +9357,53 @@ pub const Calc = struct {
     const Packed = packed struct(u32) { px: f16, coefficient: f16 };
 
     pub fn isCalc(text: []const u8) bool {
-        inline for (.{ "calc(", "min(", "max(", "clamp(", "env(" }) |name| {
+        inline for (.{ "calc(", "min(", "max(", "clamp(", "env(", "-webkit-calc(" }) |name| {
             if (std.ascii.startsWithIgnoreCase(text, name)) return true;
         }
         return false;
     }
 
+    fn isKnownEnvVar(name: []const u8) bool {
+        const known = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+            .{ "safe-area-inset-top", {} },
+            .{ "safe-area-inset-right", {} },
+            .{ "safe-area-inset-bottom", {} },
+            .{ "safe-area-inset-left", {} },
+            .{ "safe-area-max-inset-top", {} },
+            .{ "safe-area-max-inset-right", {} },
+            .{ "safe-area-max-inset-bottom", {} },
+            .{ "safe-area-max-inset-left", {} },
+            .{ "titlebar-area-x", {} },
+            .{ "titlebar-area-y", {} },
+            .{ "titlebar-area-width", {} },
+            .{ "titlebar-area-height", {} },
+            .{ "keyboard-inset-top", {} },
+            .{ "keyboard-inset-right", {} },
+            .{ "keyboard-inset-bottom", {} },
+            .{ "keyboard-inset-left", {} },
+            .{ "keyboard-inset-width", {} },
+            .{ "keyboard-inset-height", {} },
+        });
+        return known.has(name);
+    }
+
+    fn skipBalancedToClose(tokenizer: *Tokenizer) bool {
+        var depth: usize = 1;
+        while (tokenizer.next()) |token| {
+            switch (token) {
+                .function, .parenthesis_block => depth += 1,
+                .close_parenthesis => {
+                    depth -= 1;
+                    if (depth == 0) return true;
+                },
+                else => {},
+            }
+        }
+        return false;
+    }
+
     fn parse(text: []const u8) Length {
-        var parser: Parser = .{ .tokenizer = .{ .input = text } };
+        var parser: Parser = .{ .tokenizer = .{ .input = text }, .allow_mixed = true };
         const calc = parser.calc() orelse return .{};
         if (parser.nextToken() != null) {
             return .{};
@@ -9262,22 +9422,66 @@ pub const Calc = struct {
             .percent_base = percent_base,
         };
         const out = parser.calc() orelse return null;
-        if (parser.nextToken() != null or out.number or !std.math.isFinite(out.value)) {
+        if (parser.nextToken() != null or out.number) {
             return null;
         }
-        return out.value;
+        const value = if (out.percent != 0)
+            out.px + out.percent * (percent_base orelse return null)
+        else
+            out.px;
+        return if (std.math.isFinite(value)) value else null;
+    }
+
+    fn evalLinear(text: []const u8, style_manager: *StyleManager, el: *Element) ?Percent {
+        var parser: EvalParser = .{
+            .tokenizer = .{ .input = text },
+            .style_manager = style_manager,
+            .el = el,
+            .percent_base = null,
+        };
+        const out = parser.calc() orelse return null;
+        if (parser.nextToken() != null or out.number or !std.math.isFinite(out.px) or !std.math.isFinite(out.percent)) {
+            return null;
+        }
+        return .{ .fraction = out.percent, .px = out.px };
+    }
+
+    fn evalFontSize(text: []const u8, style_manager: *StyleManager, parent_px: f64, root_px: f64) ?f64 {
+        var parser: EvalParser = .{
+            .tokenizer = .{ .input = text },
+            .style_manager = style_manager,
+            .el = null,
+            .percent_base = parent_px,
+            .font_em_px = parent_px,
+            .font_rem_px = root_px,
+        };
+        const out = parser.calc() orelse return null;
+        if (parser.nextToken() != null or out.number) {
+            return null;
+        }
+        const value = out.px + out.percent * parent_px;
+        return if (std.math.isFinite(value)) @max(value, 0) else null;
     }
 
     const EvalValue = struct {
-        value: f64,
+        px: f64,
+        percent: f64 = 0,
         number: bool = false,
+
+        fn resolved(self: EvalValue, percent_base: ?f64) ?f64 {
+            if (self.percent == 0) return self.px;
+            const base = percent_base orelse return null;
+            return self.px + self.percent * base;
+        }
     };
 
     const EvalParser = struct {
         tokenizer: Tokenizer,
         style_manager: *StyleManager,
-        el: *Element,
+        el: ?*Element,
         percent_base: ?f64,
+        font_em_px: ?f64 = null,
+        font_rem_px: ?f64 = null,
         depth: u8 = 0,
 
         fn calc(self: *EvalParser) ?EvalValue {
@@ -9285,7 +9489,7 @@ pub const Calc = struct {
         }
 
         fn function(self: *EvalParser, name: []const u8) ?EvalValue {
-            if (std.ascii.eqlIgnoreCase(name, "calc")) return self.group();
+            if (std.ascii.eqlIgnoreCase(name, "calc") or std.ascii.eqlIgnoreCase(name, "-webkit-calc")) return self.group();
             if (std.ascii.eqlIgnoreCase(name, "min")) return self.extreme(.min);
             if (std.ascii.eqlIgnoreCase(name, "max")) return self.extreme(.max);
             if (std.ascii.eqlIgnoreCase(name, "clamp")) return self.extreme(.clamp);
@@ -9299,15 +9503,40 @@ pub const Calc = struct {
             defer self.depth -= 1;
             const ident = self.nextToken() orelse return null;
             if (ident != .ident) return null;
+            const known = isKnownEnvVar(ident.ident);
             switch (self.nextToken() orelse return null) {
-                .close_parenthesis => return .{ .value = 0 },
+                .close_parenthesis => return if (known) .{ .px = 0 } else null,
                 .comma => {
-                    const fallback = self.sum() orelse return null;
+                    if (known) {
+                        return if (skipBalancedToClose(&self.tokenizer)) .{ .px = 0 } else null;
+                    }
+                    var fallback = self.sum() orelse return null;
                     const close = self.nextToken() orelse return null;
-                    return if (close == .close_parenthesis) fallback else null;
+                    if (close != .close_parenthesis) return null;
+                    if (fallback.number and fallback.px == 0) {
+                        fallback.number = false;
+                    }
+                    return fallback;
                 },
                 else => return null,
             }
+        }
+
+        fn pickEval(self: *const EvalParser, a: EvalValue, b: EvalValue, most: bool) ?EvalValue {
+            if (a.number != b.number) return null;
+            if (a.number) {
+                return if (if (most) b.px > a.px else b.px < a.px) b else a;
+            }
+            if (a.resolved(self.percent_base)) |ax| {
+                if (b.resolved(self.percent_base)) |bx| {
+                    return .{ .px = if (if (most) bx > ax else bx < ax) bx else ax };
+                }
+            }
+            // Pure percentages with no px offset can still be compared without percent_base
+            if (a.px == 0 and b.px == 0) {
+                return if (if (most) b.percent > a.percent else b.percent < a.percent) b else a;
+            }
+            return null;
         }
 
         fn extreme(self: *EvalParser, comptime kind: enum { min, max, clamp }) ?EvalValue {
@@ -9328,10 +9557,7 @@ pub const Calc = struct {
                         if (n == 0) {
                             result = each;
                         } else {
-                            if (result.number != each.number) return null;
-                            if (if (kind == .max) each.value > result.value else each.value < result.value) {
-                                result = each;
-                            }
+                            result = self.pickEval(result, each, kind == .max) orelse return null;
                         }
                     },
                 }
@@ -9344,8 +9570,8 @@ pub const Calc = struct {
             }
             if (kind != .clamp) return result;
             if (n != 3) return null;
-            if (clamp[0].number != clamp[1].number or clamp[1].number != clamp[2].number) return null;
-            return .{ .value = @max(clamp[0].value, @min(clamp[1].value, clamp[2].value)), .number = clamp[0].number };
+            const upper = self.pickEval(clamp[1], clamp[2], false) orelse return null;
+            return self.pickEval(clamp[0], upper, true);
         }
 
         fn group(self: *EvalParser) ?EvalValue {
@@ -9363,7 +9589,9 @@ pub const Calc = struct {
                 _ = self.nextToken();
                 const rhs = self.product() orelse return null;
                 if (total.number != rhs.number) return null;
-                total.value += if (op == '+') rhs.value else -rhs.value;
+                const sign: f64 = if (op == '+') 1 else -1;
+                total.px += sign * rhs.px;
+                total.percent += sign * rhs.percent;
             }
             return total;
         }
@@ -9375,15 +9603,17 @@ pub const Calc = struct {
                 const rhs = self.value() orelse return null;
                 if (op == '*') {
                     if (rhs.number) {
-                        total.value *= rhs.value;
+                        total.px *= rhs.px;
+                        total.percent *= rhs.px;
                     } else if (total.number) {
-                        total = .{ .value = rhs.value * total.value, .number = false };
+                        total = .{ .px = rhs.px * total.px, .percent = rhs.percent * total.px, .number = false };
                     } else {
                         return null;
                     }
                 } else {
-                    if (!rhs.number or rhs.value == 0) return null;
-                    total.value /= rhs.value;
+                    if (!rhs.number or rhs.px == 0) return null;
+                    total.px /= rhs.px;
+                    total.percent /= rhs.px;
                 }
             }
             return total;
@@ -9391,29 +9621,33 @@ pub const Calc = struct {
 
         fn value(self: *EvalParser) ?EvalValue {
             switch (self.nextToken() orelse return null) {
-                .number => |n| return .{ .value = n.value, .number = true },
+                .number => |n| return .{ .px = n.value, .number = true },
                 .percentage => |p| {
-                    const base = self.percent_base orelse return null;
                     // As written: an f32 has 30% a little over .3
-                    return .{ .value = @round(@as(f64, p.unit_value) * 1e7) / 1e7 * base };
+                    const frac = @round(@as(f64, p.unit_value) * 1e7) / 1e7;
+                    if (self.percent_base) |base| {
+                        return .{ .px = frac * base };
+                    }
+                    return .{ .px = 0, .percent = frac };
                 },
                 .dimension => |d| {
                     const unit = units.lookup(d.unit) orelse return null;
                     const n: f64 = d.value;
                     const px = switch (unit) {
-                        .vw => n * Length.unitSize(.vw, self.style_manager, self.el),
-                        .vh => n * Length.unitSize(.vh, self.style_manager, self.el),
-                        .vmin => n * Length.unitSize(.vmin, self.style_manager, self.el),
-                        .vmax => n * Length.unitSize(.vmax, self.style_manager, self.el),
-                        .em => n * Length.unitSize(.em, self.style_manager, self.el),
-                        .rem => n * Length.unitSize(.rem, self.style_manager, self.el),
-                        .cqw, .cqi => n * self.style_manager.containerQueryAxis(self.el, .inline_size) / 100.0,
-                        .cqh, .cqb => n * self.style_manager.containerQueryAxis(self.el, .block_size) / 100.0,
-                        .cqmin => n * @min(self.style_manager.containerQueryAxis(self.el, .inline_size), self.style_manager.containerQueryAxis(self.el, .block_size)) / 100.0,
-                        .cqmax => n * @max(self.style_manager.containerQueryAxis(self.el, .inline_size), self.style_manager.containerQueryAxis(self.el, .block_size)) / 100.0,
+                        .vw => n * self.style_manager.viewportUnit(.width),
+                        .vh => n * self.style_manager.viewportUnit(.height),
+                        .vmin => n * @min(self.style_manager.viewportUnit(.width), self.style_manager.viewportUnit(.height)),
+                        .vmax => n * @max(self.style_manager.viewportUnit(.width), self.style_manager.viewportUnit(.height)),
+                        .em => n * (self.font_em_px orelse Length.unitSize(.em, self.style_manager, self.el orelse return null)),
+                        .ex => n * (self.font_em_px orelse Length.unitSize(.em, self.style_manager, self.el orelse return null)) / 2.0,
+                        .rem => n * (self.font_rem_px orelse Length.unitSize(.rem, self.style_manager, self.el orelse return null)),
+                        .cqw, .cqi => n * self.style_manager.containerQueryAxis(self.el orelse return null, .inline_size) / 100.0,
+                        .cqh, .cqb => n * self.style_manager.containerQueryAxis(self.el orelse return null, .block_size) / 100.0,
+                        .cqmin => n * @min(self.style_manager.containerQueryAxis(self.el orelse return null, .inline_size), self.style_manager.containerQueryAxis(self.el orelse return null, .block_size)) / 100.0,
+                        .cqmax => n * @max(self.style_manager.containerQueryAxis(self.el orelse return null, .inline_size), self.style_manager.containerQueryAxis(self.el orelse return null, .block_size)) / 100.0,
                         else => n * (units.absoluteLengthFactor(unit) orelse return null),
                     };
-                    return .{ .value = px };
+                    return .{ .px = px };
                 },
                 .parenthesis_block => return self.group(),
                 .function => |name| return self.function(name),
@@ -9513,6 +9747,7 @@ pub const Calc = struct {
     pub const Parser = struct {
         tokenizer: Tokenizer,
         depth: u8 = 0,
+        allow_mixed: bool = false,
         has_mixed_units: bool = false,
 
         // A calc(), min(), max() or clamp(), through its `)`
@@ -9526,7 +9761,7 @@ pub const Calc = struct {
 
         // Past `name(`, through its `)`
         fn function(self: *Parser, name: []const u8) ?Calc {
-            if (std.ascii.eqlIgnoreCase(name, "calc")) return self.group();
+            if (std.ascii.eqlIgnoreCase(name, "calc") or std.ascii.eqlIgnoreCase(name, "-webkit-calc")) return self.group();
             if (std.ascii.eqlIgnoreCase(name, "min")) return self.extreme(.min);
             if (std.ascii.eqlIgnoreCase(name, "max")) return self.extreme(.max);
             if (std.ascii.eqlIgnoreCase(name, "clamp")) return self.extreme(.clamp);
@@ -9540,12 +9775,20 @@ pub const Calc = struct {
             defer self.depth -= 1;
             const ident = self.nextToken() orelse return null;
             if (ident != .ident) return null;
+            const known = isKnownEnvVar(ident.ident);
             switch (self.nextToken() orelse return null) {
-                .close_parenthesis => return .{},
+                .close_parenthesis => return if (known) .{} else null,
                 .comma => {
-                    const fallback = self.sum() orelse return null;
+                    if (known) {
+                        return if (skipBalancedToClose(&self.tokenizer)) .{} else null;
+                    }
+                    var fallback = self.sum() orelse return null;
                     const close = self.nextToken() orelse return null;
-                    return if (close == .close_parenthesis) fallback else null;
+                    if (close != .close_parenthesis) return null;
+                    if (fallback.number and fallback.terms[0] == 0) {
+                        fallback.number = false;
+                    }
+                    return fallback;
                 },
                 else => return null,
             }
@@ -9599,6 +9842,7 @@ pub const Calc = struct {
                 return null;
             }
             const t = sharedTerm(a, b) orelse {
+                if (!self.allow_mixed) return null;
                 self.has_mixed_units = true;
                 return a;
             };
@@ -11402,6 +11646,7 @@ const Transform = struct {
     }
 
     fn addLength(a: Length, b: Length) Length {
+        if (a.unit == .expr or b.unit == .expr) return .{ .unit = .expr };
         if (b.unit == .px and b.value == 0) return a;
         if (a.unit == .px and a.value == 0) return b;
         if (a.unit != b.unit) return a;
@@ -13741,25 +13986,9 @@ fn parseFontSize(self: *StyleManager, source: anytype, raw: []const u8, parent: 
         return self.computedFontSizeAt(source, parent, hops) * 1.2;
     }
     if (Calc.isCalc(value)) {
-        var parser: Calc.Parser = .{ .tokenizer = .{ .input = value } };
-        const calc = parser.calc() orelse return null;
-        if (parser.nextToken() != null or calc.number) {
-            return null;
-        }
-        const terms = calc.terms;
-        var size = terms[@backingInt(Calc.Term.px)];
-        // A percentage is of the parent's size, like an em
-        const em = terms[@backingInt(Calc.Term.em)] + terms[@backingInt(Calc.Term.percent)] / 100.0;
-        if (em != 0) {
-            size += em * self.computedFontSizeAt(source, parent, hops);
-        }
-        if (terms[@backingInt(Calc.Term.rem)] != 0) {
-            size += terms[@backingInt(Calc.Term.rem)] * self.rootFontSize(source, parent, hops);
-        }
-        size += terms[@backingInt(Calc.Term.vw)] * self.viewportUnit(.width);
-        size += terms[@backingInt(Calc.Term.vh)] * self.viewportUnit(.height);
-        // calc() is clamped to the property's range, never invalid for it
-        return if (std.math.isFinite(size)) @max(size, 0) else null;
+        const parent_px = self.computedFontSizeAt(source, parent, hops);
+        const root_px = self.rootFontSize(source, parent, hops);
+        return Calc.evalFontSize(value, self, parent_px, root_px);
     }
 
     const parsed = units.parse(value) catch return null;
@@ -16566,8 +16795,8 @@ test "StyleManager: calc() reduces to px and one relative term" {
         .{ "calc(2rem - 1rem - 1rem + 4px)", .px, 4, 0 },
         .{ "calc(50%)", .percent, 50, 0 },
         .{ "calc(100% / 3)", .percent, 100.0 / 3.0, 0 },
-        .{ "CALC(100% - 2rem)", .calc_percent, 100, -32 },
-        .{ "calc( 100vh - (64px + 1rem) )", .calc_vh, 100, -80 },
+        .{ "CALC(100% - 2rem)", .expr, 0, 0 },
+        .{ "calc( 100vh - (64px + 1rem) )", .expr, 0, 0 },
         .{ "calc(2 * (10vw + 5px))", .calc_vw, 20, 10 },
         .{ "calc(1em + calc(4px / 2))", .calc_em, 1, 2 },
         .{ "calc(-50% + 10px)", .calc_percent, -50, 10 },
@@ -16604,18 +16833,24 @@ test "StyleManager: calc() reduces to px and one relative term" {
     try testing.expectEqual(-33.3125, Calc.unpack(Length.parse("calc(20px - 33.3333%)").value).coefficient);
     try testing.expectEqual(66.625, Calc.unpack(Length.parse("calc(66.6667% - 20px)").value).coefficient);
 
-    // What doesn't reduce is auto
+    // Mixed-unit expressions defer to .expr for live evaluation against root/element sizes
     for ([_][]const u8{
         "calc(100% - 2em)", // two relative terms
+        "calc(min(10px, 5%))",
+        "min(10px, 5%)", // two units
+        "max(1em, 1rem)",
+    }) |expr_text| {
+        try testing.expectEqual(Length.Unit.expr, Length.parse(expr_text).unit);
+    }
+
+    // What doesn't parse is auto
+    for ([_][]const u8{
         "calc(100%-2px)", // no whitespace around the operator
         "calc(10px * 2px)",
         "calc(10px / 0)",
         "calc(10px + 2)",
         "calc(3)",
         "calc(var(--x) * 2)",
-        "calc(min(10px, 5%))",
-        "min(10px, 5%)", // two units
-        "max(1em, 1rem)",
         "min()",
         "min(10px, )",
         "min(10px, 0)", // a number and a length
