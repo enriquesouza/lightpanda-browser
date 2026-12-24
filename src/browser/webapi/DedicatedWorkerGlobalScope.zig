@@ -152,6 +152,13 @@ fn scheduleMessage(self: *DedicatedWorkerGlobalScope, cloned_data: MessagePort.M
 // that arrived while the worker was loading are scheduled for delivery in
 // the order they were received.
 pub fn drainPendingMessages(self: *DedicatedWorkerGlobalScope) void {
+    if (self._closed) {
+        for (self._pending_messages.items) |cloned_data| {
+            cloned_data.release();
+        }
+        self._pending_messages.clearRetainingCapacity();
+        return;
+    }
     for (self._pending_messages.items) |cloned_data| {
         self.scheduleMessage(cloned_data) catch |err| {
             lp.log.debug(.browser, "worker drain msg failed", .{ .err = err });
