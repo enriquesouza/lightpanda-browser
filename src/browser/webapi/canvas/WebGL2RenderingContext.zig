@@ -610,7 +610,7 @@ pub const JsApi = struct {
     pub const MAX_CLIENT_WAIT_TIMEOUT_WEBGL = bridge.property(0x9247, .{ .template = true });
 
     pub const activeTexture = bridge.function(M.noop, .{ .noop = true });
-    pub const attachShader = bridge.function(M.noop, .{ .noop = true });
+    pub const attachShader = bridge.function(M.attachShader, .{});
     pub const beginQuery = bridge.function(M.bind(webgl.WebGLQuery, .one), .{});
     pub const beginTransformFeedback = bridge.function(M.noop, .{ .noop = true });
     pub const bindAttribLocation = bridge.function(M.noop, .{ .noop = true });
@@ -653,11 +653,11 @@ pub const JsApi = struct {
     pub const copyTexSubImage3D = bridge.function(M.noop, .{ .noop = true });
     pub const createBuffer = bridge.function(M.create(webgl.WebGLBuffer), .{});
     pub const createFramebuffer = bridge.function(M.create(webgl.WebGLFramebuffer), .{});
-    pub const createProgram = bridge.function(M.create(webgl.WebGLProgram), .{});
+    pub const createProgram = bridge.function(M.createProgram, .{});
     pub const createQuery = bridge.function(M.create(webgl.WebGLQuery), .{});
     pub const createRenderbuffer = bridge.function(M.create(webgl.WebGLRenderbuffer), .{});
     pub const createSampler = bridge.function(M.create(webgl.WebGLSampler), .{});
-    pub const createShader = bridge.function(M.create(webgl.WebGLShader), .{});
+    pub const createShader = bridge.function(M.createShader, .{});
     pub const createTexture = bridge.function(M.create(webgl.WebGLTexture), .{});
     pub const createTransformFeedback = bridge.function(M.create(webgl.WebGLTransformFeedback), .{});
     pub const createVertexArray = bridge.function(M.create(webgl.WebGLVertexArrayObject), .{});
@@ -676,7 +676,7 @@ pub const JsApi = struct {
     pub const depthFunc = bridge.function(M.noop, .{ .noop = true });
     pub const depthMask = bridge.function(M.noop, .{ .noop = true });
     pub const depthRange = bridge.function(M.noop, .{ .noop = true });
-    pub const detachShader = bridge.function(M.noop, .{ .noop = true });
+    pub const detachShader = bridge.function(M.detachShader, .{});
     pub const disable = bridge.function(M.disable, .{});
     pub const disableVertexAttribArray = bridge.function(M.noop, .{ .noop = true });
     pub const drawArrays = bridge.function(M.noop, .{ .noop = true });
@@ -724,7 +724,7 @@ pub const JsApi = struct {
     pub const getShaderInfoLog = bridge.function(M.emptyString, .{});
     pub const getShaderParameter = bridge.function(M.getShaderParameter, .{});
     pub const getShaderPrecisionFormat = bridge.function(M.getShaderPrecisionFormat, .{});
-    pub const getShaderSource = bridge.function(M.emptyString, .{});
+    pub const getShaderSource = bridge.function(M.getShaderSource, .{});
     pub const getSupportedExtensions = bridge.function(M.emptyList, .{});
     pub const getSyncParameter = bridge.function(M.getSyncParameter, .{});
     pub const getTexParameter = bridge.function(M.zero, .{});
@@ -732,7 +732,7 @@ pub const JsApi = struct {
     pub const getUniform = bridge.function(M.zero, .{});
     pub const getUniformBlockIndex = bridge.function(M.zero, .{});
     pub const getUniformIndices = bridge.function(M.emptyList, .{});
-    pub const getUniformLocation = bridge.function(M.create(webgl.WebGLUniformLocation), .{});
+    pub const getUniformLocation = bridge.function(M.getUniformLocation, .{});
     pub const getVertexAttrib = bridge.function(M.getVertexAttrib, .{});
     pub const getVertexAttribOffset = bridge.function(M.zero, .{});
     pub const hint = bridge.function(M.noop, .{ .noop = true });
@@ -752,7 +752,7 @@ pub const JsApi = struct {
     pub const isTransformFeedback = bridge.function(M.isLive(webgl.WebGLTransformFeedback), .{});
     pub const isVertexArray = bridge.function(M.isLive(webgl.WebGLVertexArrayObject), .{});
     pub const lineWidth = bridge.function(M.noop, .{ .noop = true });
-    pub const linkProgram = bridge.function(M.noop, .{ .noop = true });
+    pub const linkProgram = bridge.function(M.linkProgram, .{});
     pub const pauseTransformFeedback = bridge.function(M.noop, .{ .noop = true });
     pub const pixelStorei = bridge.function(M.noop, .{ .noop = true });
     pub const polygonOffset = bridge.function(M.noop, .{ .noop = true });
@@ -765,7 +765,7 @@ pub const JsApi = struct {
     pub const samplerParameterf = bridge.function(M.noop, .{ .noop = true });
     pub const samplerParameteri = bridge.function(M.noop, .{ .noop = true });
     pub const scissor = bridge.function(M.noop, .{ .noop = true });
-    pub const shaderSource = bridge.function(M.noop, .{ .noop = true });
+    pub const shaderSource = bridge.function(M.shaderSource, .{});
     pub const stencilFunc = bridge.function(M.noop, .{ .noop = true });
     pub const stencilFuncSeparate = bridge.function(M.noop, .{ .noop = true });
     pub const stencilMask = bridge.function(M.noop, .{ .noop = true });

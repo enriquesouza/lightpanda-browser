@@ -34,9 +34,7 @@ const js = lp.js;
 
 pub const WebGLBuffer = Object("WebGLBuffer");
 pub const WebGLFramebuffer = Object("WebGLFramebuffer");
-pub const WebGLProgram = Object("WebGLProgram");
 pub const WebGLRenderbuffer = Object("WebGLRenderbuffer");
-pub const WebGLShader = Object("WebGLShader");
 pub const WebGLTexture = Object("WebGLTexture");
 pub const WebGLUniformLocation = Object("WebGLUniformLocation");
 pub const WebGLQuery = Object("WebGLQuery");
@@ -44,6 +42,41 @@ pub const WebGLSampler = Object("WebGLSampler");
 pub const WebGLSync = Object("WebGLSync");
 pub const WebGLTransformFeedback = Object("WebGLTransformFeedback");
 pub const WebGLVertexArrayObject = Object("WebGLVertexArrayObject");
+
+pub const WebGLShader = struct {
+    _shader_type: u32 = 0,
+    _source: []const u8 = "",
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(WebGLShader);
+
+        pub const Meta = struct {
+            pub const name = "WebGLShader";
+            pub const lazy = true;
+
+            pub var class_id: bridge.ClassId = undefined;
+            pub const optional_identity = true;
+        };
+    };
+};
+
+pub const WebGLProgram = struct {
+    _shaders: [2]?*WebGLShader = .{ null, null },
+    _linked: bool = false,
+    _uniforms: []const []const u8 = &.{},
+
+    pub const JsApi = struct {
+        pub const bridge = js.Bridge(WebGLProgram);
+
+        pub const Meta = struct {
+            pub const name = "WebGLProgram";
+            pub const lazy = true;
+
+            pub var class_id: bridge.ClassId = undefined;
+            pub const optional_identity = true;
+        };
+    };
+};
 
 pub const object_types = [_]type{
     WebGLBuffer,  WebGLFramebuffer, WebGLProgram,           WebGLRenderbuffer,
@@ -420,10 +453,87 @@ pub fn Methods(comptime Self: type, comptime version: Version) type {
                 return .{ .null = null };
             }
             return switch (pname) {
+                0x8B4F => blk: { // SHADER_TYPE
+                    const s = shader.toZig(*WebGLShader) catch break :blk .{ .int = 0 };
+                    break :blk .{ .int = s._shader_type };
+                },
                 0x8B81 => .{ .bool = true }, // COMPILE_STATUS
                 0x8B80 => .{ .bool = false }, // DELETE_STATUS
                 else => .{ .int = 0 },
             };
+        }
+
+        pub fn createShader(_: *const Self, shader_type: u32, exec: *const js.Execution) !js.NoIdentity(WebGLShader) {
+            return .wrap(try exec._factory.create(WebGLShader{ ._shader_type = shader_type }));
+        }
+
+        pub fn createProgram(_: *const Self, exec: *const js.Execution) !js.NoIdentity(WebGLProgram) {
+            return .wrap(try exec._factory.create(WebGLProgram{}));
+        }
+
+        pub fn shaderSource(_: *const Self, shader_val: ?js.Value, source: []const u8, exec: *const js.Execution) !void {
+            const val = try objectOf(WebGLShader, shader_val) orelse return;
+            const shader = try val.toZig(*WebGLShader);
+            shader._source = try exec._factory._arena.dupe(u8, source);
+        }
+
+        pub fn getShaderSource(_: *const Self, shader_val: ?js.Value) !?[]const u8 {
+            const val = try objectOf(WebGLShader, shader_val) orelse return null;
+            if (val.hasPrivateFlag("webgl_deleted")) return null;
+            const shader = try val.toZig(*WebGLShader);
+            return shader._source;
+        }
+
+        pub fn attachShader(_: *const Self, program_val: ?js.Value, shader_val: ?js.Value) !void {
+            const p_val = try objectOf(WebGLProgram, program_val) orelse return;
+            const s_val = try objectOf(WebGLShader, shader_val) orelse return;
+            const program = try p_val.toZig(*WebGLProgram);
+            const shader = try s_val.toZig(*WebGLShader);
+            for (program._shaders) |existing| {
+                if (existing == shader) return;
+            }
+            if (shader._shader_type == 0x8B31) { // VERTEX_SHADER
+                program._shaders[0] = shader;
+            } else if (shader._shader_type == 0x8B30) { // FRAGMENT_SHADER
+                program._shaders[1] = shader;
+            } else if (program._shaders[0] == null) {
+                program._shaders[0] = shader;
+            } else {
+                program._shaders[1] = shader;
+            }
+        }
+
+        pub fn detachShader(_: *const Self, program_val: ?js.Value, shader_val: ?js.Value) !void {
+            const p_val = try objectOf(WebGLProgram, program_val) orelse return;
+            const s_val = try objectOf(WebGLShader, shader_val) orelse return;
+            const program = try p_val.toZig(*WebGLProgram);
+            const shader = try s_val.toZig(*WebGLShader);
+            for (&program._shaders) |*slot| {
+                if (slot.* == shader) slot.* = null;
+            }
+        }
+
+        pub fn linkProgram(_: *const Self, program_val: ?js.Value, exec: *const js.Execution) !void {
+            const p_val = try objectOf(WebGLProgram, program_val) orelse return;
+            const program = try p_val.toZig(*WebGLProgram);
+            program._uniforms = try extractProgramUniforms(exec.local_arena, exec._factory._arena, &program._shaders);
+            program._linked = true;
+        }
+
+        /// Mirrors Chromium/ANGLE glGetUniformLocation: returns null unless
+        /// `program` is a live linked WebGLProgram and `name` resolves to a
+        /// uniform declared in the active (preprocessed) shader sources.
+        pub fn getUniformLocation(_: *const Self, program_val: ?js.Value, name: []const u8) !?js.NoIdentity(WebGLUniformLocation) {
+            const p_val = try objectOf(WebGLProgram, program_val) orelse return null;
+            if (p_val.hasPrivateFlag("webgl_deleted")) return null;
+            const program = try p_val.toZig(*WebGLProgram);
+            if (!program._linked) return null;
+            const base = parseUniformLookupBase(name) orelse return null;
+            if (std.mem.startsWith(u8, base, "gl_")) return null;
+            for (program._uniforms) |u| {
+                if (std.mem.eql(u8, u, base)) return .fresh;
+            }
+            return null;
         }
 
         /// A deleted program has no parameters: null
@@ -486,9 +596,672 @@ pub fn Methods(comptime Self: type, comptime version: Version) type {
     };
 }
 
+// ============================================================================
+// Lightweight GLSL ES 1.00 / 3.00 preprocessor + uniform declaration scanner
+// ============================================================================
+// Used by linkProgram() / getUniformLocation() so no-op WebGL matches real
+// Chromium/ANGLE semantics: querying a uniform not declared in the linked
+// shaders (e.g. MapLibre's solid `line` shader queried for `u_dasharray_to`)
+// returns null instead of a bogus WebGLUniformLocation.
+
+fn isIdentStart(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+}
+
+fn isIdentChar(c: u8) bool {
+    return isIdentStart(c) or (c >= '0' and c <= '9');
+}
+
+/// Validates a getUniformLocation(program, name) query string and returns its
+/// root uniform identifier (e.g. "u_arr[0].x" -> "u_arr"). Returns null on
+/// empty or syntactically invalid names.
+fn parseUniformLookupBase(name: []const u8) ?[]const u8 {
+    if (name.len == 0 or !isIdentStart(name[0])) return null;
+    var i: usize = 1;
+    while (i < name.len and isIdentChar(name[i])) : (i += 1) {}
+    const base = name[0..i];
+
+    while (i < name.len) {
+        if (name[i] == '[') {
+            i += 1;
+            const digits_start = i;
+            while (i < name.len and name[i] >= '0' and name[i] <= '9') : (i += 1) {}
+            if (i == digits_start or i >= name.len or name[i] != ']') return null;
+            i += 1;
+        } else if (name[i] == '.') {
+            i += 1;
+            if (i >= name.len or !isIdentStart(name[i])) return null;
+            i += 1;
+            while (i < name.len and isIdentChar(name[i])) : (i += 1) {}
+        } else {
+            return null;
+        }
+    }
+    return base;
+}
+
+/// Strips backslash line continuations and GLSL comments (`//` and `/* */`),
+/// preserving line boundaries so `#` directives remain line-anchored.
+fn stripCommentsAndContinuations(allocator: std.mem.Allocator, src: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(allocator, src.len);
+
+    var i: usize = 0;
+    while (i < src.len) {
+        // Backslash-newline line continuation
+        if (src[i] == '\\') {
+            if (i + 1 < src.len and src[i + 1] == '\n') {
+                i += 2;
+                continue;
+            }
+            if (i + 2 < src.len and src[i + 1] == '\r' and src[i + 2] == '\n') {
+                i += 3;
+                continue;
+            }
+        }
+        // Single-line comment
+        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            i += 2;
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+            continue;
+        }
+        // Multi-line block comment
+        if (src[i] == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            i += 2;
+            try out.append(allocator, ' ');
+            while (i < src.len) {
+                if (src[i] == '*' and i + 1 < src.len and src[i + 1] == '/') {
+                    i += 2;
+                    break;
+                }
+                if (src[i] == '\n') {
+                    try out.append(allocator, '\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        try out.append(allocator, src[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
+const MacroMap = std.StringHashMapUnmanaged([]const u8);
+
+const PpExprParser = struct {
+    src: []const u8,
+    pos: usize = 0,
+    macros: *const MacroMap,
+    depth: u8 = 0,
+
+    fn skipWs(self: *PpExprParser) void {
+        while (self.pos < self.src.len and (self.src[self.pos] == ' ' or self.src[self.pos] == '\t' or self.src[self.pos] == '\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(self: *PpExprParser) ?u8 {
+        self.skipWs();
+        if (self.pos >= self.src.len) return null;
+        return self.src[self.pos];
+    }
+
+    fn eat(self: *PpExprParser, lit: []const u8) bool {
+        self.skipWs();
+        if (self.pos + lit.len > self.src.len) return false;
+        if (std.mem.eql(u8, self.src[self.pos..][0..lit.len], lit)) {
+            self.pos += lit.len;
+            return true;
+        }
+        return false;
+    }
+
+    fn readIdent(self: *PpExprParser) ?[]const u8 {
+        self.skipWs();
+        if (self.pos >= self.src.len or !isIdentStart(self.src[self.pos])) return null;
+        const start = self.pos;
+        self.pos += 1;
+        while (self.pos < self.src.len and isIdentChar(self.src[self.pos])) : (self.pos += 1) {}
+        return self.src[start..self.pos];
+    }
+
+    fn eval(self: *PpExprParser) i64 {
+        return self.parseOr();
+    }
+
+    fn parseOr(self: *PpExprParser) i64 {
+        var v = self.parseAnd();
+        while (self.eat("||")) {
+            const r = self.parseAnd();
+            v = if (v != 0 or r != 0) 1 else 0;
+        }
+        return v;
+    }
+
+    fn parseAnd(self: *PpExprParser) i64 {
+        var v = self.parseBitOr();
+        while (self.eat("&&")) {
+            const r = self.parseBitOr();
+            v = if (v != 0 and r != 0) 1 else 0;
+        }
+        return v;
+    }
+
+    fn parseBitOr(self: *PpExprParser) i64 {
+        var v = self.parseBitXor();
+        while (true) {
+            self.skipWs();
+            if (self.pos < self.src.len and self.src[self.pos] == '|' and (self.pos + 1 >= self.src.len or self.src[self.pos + 1] != '|')) {
+                self.pos += 1;
+                v |= self.parseBitXor();
+            } else break;
+        }
+        return v;
+    }
+
+    fn parseBitXor(self: *PpExprParser) i64 {
+        var v = self.parseBitAnd();
+        while (self.eat("^")) {
+            v ^= self.parseBitAnd();
+        }
+        return v;
+    }
+
+    fn parseBitAnd(self: *PpExprParser) i64 {
+        var v = self.parseEq();
+        while (true) {
+            self.skipWs();
+            if (self.pos < self.src.len and self.src[self.pos] == '&' and (self.pos + 1 >= self.src.len or self.src[self.pos + 1] != '&')) {
+                self.pos += 1;
+                v &= self.parseEq();
+            } else break;
+        }
+        return v;
+    }
+
+    fn parseEq(self: *PpExprParser) i64 {
+        var v = self.parseRel();
+        while (true) {
+            if (self.eat("==")) {
+                v = if (v == self.parseRel()) 1 else 0;
+            } else if (self.eat("!=")) {
+                v = if (v != self.parseRel()) 1 else 0;
+            } else break;
+        }
+        return v;
+    }
+
+    fn parseRel(self: *PpExprParser) i64 {
+        var v = self.parseAdd();
+        while (true) {
+            if (self.eat("<=")) {
+                v = if (v <= self.parseAdd()) 1 else 0;
+            } else if (self.eat(">=")) {
+                v = if (v >= self.parseAdd()) 1 else 0;
+            } else if (self.eat("<")) {
+                v = if (v < self.parseAdd()) 1 else 0;
+            } else if (self.eat(">")) {
+                v = if (v > self.parseAdd()) 1 else 0;
+            } else break;
+        }
+        return v;
+    }
+
+    fn parseAdd(self: *PpExprParser) i64 {
+        var v = self.parseMul();
+        while (true) {
+            if (self.eat("+")) {
+                v +%= self.parseMul();
+            } else if (self.eat("-")) {
+                v -%= self.parseMul();
+            } else break;
+        }
+        return v;
+    }
+
+    fn parseMul(self: *PpExprParser) i64 {
+        var v = self.parseUnary();
+        while (true) {
+            if (self.eat("*")) {
+                v *%= self.parseUnary();
+            } else if (self.eat("/")) {
+                const r = self.parseUnary();
+                v = if (r != 0) @divTrunc(v, r) else 0;
+            } else if (self.eat("%")) {
+                const r = self.parseUnary();
+                v = if (r != 0) @rem(v, r) else 0;
+            } else break;
+        }
+        return v;
+    }
+
+    fn parseUnary(self: *PpExprParser) i64 {
+        if (self.eat("!")) return if (self.parseUnary() == 0) 1 else 0;
+        if (self.eat("~")) return ~self.parseUnary();
+        if (self.eat("+")) return self.parseUnary();
+        if (self.eat("-")) return -%self.parseUnary();
+        return self.parsePrimary();
+    }
+
+    fn parsePrimary(self: *PpExprParser) i64 {
+        if (self.eat("(")) {
+            const v = self.parseOr();
+            _ = self.eat(")");
+            return v;
+        }
+        if (self.readIdent()) |ident| {
+            if (std.mem.eql(u8, ident, "defined")) {
+                const has_paren = self.eat("(");
+                const macro_name = self.readIdent() orelse return 0;
+                if (has_paren) _ = self.eat(")");
+                return if (self.macros.contains(macro_name)) 1 else 0;
+            }
+            if (self.depth < 8) {
+                if (self.macros.get(ident)) |body| {
+                    if (body.len == 0) return 0;
+                    var sub: PpExprParser = .{ .src = body, .macros = self.macros, .depth = self.depth + 1 };
+                    return sub.eval();
+                }
+            }
+            return 0;
+        }
+        self.skipWs();
+        if (self.pos < self.src.len and self.src[self.pos] >= '0' and self.src[self.pos] <= '9') {
+            const start = self.pos;
+            while (self.pos < self.src.len and (isIdentChar(self.src[self.pos]))) : (self.pos += 1) {}
+            var num_slice = self.src[start..self.pos];
+            // Strip integer suffixes like u/U/l/L
+            while (num_slice.len > 0 and (num_slice[num_slice.len - 1] == 'u' or num_slice[num_slice.len - 1] == 'U' or num_slice[num_slice.len - 1] == 'l' or num_slice[num_slice.len - 1] == 'L')) {
+                num_slice = num_slice[0 .. num_slice.len - 1];
+            }
+            return std.fmt.parseInt(i64, num_slice, 0) catch 0;
+        }
+        return 0;
+    }
+};
+
+fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
+    const clean = try stripCommentsAndContinuations(allocator, raw_src);
+
+    var macros: MacroMap = .empty;
+    try macros.put(allocator, "GL_ES", "1");
+    try macros.put(allocator, "GL_FRAGMENT_PRECISION_HIGH", "1");
+
+    const CondFrame = struct {
+        parent_active: bool,
+        branch_taken: bool,
+        active: bool,
+        seen_else: bool = false,
+    };
+    var conds: std.ArrayList(CondFrame) = .empty;
+    var active_out: std.ArrayList(u8) = .empty;
+    try active_out.ensureTotalCapacity(allocator, clean.len);
+
+    var lines = std.mem.splitScalar(u8, clean, '\n');
+    while (lines.next()) |line| {
+        const cur_active = if (conds.items.len == 0) true else conds.items[conds.items.len - 1].active;
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len > 0 and trimmed[0] == '#') {
+            const after_hash = std.mem.trimStart(u8, trimmed[1..], " \t");
+            var kw_end: usize = 0;
+            while (kw_end < after_hash.len and isIdentChar(after_hash[kw_end])) : (kw_end += 1) {}
+            const kw = after_hash[0..kw_end];
+            const rest = std.mem.trim(u8, after_hash[kw_end..], " \t\r");
+
+            if (std.mem.eql(u8, kw, "ifdef")) {
+                var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                const name = p.readIdent() orelse "";
+                const take = cur_active and name.len > 0 and macros.contains(name);
+                try conds.append(allocator, .{ .parent_active = cur_active, .branch_taken = take, .active = take });
+            } else if (std.mem.eql(u8, kw, "ifndef")) {
+                var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                const name = p.readIdent() orelse "";
+                const take = cur_active and (name.len == 0 or !macros.contains(name));
+                try conds.append(allocator, .{ .parent_active = cur_active, .branch_taken = take, .active = take });
+            } else if (std.mem.eql(u8, kw, "if")) {
+                const take = if (!cur_active) false else blk: {
+                    var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                    break :blk p.eval() != 0;
+                };
+                try conds.append(allocator, .{ .parent_active = cur_active, .branch_taken = take, .active = take });
+            } else if (std.mem.eql(u8, kw, "elif")) {
+                if (conds.items.len > 0) {
+                    const top = &conds.items[conds.items.len - 1];
+                    if (!top.seen_else and top.parent_active and !top.branch_taken) {
+                        var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                        const take = p.eval() != 0;
+                        top.active = take;
+                        top.branch_taken = take;
+                    } else {
+                        top.active = false;
+                    }
+                }
+            } else if (std.mem.eql(u8, kw, "else")) {
+                if (conds.items.len > 0) {
+                    const top = &conds.items[conds.items.len - 1];
+                    if (!top.seen_else) {
+                        top.seen_else = true;
+                        top.active = top.parent_active and !top.branch_taken;
+                        top.branch_taken = true;
+                    } else {
+                        top.active = false;
+                    }
+                }
+            } else if (std.mem.eql(u8, kw, "endif")) {
+                if (conds.items.len > 0) _ = conds.pop();
+            } else if (std.mem.eql(u8, kw, "define")) {
+                if (cur_active) {
+                    var name_end: usize = 0;
+                    if (rest.len > 0 and isIdentStart(rest[0])) {
+                        name_end = 1;
+                        while (name_end < rest.len and isIdentChar(rest[name_end])) : (name_end += 1) {}
+                        const name = rest[0..name_end];
+                        // Function-like macro `#define FOO(x) ...` has '(' immediately after name.
+                        const body = if (name_end < rest.len and rest[name_end] == '(')
+                            ""
+                        else
+                            std.mem.trim(u8, rest[name_end..], " \t\r");
+                        try macros.put(allocator, name, body);
+                    }
+                }
+            } else if (std.mem.eql(u8, kw, "undef")) {
+                if (cur_active) {
+                    var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                    if (p.readIdent()) |name| _ = macros.remove(name);
+                }
+            }
+            continue;
+        }
+        if (cur_active) {
+            try active_out.appendSlice(allocator, line);
+            try active_out.append(allocator, '\n');
+        }
+    }
+    return active_out.items;
+}
+
+const GlslTok = struct {
+    kind: enum { ident, punct, other },
+    text: []const u8,
+};
+
+const GlslScanner = struct {
+    src: []const u8,
+    pos: usize = 0,
+
+    fn next(self: *GlslScanner) ?GlslTok {
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                self.pos += 1;
+                continue;
+            }
+            if (isIdentStart(c)) {
+                const start = self.pos;
+                self.pos += 1;
+                while (self.pos < self.src.len and isIdentChar(self.src[self.pos])) : (self.pos += 1) {}
+                return .{ .kind = .ident, .text = self.src[start..self.pos] };
+            }
+            const start = self.pos;
+            self.pos += 1;
+            const kind: @FieldType(GlslTok, "kind") = switch (c) {
+                ';', ',', '{', '}', '(', ')', '[', ']', '=' => .punct,
+                else => .other,
+            };
+            return .{ .kind = kind, .text = self.src[start..self.pos] };
+        }
+        return null;
+    }
+
+    fn peek(self: *GlslScanner) ?GlslTok {
+        const saved = self.pos;
+        const tok = self.next();
+        self.pos = saved;
+        return tok;
+    }
+
+    fn skipBalanced(self: *GlslScanner, open: u8, close: u8) void {
+        var depth: u32 = 1;
+        while (self.next()) |tok| {
+            if (tok.kind == .punct and tok.text.len == 1) {
+                if (tok.text[0] == open) {
+                    depth += 1;
+                } else if (tok.text[0] == close) {
+                    depth -= 1;
+                    if (depth == 0) return;
+                }
+            }
+        }
+    }
+};
+
+fn isUniformQualifier(ident: []const u8) bool {
+    const qualifiers = std.StaticStringMap(void).initComptime(.{
+        .{ "lowp", {} },
+        .{ "mediump", {} },
+        .{ "highp", {} },
+        .{ "invariant", {} },
+        .{ "centroid", {} },
+        .{ "flat", {} },
+        .{ "smooth", {} },
+        .{ "readonly", {} },
+        .{ "writeonly", {} },
+        .{ "coherent", {} },
+        .{ "volatile", {} },
+        .{ "restrict", {} },
+        .{ "precise", {} },
+    });
+    return qualifiers.has(ident);
+}
+
+fn scanUniformDecls(
+    scratch: std.mem.Allocator,
+    persist: std.mem.Allocator,
+    preprocessed: []const u8,
+    seen: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayList([]const u8),
+) !void {
+    var scanner: GlslScanner = .{ .src = preprocessed };
+    var brace_depth: u32 = 0;
+    var paren_depth: u32 = 0;
+
+    while (scanner.next()) |tok| {
+        if (tok.kind == .punct and tok.text.len == 1) {
+            switch (tok.text[0]) {
+                '{' => brace_depth += 1,
+                '}' => brace_depth -|= 1,
+                '(' => paren_depth += 1,
+                ')' => paren_depth -|= 1,
+                else => {},
+            }
+            continue;
+        }
+        if (brace_depth != 0 or paren_depth != 0) continue;
+        if (tok.kind != .ident or !std.mem.eql(u8, tok.text, "uniform")) continue;
+
+        // Skip qualifiers (layout(...), precision, memory qualifiers) until the type.
+        const type_tok: GlslTok = while (scanner.next()) |t| {
+            if (t.kind == .ident and std.mem.eql(u8, t.text, "layout")) {
+                if (scanner.peek()) |p| {
+                    if (p.kind == .punct and p.text[0] == '(') {
+                        _ = scanner.next();
+                        scanner.skipBalanced('(', ')');
+                    }
+                }
+                continue;
+            }
+            if (t.kind == .ident and isUniformQualifier(t.text)) continue;
+            break t;
+        } else break;
+
+        if (type_tok.kind != .ident) {
+            // Malformed or unexpected token; resync to ';'
+            if (type_tok.kind == .punct and type_tok.text[0] == '{') brace_depth += 1;
+            continue;
+        }
+
+        if (std.mem.eql(u8, type_tok.text, "struct")) {
+            // Inline struct uniform: `uniform struct [Tag] { ... } name1, name2;`
+            if (scanner.peek()) |p| {
+                if (p.kind == .ident) _ = scanner.next();
+            }
+            if (scanner.peek()) |p| {
+                if (p.kind == .punct and p.text[0] == '{') {
+                    _ = scanner.next();
+                    scanner.skipBalanced('{', '}');
+                }
+            }
+        } else if (scanner.peek()) |p| {
+            // Uniform interface block (`uniform BlockName { ... } [inst];`) — not
+            // addressable by getUniformLocation per WebGL 2.0 / GLSL ES 3.00 spec.
+            if (p.kind == .punct and p.text[0] == '{') {
+                _ = scanner.next();
+                scanner.skipBalanced('{', '}');
+                while (scanner.next()) |t| {
+                    if (t.kind == .punct and t.text[0] == ';') break;
+                }
+                continue;
+            }
+        }
+
+        // Parse comma-separated declarators up to ';'
+        while (scanner.next()) |d| {
+            if (d.kind == .punct and d.text[0] == ';') break;
+            if (d.kind == .ident) {
+                if (!seen.contains(d.text)) {
+                    const duped = try persist.dupe(u8, d.text);
+                    try seen.put(scratch, duped, {});
+                    try out.append(persist, duped);
+                }
+            }
+            // Skip array dimensions `[...]` and initializers `= ...` until ',' or ';'
+            var nested: u32 = 0;
+            var ended_stmt = false;
+            while (scanner.next()) |t| {
+                if (t.kind == .punct and t.text.len == 1) {
+                    switch (t.text[0]) {
+                        '(', '[', '{' => nested += 1,
+                        ')', ']', '}' => nested -|= 1,
+                        ',' => if (nested == 0) break,
+                        ';' => if (nested == 0) {
+                            ended_stmt = true;
+                            break;
+                        },
+                        else => {},
+                    }
+                }
+            } else break;
+            if (ended_stmt) break;
+        }
+    }
+}
+
+fn extractProgramUniforms(
+    scratch: std.mem.Allocator,
+    persist: std.mem.Allocator,
+    shaders: *const [2]?*WebGLShader,
+) ![]const []const u8 {
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var out: std.ArrayList([]const u8) = .empty;
+    for (shaders.*) |maybe_shader| {
+        const shader = maybe_shader orelse continue;
+        if (shader._source.len == 0) continue;
+        const preprocessed = try preprocessGlsl(scratch, shader._source);
+        try scanUniformDecls(scratch, persist, preprocessed, &seen, &out);
+    }
+    return out.items;
+}
+
 const testing = @import("../../../testing.zig");
 test "WebApi: WebGL" {
     try testing.htmlRunner("canvas/webgl.html", .{ .experimental_features = .{ .webgl = true } });
+}
+
+test "WebApi: WebGL GLSL uniform extraction matches Chromium/ANGLE active-uniform filtering" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // MapLibre-style solid `line` shader: HAS_UNIFORM_u_dasharray_to is #defined
+    // in the preamble, but only `lineSDF` declares `uniform vec4 u_dasharray_to`.
+    var vs = WebGLShader{
+        ._shader_type = 0x8B31,
+        ._source =
+        \\#version 300 es
+        \\#define HAS_UNIFORM_u_color
+        \\#define HAS_UNIFORM_u_dasharray_to
+        \\#define HAS_UNIFORM_u_dasharray_from
+        \\#ifdef GL_ES
+        \\precision mediump float;
+        \\#endif
+        \\/* uniform float u_commented_out; */
+        \\// uniform vec4 u_line_comment;
+        \\layout(std140) uniform CameraBlock { mat4 view; } cam;
+        \\uniform mat4 u_projection_matrix;
+        \\#ifdef HAS_UNIFORM_u_color
+        \\uniform highp vec4 u_color;
+        \\#else
+        \\in vec4 a_color;
+        \\#endif
+        \\#ifdef TERRAIN3D
+        \\uniform sampler2D u_terrain;
+        \\#endif
+        \\uniform lowp float u_a, u_arr[4];
+        \\uniform struct Light { vec3 pos; } u_light;
+        \\void main() { gl_Position = u_projection_matrix * vec4(1.0); }
+        ,
+    };
+    var fs = WebGLShader{
+        ._shader_type = 0x8B30,
+        ._source =
+        \\#version 300 es
+        \\#define MODE 2
+        \\#if MODE == 1
+        \\uniform float u_mode1;
+        \\#elif MODE == 2 && !defined(DISABLED)
+        \\uniform lowp float u_opacity;
+        \\#endif
+        \\void main() {}
+        ,
+    };
+    const shaders = [2]?*WebGLShader{ &vs, &fs };
+    const uniforms = try extractProgramUniforms(alloc, alloc, &shaders);
+
+    const has = struct {
+        fn check(list: []const []const u8, name: []const u8) bool {
+            for (list) |item| {
+                if (std.mem.eql(u8, item, name)) return true;
+            }
+            return false;
+        }
+    }.check;
+
+    try std.testing.expect(has(uniforms, "u_projection_matrix"));
+    try std.testing.expect(has(uniforms, "u_color"));
+    try std.testing.expect(has(uniforms, "u_a"));
+    try std.testing.expect(has(uniforms, "u_arr"));
+    try std.testing.expect(has(uniforms, "u_light"));
+    try std.testing.expect(has(uniforms, "u_opacity"));
+
+    // Must NOT include undeclared, commented, #ifdef-skipped, or UBO uniforms
+    try std.testing.expect(!has(uniforms, "u_dasharray_to"));
+    try std.testing.expect(!has(uniforms, "u_dasharray_from"));
+    try std.testing.expect(!has(uniforms, "u_commented_out"));
+    try std.testing.expect(!has(uniforms, "u_line_comment"));
+    try std.testing.expect(!has(uniforms, "u_terrain"));
+    try std.testing.expect(!has(uniforms, "u_mode1"));
+    try std.testing.expect(!has(uniforms, "CameraBlock"));
+    try std.testing.expect(!has(uniforms, "cam"));
+    try std.testing.expect(!has(uniforms, "view"));
+
+    // Uniform lookup syntax parsing
+    try std.testing.expectEqualStrings("u_arr", parseUniformLookupBase("u_arr[0]").?);
+    try std.testing.expectEqualStrings("u_light", parseUniformLookupBase("u_light.pos").?);
+    try std.testing.expectEqualStrings("u_lights", parseUniformLookupBase("u_lights[2].pos").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase(""));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_arr[]"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_foo "));
 }
 
 test "WebApi: WebGL disabled" {

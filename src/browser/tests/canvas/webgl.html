@@ -52,7 +52,7 @@
   const gl = document.createElement('canvas').getContext('webgl2');
   const shader = gl.createShader(gl.VERTEX_SHADER);
   testing.expectTrue(shader instanceof WebGLShader);
-  gl.shaderSource(shader, 'void main() {}');
+  gl.shaderSource(shader, '#define ENABLED\nuniform float u;\n#ifdef DISABLED\nuniform vec4 u_hidden;\n#endif\nvoid main() {}');
   gl.compileShader(shader);
   testing.expectEqual(true, gl.getShaderParameter(shader, gl.COMPILE_STATUS));
   testing.expectEqual('', gl.getShaderInfoLog(shader));
@@ -63,6 +63,8 @@
   testing.expectEqual(true, gl.getProgramParameter(program, gl.LINK_STATUS));
   testing.expectEqual(0, gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS));
   testing.expectTrue(gl.getUniformLocation(program, 'u') instanceof WebGLUniformLocation);
+  testing.expectEqual(null, gl.getUniformLocation(program, 'u_missing'));
+  testing.expectEqual(null, gl.getUniformLocation(program, 'u_hidden'));
 
   const buffer = gl.createBuffer();
   testing.expectTrue(buffer instanceof WebGLBuffer);

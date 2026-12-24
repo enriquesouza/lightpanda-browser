@@ -686,7 +686,16 @@ pub fn tick(self: *CDP) !void {
         var runner = bc.session.runner(.{ .pump_peers = false });
         try runner.tickCDP(0);
     }
-    const wait_ms: u32 = if (self.dispatch_depth > 0 or self.tick_depth > 1) 0 else if (self.browser_contexts.items.len == 0) 200 else 5;
+    const wait_ms: u32 = if (self.dispatch_depth > 0 or self.tick_depth > 1)
+        0
+    else if (self.browser_contexts.items.len == 0)
+        200
+    else if (self.browser.foreground_task_posted.load(.acquire))
+        0
+    else blk: {
+        const next_ms = self.browser.msToNextTask() orelse 5;
+        break :blk @intCast(@min(next_ms, 5));
+    };
     _ = try self.browser.http_client.tick(wait_ms);
 }
 

@@ -146,6 +146,7 @@ const OpenContext = struct {
             return null; // not destroyed
         }
 
+        const start_resets = self.exec.js.scheduler.resets;
         const upgrading = self.runOpen(engine) catch |err| blk: {
             log.warn(.storage, "idb open", .{ .err = err, .name = self.name, .sqlite = engine.lastError() });
             self.request.setError(err);
@@ -153,8 +154,12 @@ const OpenContext = struct {
             break :blk false;
         };
         if (upgrading) {
-            self._state = .scheduled;
-            return 1; // the versionchange drain continues next turn; keep the gate
+            if (self.exec.js.scheduler.resets != start_resets or self.exec.page.destroying) {
+                cancelled(self);
+                return null;
+            }
+            self.scheduleNextTurn();
+            return null;
         }
 
         _ = engine.releaseGate(&self._gate_waiter);
@@ -168,11 +173,16 @@ const OpenContext = struct {
     // deliver the open request's outcome and clean up.
     fn drainUpgrade(self: *OpenContext) !?u32 {
         const txn = self._upgrade.?;
+        const start_resets = self.exec.js.scheduler.resets;
         if (txn.settleStep(self.exec) or txn.abortDeliveryPending()) {
             // either settle succeeded, and we have more batches to deliver, or
             // abortDeliveryPending succeeded and we have an abort event.
-            self._state = .scheduled;
-            return 1;
+            if (self.exec.js.scheduler.resets != start_resets or self.exec.page.destroying) {
+                cancelled(self);
+                return null;
+            }
+            self.scheduleNextTurn();
+            return null;
         }
 
         self._upgrade = null;
@@ -181,6 +191,25 @@ const OpenContext = struct {
         defer _ = engine.releaseGate(&self._gate_waiter);
         try self.finishUpgrade(txn);
         return null;
+    }
+
+    fn scheduleNextTurn(self: *OpenContext) void {
+        self._state = .scheduled;
+        self.exec.js.scheduler.add(self, run, 0, .{
+            .name = "IDBFactory.open",
+            .finalizer = cancelled,
+        }) catch |err| {
+            log.debug(.storage, "idb reschedule open", .{ .err = err });
+            if (self._upgrade) |txn| {
+                self._upgrade = null;
+                const engine = txn._engine;
+                _ = engine.releaseGate(&self._gate_waiter);
+                txn.releaseRef(self.exec.page.group);
+            } else if (self.resolveEngine()) |engine| {
+                _ = engine.releaseGate(&self._gate_waiter);
+            } else |_| {}
+            self.exec._factory.destroy(self);
+        };
     }
 
     // The versionchange transaction settled (committed or aborted): sever the
