@@ -824,16 +824,37 @@ const PpExprParser = struct {
     }
 
     fn parseRel(self: *PpExprParser) i64 {
-        var v = self.parseAdd();
+        var v = self.parseShift();
         while (true) {
             if (self.eat("<=")) {
-                v = if (v <= self.parseAdd()) 1 else 0;
+                v = if (v <= self.parseShift()) 1 else 0;
             } else if (self.eat(">=")) {
-                v = if (v >= self.parseAdd()) 1 else 0;
-            } else if (self.eat("<")) {
-                v = if (v < self.parseAdd()) 1 else 0;
-            } else if (self.eat(">")) {
-                v = if (v > self.parseAdd()) 1 else 0;
+                v = if (v >= self.parseShift()) 1 else 0;
+            } else if (self.peekOpNotDouble('<')) {
+                self.pos += 1;
+                v = if (v < self.parseShift()) 1 else 0;
+            } else if (self.peekOpNotDouble('>')) {
+                self.pos += 1;
+                v = if (v > self.parseShift()) 1 else 0;
+            } else break;
+        }
+        return v;
+    }
+
+    fn peekOpNotDouble(self: *PpExprParser, ch: u8) bool {
+        self.skipWs();
+        return self.pos < self.src.len and self.src[self.pos] == ch and (self.pos + 1 >= self.src.len or self.src[self.pos + 1] != ch);
+    }
+
+    fn parseShift(self: *PpExprParser) i64 {
+        var v = self.parseAdd();
+        while (true) {
+            if (self.eat("<<")) {
+                const r = self.parseAdd();
+                v = if (r < 0 or r >= 64) 0 else @as(i64, @bitCast(@as(u64, @bitCast(v)) << @intCast(r)));
+            } else if (self.eat(">>")) {
+                const r = self.parseAdd();
+                v = if (r < 0) 0 else if (r >= 64) (if (v < 0) -1 else 0) else v >> @intCast(r);
             } else break;
         }
         return v;
@@ -926,12 +947,58 @@ const PpExprParser = struct {
     }
 };
 
+fn expandMacrosInLine(
+    allocator: std.mem.Allocator,
+    line: []const u8,
+    macros: *const MacroMap,
+    budget: *PpBudget,
+    out: *std.ArrayList(u8),
+    depth: u8,
+    expanding: []const []const u8,
+) !void {
+    if (macros.count() == 0 or depth >= 8 or budget.exhausted) {
+        try out.appendSlice(allocator, line);
+        return;
+    }
+    var i: usize = 0;
+    while (i < line.len) {
+        if (isIdentStart(line[i])) {
+            const start = i;
+            i += 1;
+            while (i < line.len and isIdentChar(line[i])) : (i += 1) {}
+            const ident = line[start..i];
+            const already_expanding = for (expanding) |e| {
+                if (std.mem.eql(u8, e, ident)) break true;
+            } else false;
+            if (!already_expanding and budget.mayLookUp(macros)) {
+                if (macros.get(ident)) |body| {
+                    if (body.len > 0) {
+                        budget.spend(body.len);
+                        if (!budget.exhausted) {
+                            var next_exp: [8][]const u8 = undefined;
+                            @memcpy(next_exp[0..expanding.len], expanding);
+                            next_exp[expanding.len] = ident;
+                            try expandMacrosInLine(allocator, body, macros, budget, out, depth + 1, next_exp[0 .. expanding.len + 1]);
+                            continue;
+                        }
+                    }
+                }
+            }
+            try out.appendSlice(allocator, ident);
+        } else {
+            try out.append(allocator, line[i]);
+            i += 1;
+        }
+    }
+}
+
 fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
     const clean = try stripCommentsAndContinuations(allocator, raw_src);
 
     var macros: MacroMap = .empty;
     try macros.put(allocator, "GL_ES", "1");
     try macros.put(allocator, "GL_FRAGMENT_PRECISION_HIGH", "1");
+    try macros.put(allocator, "__VERSION__", "100");
     var budget: PpBudget = .{};
 
     const CondFrame = struct {
@@ -1011,6 +1078,14 @@ fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
                         if (budget.mayLookUp(&macros)) try macros.put(allocator, name, body);
                     }
                 }
+            } else if (std.mem.eql(u8, kw, "version")) {
+                if (cur_active) {
+                    var ver_end: usize = 0;
+                    while (ver_end < rest.len and rest[ver_end] >= '0' and rest[ver_end] <= '9') : (ver_end += 1) {}
+                    if (ver_end > 0 and budget.mayLookUp(&macros)) {
+                        try macros.put(allocator, "__VERSION__", rest[0..ver_end]);
+                    }
+                }
             } else if (std.mem.eql(u8, kw, "undef")) {
                 if (cur_active) {
                     var p: PpExprParser = .{ .src = rest, .macros = &macros, .budget = &budget };
@@ -1022,7 +1097,7 @@ fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
             continue;
         }
         if (cur_active) {
-            try active_out.appendSlice(allocator, line);
+            try expandMacrosInLine(allocator, line, &macros, &budget, &active_out, 0, &.{});
             try active_out.append(allocator, '\n');
         }
     }
@@ -1165,6 +1240,15 @@ fn scanUniformDecls(allocator: std.mem.Allocator, preprocessed: []const u8, name
                 }
                 continue;
             }
+        }
+
+        // GLSL ES 3.00 allows array dimensions on the type specifier:
+        // `uniform vec4[2] u_arr;` or `uniform vec4[2][3] u_mat;`
+        while (scanner.peek()) |p| {
+            if (p.kind == .punct and p.text[0] == '[') {
+                _ = scanner.next();
+                scanner.skipBalanced('[', ']');
+            } else break;
         }
 
         // Parse comma-separated declarators up to ';'
@@ -1310,6 +1394,46 @@ test "WebApi: WebGL GLSL uniform extraction matches Chromium/ANGLE active-unifor
     try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase(""));
     try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_arr[]"));
     try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_foo "));
+}
+
+test "WebApi: WebGL GLSL ES 3.00 array-on-type, macros, __VERSION__, and shifts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var vs: WebGLShader = .{
+        ._shader_type = 0x8B31,
+        ._source =
+        \\#version 300 es
+        \\#define U_TYPE vec4
+        \\#define U_DECL uniform float u_from_macro;
+        \\#define FLAG (1 << 3)
+        \\#if __VERSION__ >= 300
+        \\uniform vec4[2] u_arr_type;
+        \\uniform U_TYPE u_macro_type;
+        \\U_DECL
+        \\#endif
+        \\#if (FLAG >> 2) == 2 && (1 << 4) == 16
+        \\uniform int u_shift_ok;
+        \\#else
+        \\uniform int u_shift_bad;
+        \\#endif
+        \\void main() {}
+        ,
+    };
+    const uniforms = try extractProgramUniforms(allocator, allocator, &.{ &vs, null });
+    const has = struct {
+        fn has(list: []const []const u8, target: []const u8) bool {
+            for (list) |item| if (std.mem.eql(u8, item, target)) return true;
+            return false;
+        }
+    }.has;
+
+    try std.testing.expect(has(uniforms, "u_arr_type"));
+    try std.testing.expect(has(uniforms, "u_macro_type"));
+    try std.testing.expect(has(uniforms, "u_from_macro"));
+    try std.testing.expect(has(uniforms, "u_shift_ok"));
+    try std.testing.expect(!has(uniforms, "u_shift_bad"));
 }
 
 test "WebApi: WebGL GLSL conditions of a hostile shader are bounded" {
