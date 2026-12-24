@@ -689,10 +689,40 @@ fn stripCommentsAndContinuations(allocator: std.mem.Allocator, src: []const u8) 
 
 const MacroMap = std.StringHashMapUnmanaged([]const u8);
 
+// What the conditions of one shader can take, so that a hostile one neither
+// overflows the stack nor keeps the thread. Past it they're all false, and no
+// macro changes.
+const PpBudget = struct {
+    // Operands read, bytes of the macros expanded for them, and lookups
+    steps: u32 = 1 << 20,
+    // Operands being read at once: parentheses, unary operators and macros
+    // inside each other
+    nesting: u8 = 0,
+    exhausted: bool = false,
+
+    const max_nesting = 128;
+
+    fn spend(self: *PpBudget, steps: usize) void {
+        if (steps > self.steps) {
+            self.exhausted = true;
+            return;
+        }
+        self.steps -= @intCast(steps);
+    }
+
+    // Before each use of the table: it may go through all of it, for names
+    // chosen to share a place or once #undef left its marks there
+    fn mayLookUp(self: *PpBudget, macros: *const MacroMap) bool {
+        self.spend(1 + macros.capacity() / 64);
+        return self.exhausted == false;
+    }
+};
+
 const PpExprParser = struct {
     src: []const u8,
     pos: usize = 0,
     macros: *const MacroMap,
+    budget: *PpBudget,
     depth: u8 = 0,
 
     fn skipWs(self: *PpExprParser) void {
@@ -727,7 +757,8 @@ const PpExprParser = struct {
     }
 
     fn eval(self: *PpExprParser) i64 {
-        return self.parseOr();
+        const v = self.parseOr();
+        return if (self.budget.exhausted) 0 else v;
     }
 
     fn parseOr(self: *PpExprParser) i64 {
@@ -827,16 +858,29 @@ const PpExprParser = struct {
                 v *%= self.parseUnary();
             } else if (self.eat("/")) {
                 const r = self.parseUnary();
-                v = if (r != 0) @divTrunc(v, r) else 0;
+                v = if (r == 0) 0 else if (r == -1) -%v else @divTrunc(v, r);
             } else if (self.eat("%")) {
                 const r = self.parseUnary();
-                v = if (r != 0) @rem(v, r) else 0;
+                v = if (r == 0 or r == -1) 0 else @rem(v, r);
             } else break;
         }
         return v;
     }
 
     fn parseUnary(self: *PpExprParser) i64 {
+        const budget = self.budget;
+        budget.spend(1);
+        if (budget.nesting == PpBudget.max_nesting) {
+            budget.exhausted = true;
+        }
+        if (budget.exhausted) {
+            // Every loop over the operators ends there
+            self.pos = self.src.len;
+            return 0;
+        }
+        budget.nesting += 1;
+        defer budget.nesting -= 1;
+
         if (self.eat("!")) return if (self.parseUnary() == 0) 1 else 0;
         if (self.eat("~")) return ~self.parseUnary();
         if (self.eat("+")) return self.parseUnary();
@@ -855,12 +899,13 @@ const PpExprParser = struct {
                 const has_paren = self.eat("(");
                 const macro_name = self.readIdent() orelse return 0;
                 if (has_paren) _ = self.eat(")");
-                return if (self.macros.contains(macro_name)) 1 else 0;
+                return if (self.budget.mayLookUp(self.macros) and self.macros.contains(macro_name)) 1 else 0;
             }
-            if (self.depth < 8) {
+            if (self.depth < 8 and self.budget.mayLookUp(self.macros)) {
                 if (self.macros.get(ident)) |body| {
                     if (body.len == 0) return 0;
-                    var sub: PpExprParser = .{ .src = body, .macros = self.macros, .depth = self.depth + 1 };
+                    self.budget.spend(body.len);
+                    var sub: PpExprParser = .{ .src = body, .macros = self.macros, .budget = self.budget, .depth = self.depth + 1 };
                     return sub.eval();
                 }
             }
@@ -887,6 +932,7 @@ fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
     var macros: MacroMap = .empty;
     try macros.put(allocator, "GL_ES", "1");
     try macros.put(allocator, "GL_FRAGMENT_PRECISION_HIGH", "1");
+    var budget: PpBudget = .{};
 
     const CondFrame = struct {
         parent_active: bool,
@@ -910,18 +956,18 @@ fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
             const rest = std.mem.trim(u8, after_hash[kw_end..], " \t\r");
 
             if (std.mem.eql(u8, kw, "ifdef")) {
-                var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                var p: PpExprParser = .{ .src = rest, .macros = &macros, .budget = &budget };
                 const name = p.readIdent() orelse "";
-                const take = cur_active and name.len > 0 and macros.contains(name);
+                const take = cur_active and name.len > 0 and budget.mayLookUp(&macros) and macros.contains(name);
                 try conds.append(allocator, .{ .parent_active = cur_active, .branch_taken = take, .active = take });
             } else if (std.mem.eql(u8, kw, "ifndef")) {
-                var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                var p: PpExprParser = .{ .src = rest, .macros = &macros, .budget = &budget };
                 const name = p.readIdent() orelse "";
-                const take = cur_active and (name.len == 0 or !macros.contains(name));
+                const take = cur_active and (name.len == 0 or (budget.mayLookUp(&macros) and !macros.contains(name)));
                 try conds.append(allocator, .{ .parent_active = cur_active, .branch_taken = take, .active = take });
             } else if (std.mem.eql(u8, kw, "if")) {
                 const take = if (!cur_active) false else blk: {
-                    var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                    var p: PpExprParser = .{ .src = rest, .macros = &macros, .budget = &budget };
                     break :blk p.eval() != 0;
                 };
                 try conds.append(allocator, .{ .parent_active = cur_active, .branch_taken = take, .active = take });
@@ -929,7 +975,7 @@ fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
                 if (conds.items.len > 0) {
                     const top = &conds.items[conds.items.len - 1];
                     if (!top.seen_else and top.parent_active and !top.branch_taken) {
-                        var p: PpExprParser = .{ .src = rest, .macros = &macros };
+                        var p: PpExprParser = .{ .src = rest, .macros = &macros, .budget = &budget };
                         const take = p.eval() != 0;
                         top.active = take;
                         top.branch_taken = take;
@@ -962,13 +1008,15 @@ fn preprocessGlsl(allocator: std.mem.Allocator, raw_src: []const u8) ![]u8 {
                             ""
                         else
                             std.mem.trim(u8, rest[name_end..], " \t\r");
-                        try macros.put(allocator, name, body);
+                        if (budget.mayLookUp(&macros)) try macros.put(allocator, name, body);
                     }
                 }
             } else if (std.mem.eql(u8, kw, "undef")) {
                 if (cur_active) {
-                    var p: PpExprParser = .{ .src = rest, .macros = &macros };
-                    if (p.readIdent()) |name| _ = macros.remove(name);
+                    var p: PpExprParser = .{ .src = rest, .macros = &macros, .budget = &budget };
+                    if (p.readIdent()) |name| {
+                        if (budget.mayLookUp(&macros)) _ = macros.remove(name);
+                    }
                 }
             }
             continue;
@@ -1055,13 +1103,7 @@ fn isUniformQualifier(ident: []const u8) bool {
     return qualifiers.has(ident);
 }
 
-fn scanUniformDecls(
-    scratch: std.mem.Allocator,
-    persist: std.mem.Allocator,
-    preprocessed: []const u8,
-    seen: *std.StringHashMapUnmanaged(void),
-    out: *std.ArrayList([]const u8),
-) !void {
+fn scanUniformDecls(allocator: std.mem.Allocator, preprocessed: []const u8, names: *std.ArrayList([]const u8)) !void {
     var scanner: GlslScanner = .{ .src = preprocessed };
     var brace_depth: u32 = 0;
     var paren_depth: u32 = 0;
@@ -1128,13 +1170,7 @@ fn scanUniformDecls(
         // Parse comma-separated declarators up to ';'
         while (scanner.next()) |d| {
             if (d.kind == .punct and d.text[0] == ';') break;
-            if (d.kind == .ident) {
-                if (!seen.contains(d.text)) {
-                    const duped = try persist.dupe(u8, d.text);
-                    try seen.put(scratch, duped, {});
-                    try out.append(persist, duped);
-                }
-            }
+            if (d.kind == .ident) try names.append(allocator, d.text);
             // Skip array dimensions `[...]` and initializers `= ...` until ',' or ';'
             var nested: u32 = 0;
             var ended_stmt = false;
@@ -1162,13 +1198,25 @@ fn extractProgramUniforms(
     persist: std.mem.Allocator,
     shaders: *const [2]?*WebGLShader,
 ) ![]const []const u8 {
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var out: std.ArrayList([]const u8) = .empty;
+    var names: std.ArrayList([]const u8) = .empty;
     for (shaders.*) |maybe_shader| {
         const shader = maybe_shader orelse continue;
         if (shader._source.len == 0) continue;
         const preprocessed = try preprocessGlsl(scratch, shader._source);
-        try scanUniformDecls(scratch, persist, preprocessed, &seen, &out);
+        try scanUniformDecls(scratch, preprocessed, &names);
+    }
+
+    // Both shaders can declare the same ones
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn isBefore(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.isBefore);
+    var out: std.ArrayList([]const u8) = .empty;
+    for (names.items) |name| {
+        if (out.items.len == 0 or !std.mem.eql(u8, name, out.items[out.items.len - 1])) {
+            try out.append(persist, try persist.dupe(u8, name));
+        }
     }
     return out.items;
 }
@@ -1262,6 +1310,79 @@ test "WebApi: WebGL GLSL uniform extraction matches Chromium/ANGLE active-unifor
     try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase(""));
     try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_arr[]"));
     try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_foo "));
+}
+
+test "WebApi: WebGL GLSL conditions of a hostile shader are bounded" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    const expectTaken = struct {
+        fn expectTaken(a: std.mem.Allocator, expected: bool, defines: []const u8, condition: []const u8) !void {
+            const source = try std.mem.concat(a, u8, &.{ defines, "\n#if ", condition, "\ntaken\n#endif\n" });
+            try testing.expectEqual(if (expected) "taken" else "", std.mem.trim(u8, try preprocessGlsl(a, source), "\n"));
+        }
+    }.expectTaken;
+    const repeated = struct {
+        fn repeated(a: std.mem.Allocator, text: []const u8, times: usize) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (0..times) |_| {
+                try out.appendSlice(a, text);
+            }
+            return out.items;
+        }
+    }.repeated;
+
+    // Nested deeper than any shader's own ones
+    for ([_][]const u8{ "(", "!", "~", "-", "+" }) |nested| {
+        const deep = try repeated(allocator, nested, 1_000_000);
+        try expectTaken(allocator, false, "", try std.mem.concat(allocator, u8, &.{ deep, "1" }));
+    }
+    const open, const close = .{ try repeated(allocator, "(", 50), try repeated(allocator, ")", 50) };
+    try expectTaken(allocator, true, "", try std.mem.concat(allocator, u8, &.{ open, "1", close }));
+    // A long one isn't a deep one
+    try expectTaken(allocator, true, "", try std.mem.concat(allocator, u8, &.{ try repeated(allocator, "0 || ", 5000), "1" }));
+
+    // Each macro is the one before it, many times
+    var bomb: std.ArrayList(u8) = .empty;
+    try bomb.appendSlice(allocator, "#define A0 1\n");
+    for (1..8) |i| {
+        const term = try std.fmt.allocPrint(allocator, " + A{d}", .{i - 1});
+        try bomb.print(allocator, "#define A{d} 0{s}\n", .{ i, try repeated(allocator, term, 100) });
+    }
+    try expectTaken(allocator, false, bomb.items, "A7");
+    try expectTaken(allocator, true, bomb.items, "A1 == 100");
+    try expectTaken(allocator, false, "#define A A + A + A + A\n", "A");
+
+    // More lookups than their table's size allows
+    for ([_]struct { usize, bool }{ .{ 200, true }, .{ 20_000, false } }) |churn| {
+        const count, const expected = churn;
+        var defines: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ "define", "undef" }) |directive| {
+            for (0..count) |i| {
+                try defines.print(allocator, "#{s} a{d}\n", .{ directive, i });
+            }
+        }
+        try expectTaken(allocator, expected, defines.items, "!defined(a0)");
+    }
+
+    // The one quotient an i64 has no room for
+    try expectTaken(allocator, true, "", "(-9223372036854775807 - 1) / -1 != 0");
+    try expectTaken(allocator, true, "", "(-9223372036854775807 - 1) % -1 == 0");
+    try expectTaken(allocator, true, "", "-7 / -1 == 7 && 7 / 2 == 3 && 7 % 4 == 3 && 1 / 0 == 0");
+}
+
+test "WebApi: WebGL names each uniform once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    var vs: WebGLShader = .{ ._shader_type = 0x8B31, ._source = "uniform float b, a; uniform float a;" };
+    var fs: WebGLShader = .{ ._shader_type = 0x8B30, ._source = "uniform float ab; uniform float b;" };
+    const uniforms = try extractProgramUniforms(arena.allocator(), arena.allocator(), &.{ &vs, &fs });
+    try testing.expectEqual(3, uniforms.len);
+    for ([_][]const u8{ "a", "ab", "b" }, uniforms) |expected, name| {
+        try testing.expectEqual(expected, name);
+    }
 }
 
 test "WebApi: WebGL disabled" {
