@@ -1255,7 +1255,8 @@ fn hitWalk(self: *Document, comptime scrolled: bool, scrollers: ?[]const layout.
                     stacking = own;
                 }
             }
-            if (node.flatFirstChild(frame) == null) {
+            const skip_children = if (element.is(Element.Html.Select)) |sel| sel.isMenuList() else false;
+            if (node.flatFirstChild(frame) == null or skip_children) {
                 if (recording) {
                     style_manager.setHitBand(element, band);
                     above.band.add(band);

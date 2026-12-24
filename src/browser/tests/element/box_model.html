@@ -638,6 +638,16 @@
   const r = el.getBoundingClientRect();
   testing.expectEqual(12, r.width);
   testing.expectEqual(el, document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+
+  // A drop-down select takes hits itself, never its option children, while
+  // keeping option text visible to innerText
+  const sel = document.createElement('select');
+  sel.innerHTML = '<option>alpha</option><option>beta</option>';
+  document.body.appendChild(sel);
+  const sr = sel.getBoundingClientRect();
+  testing.expectEqual(sel, document.elementFromPoint(sr.left + 4, sr.top + 4));
+  testing.expectEqual('alpha\nbeta', sel.innerText);
+  sel.remove();
 }
 </script>
 

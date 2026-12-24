@@ -7602,7 +7602,7 @@ pub fn inMenuList(el: *Element) bool {
 }
 
 pub fn neverRendered(el: *Element) bool {
-    return el.getTag() == .noscript or inClosedDetails(el) or inMenuList(el);
+    return el.getTag() == .noscript or inClosedDetails(el);
 }
 
 /// Whether getComputedStyle reports none for an element neverRendered hides
