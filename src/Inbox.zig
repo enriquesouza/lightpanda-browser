@@ -140,6 +140,22 @@ pub fn popIfWait(
     interrupt: ?*const fn (*Message) bool,
     timeout_ms: u32,
 ) PopWaitResult {
+    const Wrap = struct {
+        fn call(ctx: ?*const anyopaque, msg: *Message) bool {
+            const f: *const fn (*Message) bool = @ptrCast(@alignCast(ctx.?));
+            return f(msg);
+        }
+    };
+    return self.popIfWaitCtx(predicate, if (interrupt) |f| @ptrCast(f) else null, if (interrupt != null) Wrap.call else null, timeout_ms);
+}
+
+pub fn popIfWaitCtx(
+    self: *Inbox,
+    predicate: *const fn (*Message) bool,
+    interrupt_ctx: ?*const anyopaque,
+    interrupt: ?*const fn (?*const anyopaque, *Message) bool,
+    timeout_ms: u32,
+) PopWaitResult {
     self.mutex.lockUncancelable(lp.io);
     defer self.mutex.unlock(lp.io);
 
@@ -158,7 +174,7 @@ pub fn popIfWait(
             var it2 = self.queue.first;
             while (it2) |node| : (it2 = node.next) {
                 const msg: *Message = @fieldParentPtr("node", node);
-                if (is_interrupt(msg)) {
+                if (is_interrupt(interrupt_ctx, msg)) {
                     return .interrupted;
                 }
             }

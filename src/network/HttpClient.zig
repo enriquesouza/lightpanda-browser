@@ -1797,6 +1797,20 @@ pub const DialogPollResult = enum { dispatched, interrupted, timeout };
 // libcurl transfers or delivering JS callbacks. Returns `.interrupted` without
 // consuming the message when a teardown command sits in the inbox.
 pub fn pollDialog(self: *Client, timeout_ms: u32) !DialogPollResult {
+    const Wrap = struct {
+        fn call(_: ?*const anyopaque, msg: *Inbox.Message) bool {
+            return isSyncWaitInterrupt(msg);
+        }
+    };
+    return self.pollDialogFor(timeout_ms, null, Wrap.call);
+}
+
+pub fn pollDialogFor(
+    self: *Client,
+    timeout_ms: u32,
+    interrupt_ctx: ?*const anyopaque,
+    interrupt_fn: *const fn (?*const anyopaque, *Inbox.Message) bool,
+) !DialogPollResult {
     if (self.isDisconnected()) {
         return error.ClientDisconnected;
     }
@@ -1806,18 +1820,18 @@ pub fn pollDialog(self: *Client, timeout_ms: u32) !DialogPollResult {
         // Looked at first, as this isn't a wait: a page that opens a dialog
         // after the other while a teardown is queued never waits, and the
         // watchdog has to see that it's stuck.
-        const queued = driver.inbox.popIfWait(allowDuringDialogWait, isSyncWaitInterrupt, 0);
+        const queued = driver.inbox.popIfWaitCtx(allowDuringDialogWait, interrupt_ctx, interrupt_fn, 0);
         if (queued != .timeout) {
             break :blk queued;
         }
         // Nor is it one once the browser is to close: a page that keeps
         // asking would hold that up forever.
         if (driver.inbox.contains(isBrowserClose)) {
-            break :blk driver.inbox.popIfWait(allowDuringDialogWait, isSyncWaitInterrupt, timeout_ms);
+            break :blk driver.inbox.popIfWaitCtx(allowDuringDialogWait, interrupt_ctx, interrupt_fn, timeout_ms);
         }
         const since = self.watchdogHeartbeat().enterPause();
         defer self.watchdogHeartbeat().exitPause(since);
-        break :blk driver.inbox.popIfWait(allowDuringDialogWait, isSyncWaitInterrupt, timeout_ms);
+        break :blk driver.inbox.popIfWaitCtx(allowDuringDialogWait, interrupt_ctx, interrupt_fn, timeout_ms);
     };
 
     switch (wait_result) {

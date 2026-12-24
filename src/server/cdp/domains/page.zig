@@ -1125,7 +1125,7 @@ pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.J
             break;
         }
         const slice_ms: u32 = @intCast(@min(@as(u64, DIALOG_POLL_SLICE_MS), deadline_ms - now));
-        const step = http_client.pollDialog(slice_ms) catch |err| switch (err) {
+        const step = http_client.pollDialogFor(slice_ms, target, isDialogTargetInterrupt) catch |err| switch (err) {
             error.ClientDisconnected => break,
         };
         if (step == .interrupted) {
@@ -1136,6 +1136,49 @@ pub fn javascriptDialogOpening(target: *CDP.Target, event: *const Notification.J
     if (active.handled) {
         event.response.* = active.response;
     }
+}
+
+/// Returns true only when `msg` tears down the connection, browser context, or
+/// the specific `target` holding this open dialog — closing an unrelated peer
+/// tab on the same CDP connection must NOT dismiss this tab's dialog.
+fn isDialogTargetInterrupt(ctx: ?*const anyopaque, msg: *@import("../../../Inbox.zig").Message) bool {
+    const target: *const CDP.Target = @ptrCast(@alignCast(ctx.?));
+    return switch (msg.payload) {
+        .close, .disconnect, .quit => true,
+        .ping, .link, .guest_gone => false,
+        .bidi, .bidi_http => false,
+        .cdp => |c| blk: {
+            if (c.link.guest) break :blk false;
+            const method = c.input.method;
+            if (std.mem.eql(u8, method, "Page.close")) {
+                if (c.input.sessionId) |sid| {
+                    const attached = target.bc.attached_sessions.get(sid) orelse break :blk false;
+                    break :blk attached.target == target;
+                }
+                break :blk target.bc.targets.items.len > 0 and target.bc.targets.items[0] == target;
+            }
+            if (std.mem.eql(u8, method, "Target.closeTarget")) {
+                const tid = target.target_id orelse break :blk false;
+                var buf: [4096]u8 = undefined;
+                var fba = std.heap.FixedBufferAllocator.init(&buf);
+                const parsed = std.json.parseFromSlice(struct {
+                    params: ?struct { targetId: ?[]const u8 = null } = null,
+                }, fba.allocator(), c.raw, .{ .ignore_unknown_fields = true }) catch break :blk true;
+                const req_tid = (parsed.value.params orelse break :blk false).targetId orelse break :blk false;
+                break :blk std.mem.eql(u8, req_tid, &tid);
+            }
+            if (std.mem.eql(u8, method, "Target.disposeBrowserContext")) {
+                var buf: [4096]u8 = undefined;
+                var fba = std.heap.FixedBufferAllocator.init(&buf);
+                const parsed = std.json.parseFromSlice(struct {
+                    params: ?struct { browserContextId: ?[]const u8 = null } = null,
+                }, fba.allocator(), c.raw, .{ .ignore_unknown_fields = true }) catch break :blk true;
+                const req_bc = (parsed.value.params orelse break :blk false).browserContextId orelse break :blk false;
+                break :blk std.mem.eql(u8, req_bc, target.bc.id);
+            }
+            break :blk false;
+        },
+    };
 }
 
 // https://chromedevtools.github.io/devtools-protocol/tot/Page/#method-setInterceptFileChooserDialog
@@ -4204,4 +4247,64 @@ fn expectDialogEvents(ctx: *testing.TestContext, frame_id: []const u8, message: 
     try testing.expectEqualSlices(u8, frame_id, params.get("frameId").?.string);
     try testing.expectEqual(result, params.get("result").?.bool);
     try testing.expectEqualSlices(u8, user_input, params.get("userInput").?.string);
+}
+
+test "cdp.page: closing another tab does not interrupt an open dialog on this tab" {
+    const Inbox = @import("../../../Inbox.zig");
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-DLG", .url = "hi.html", .target_id = "FID-0000000001".*, .session_id = "SID-TAB1" });
+    const tab1 = try testing.firstTarget(bc);
+
+    try ctx.processMessage(.{ .id = 1, .method = "Target.createTarget", .params = .{ .url = "about:blank" } });
+    const tab2 = bc.targets.items[1];
+    try ctx.processMessage(.{ .id = 2, .method = "Target.attachToTarget", .params = .{ .targetId = &tab2.target_id.? } });
+    const tab2_sid = tab2.session_id.?;
+
+    const arena = try ctx.cdp().browser.app.arena_factory.acquire("dialog interrupt test");
+    defer arena.release();
+
+    var link: std.meta.Child(@FieldType(Inbox.Message.Cdp, "link")) = undefined;
+    link.guest = false;
+
+    const close_tab2_raw = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":10,\"method\":\"Target.closeTarget\",\"params\":{{\"targetId\":\"{s}\"}}}}", .{&tab2.target_id.?});
+    var close_tab2 = Inbox.Message{
+        .arena = arena,
+        .payload = .{ .cdp = .{ .raw = close_tab2_raw, .input = .{ .method = "Target.closeTarget" }, .link = &link } },
+    };
+    try testing.expectEqual(false, isDialogTargetInterrupt(tab1, &close_tab2));
+
+    var page_close_tab2 = Inbox.Message{
+        .arena = arena,
+        .payload = .{ .cdp = .{ .raw = "{}", .input = .{ .method = "Page.close", .sessionId = tab2_sid }, .link = &link } },
+    };
+    try testing.expectEqual(false, isDialogTargetInterrupt(tab1, &page_close_tab2));
+
+    const close_tab1_raw = try std.fmt.allocPrint(arena.allocator(), "{{\"id\":11,\"method\":\"Target.closeTarget\",\"params\":{{\"targetId\":\"{s}\"}}}}", .{&tab1.target_id.?});
+    var close_tab1 = Inbox.Message{
+        .arena = arena,
+        .payload = .{ .cdp = .{ .raw = close_tab1_raw, .input = .{ .method = "Target.closeTarget" }, .link = &link } },
+    };
+    try testing.expectEqual(true, isDialogTargetInterrupt(tab1, &close_tab1));
+
+    var page_close_tab1 = Inbox.Message{
+        .arena = arena,
+        .payload = .{ .cdp = .{ .raw = "{}", .input = .{ .method = "Page.close", .sessionId = "SID-TAB1" }, .link = &link } },
+    };
+    try testing.expectEqual(true, isDialogTargetInterrupt(tab1, &page_close_tab1));
+
+    const dispose_other_raw = "{\"id\":12,\"method\":\"Target.disposeBrowserContext\",\"params\":{\"browserContextId\":\"BID-OTHER\"}}";
+    var dispose_other = Inbox.Message{
+        .arena = arena,
+        .payload = .{ .cdp = .{ .raw = dispose_other_raw, .input = .{ .method = "Target.disposeBrowserContext" }, .link = &link } },
+    };
+    try testing.expectEqual(false, isDialogTargetInterrupt(tab1, &dispose_other));
+
+    const dispose_same_raw = "{\"id\":13,\"method\":\"Target.disposeBrowserContext\",\"params\":{\"browserContextId\":\"BID-DLG\"}}";
+    var dispose_same = Inbox.Message{
+        .arena = arena,
+        .payload = .{ .cdp = .{ .raw = dispose_same_raw, .input = .{ .method = "Target.disposeBrowserContext" }, .link = &link } },
+    };
+    try testing.expectEqual(true, isDialogTargetInterrupt(tab1, &dispose_same));
 }
