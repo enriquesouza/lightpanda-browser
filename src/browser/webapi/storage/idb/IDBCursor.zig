@@ -73,6 +73,23 @@ _key_buf: std.ArrayList(u8) = .empty,
 _pk_buf: std.ArrayList(u8) = .empty,
 _val_buf: std.ArrayList(u8) = .empty,
 
+// Staged position for versionchange transactions (where seeks execute
+// synchronously in submit() to stay ordered with createIndex/put, but JS must
+// not observe the next record until the next success event is delivered).
+// Reuses dedicated staging buffers swapped in beforeDeliver() so upgrade scans
+// stay O(1) in arena memory instead of growing with the number of records.
+_pending_key_buf: std.ArrayList(u8) = .empty,
+_pending_pk_buf: std.ArrayList(u8) = .empty,
+_pending_val_buf: std.ArrayList(u8) = .empty,
+_pending: ?Staged = null,
+
+const Staged = union(enum) {
+    exhausted,
+    record: struct {
+        has_value: bool,
+    },
+};
+
 pub const Direction = enum {
     next,
     nextunique,
@@ -184,6 +201,35 @@ pub fn runIterate(self: *IDBCursor, seek: Seek, offset: u32) !void {
 
 // Called by IDBRequest.deliver right before a cursor's success handler runs.
 pub fn beforeDeliver(self: *IDBCursor) void {
+    if (self._pending) |pending| {
+        self._pending = null;
+        switch (pending) {
+            .exhausted => {
+                self.invalidateValue();
+                self._key = null;
+                self._primary_key = null;
+                self._value = null;
+                self._request.setNull();
+            },
+            .record => |rec| {
+                self.invalidateValue();
+                std.mem.swap(std.ArrayList(u8), &self._key_buf, &self._pending_key_buf);
+                self._key = self._key_buf.items;
+                if (self._index_id != null) {
+                    std.mem.swap(std.ArrayList(u8), &self._pk_buf, &self._pending_pk_buf);
+                    self._primary_key = self._pk_buf.items;
+                } else {
+                    self._primary_key = self._key;
+                }
+                if (rec.has_value) {
+                    std.mem.swap(std.ArrayList(u8), &self._val_buf, &self._pending_val_buf);
+                    self._value = self._val_buf.items;
+                } else {
+                    self._value = null;
+                }
+            },
+        }
+    }
     self._got_value = self._key != null;
 }
 
@@ -196,8 +242,12 @@ pub fn @"continue"(self: *IDBCursor, key_arg: ?js.Value, exec: *Execution) !void
         // Key conversion (DataError) must run before the got-value flag is
         // cleared, so a failing continue() leaves the cursor re-iterable.
         const encoded = try Key.encodeValue(self._txn._arena.allocator(), k);
+        // Key conversion may have executed user JS that moved/exhausted this
+        // cursor, aborted the transaction, or deleted the source.
+        try self.assertIterable();
+        const current_key = self._key orelse return error.InvalidStateError;
         // The target must move past the current key in the iteration direction.
-        const order = std.mem.order(u8, encoded, self._key.?);
+        const order = std.mem.order(u8, encoded, current_key);
         if (if (self._direction.reverse()) order != .lt else order != .gt) {
             return error.DataError;
         }
@@ -223,13 +273,16 @@ fn continuePrimaryKey(self: *IDBCursor, key_arg: js.Value, primary_key_arg: js.V
     // Key conversion (DataError) precedes clearing the got-value flag; see continue().
     const key = try Key.encodeValue(self._txn._arena.allocator(), key_arg);
     const primary_key = try Key.encodeValue(self._txn._arena.allocator(), primary_key_arg);
+    try self.assertIterable();
+    const current_key = self._key orelse return error.InvalidStateError;
+    const current_pk = self._primary_key orelse return error.InvalidStateError;
 
     // The (key, primaryKey) pair must move past the current position.
-    const ok = switch (std.mem.order(u8, key, self._key.?)) {
+    const ok = switch (std.mem.order(u8, key, current_key)) {
         .gt => !reverse,
         .lt => reverse,
         .eq => blk: {
-            const pk_order = std.mem.order(u8, primary_key, self._primary_key.?);
+            const pk_order = std.mem.order(u8, primary_key, current_pk);
             break :blk if (reverse) pk_order == .lt else pk_order == .gt;
         },
     };
@@ -267,9 +320,10 @@ pub fn update(self: *IDBCursor, value: js.Value, exec: *Execution) !*IDBRequest 
     const clone = try self._txn.holdClone(serialized);
     errdefer self._txn.releaseClone(clone);
 
-    // For an in-line store, the value's own key must match the record's key.
+    // For an in-line store, the cloned value's own key must match the record's key.
     if (self._store._key_path) |kp| {
-        const extracted = (try Key.extractKeyPath(exec.js.local.?, value, kp)) orelse return error.DataError;
+        const cloned = try js.Value.deserialize(exec.js.local.?, self._txn.cloneBytes(clone));
+        const extracted = (try Key.extractKeyPath(exec.js.local.?, cloned, kp)) orelse return error.DataError;
         const encoded = try Key.encodeValue(exec.call_arena, extracted);
         if (!std.mem.eql(u8, encoded, current_key)) {
             return error.DataError;
@@ -371,6 +425,23 @@ fn reiterate(self: *IDBCursor, seek: Seek, offset: u32, exec: *Execution) !void 
 }
 
 fn position(self: *IDBCursor, key: []const u8, primary_key: []const u8, value: ?[]const u8) !void {
+    if (self._txn.getMode() == .versionchange) {
+        const alloc = self._txn._arena.allocator();
+        self._pending_key_buf.clearRetainingCapacity();
+        try self._pending_key_buf.appendSlice(alloc, key);
+        if (self._index_id != null) {
+            self._pending_pk_buf.clearRetainingCapacity();
+            try self._pending_pk_buf.appendSlice(alloc, primary_key);
+        }
+        if (value) |v| {
+            self._pending_val_buf.clearRetainingCapacity();
+            try self._pending_val_buf.appendSlice(alloc, v);
+        }
+        self._pending = .{ .record = .{ .has_value = value != null } };
+        self._request.setValueGlobal(self._js);
+        return;
+    }
+
     const arena = self._txn._arena;
     self.invalidateValue();
 
@@ -393,6 +464,10 @@ fn position(self: *IDBCursor, key: []const u8, primary_key: []const u8, value: ?
 }
 
 fn exhaust(self: *IDBCursor) void {
+    if (self._txn.getMode() == .versionchange) {
+        self._pending = .exhausted;
+        return;
+    }
     self.invalidateValue();
     self._key = null;
     self._primary_key = null;
