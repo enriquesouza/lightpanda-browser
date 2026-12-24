@@ -410,6 +410,8 @@ pub fn htmlRunner(comptime path: []const u8, opts: HtmlRunnerOpts) !void {
             });
             defer dir.close(io);
 
+            // Those after it still run
+            var failure: ?struct { page: []const u8, err: anyerror } = null;
             var it = dir.iterateAssumeFirstIteration();
             while (try it.next(io)) |entry| {
                 if (entry.kind != .file) {
@@ -426,7 +428,17 @@ pub fn htmlRunner(comptime path: []const u8, opts: HtmlRunnerOpts) !void {
 
                 const full_path = try std.fs.path.joinZ(arena_allocator, &.{ root, entry.name });
                 try @import("root").subtest(entry.name);
-                try runWebApiTest(full_path, opts.timeout_ms);
+                runWebApiTest(full_path, opts.timeout_ms) catch |err| {
+                    std.debug.print("{s}: {s}\n", .{ full_path, @errorName(err) });
+                    if (failure == null) {
+                        failure = .{ .page = full_path, .err = err };
+                    }
+                };
+            }
+            if (failure) |first| {
+                // The report names the last subtest
+                try @import("root").subtest(first.page);
+                return first.err;
             }
         },
         else => |kind| {
