@@ -72,6 +72,9 @@ _nesting_level: u8 = 0,
 
 _in_animation_frame: bool = false,
 
+// The global's close() ran: what it schedules from there on never runs.
+_closed: bool = false,
+
 // A no-op WebGL context was created in this global (Window or WorkerGlobalScope).
 // Used to throttle self-rescheduling requestAnimationFrame loops.
 has_noop_webgl: bool = false,
@@ -125,6 +128,14 @@ pub fn schedule(
     delay_ms: u32,
     opts: ScheduleOpts,
 ) !u32 {
+    if (self._closed) {
+        cb.release();
+        for (opts.params) |param| {
+            param.release();
+        }
+        self._timer_id +%= 1;
+        return self._timer_id;
+    }
     if (self._callbacks.count() + self._raf_callbacks.count() >= MAX_CALLBACKS) {
         return error.TooManyTimeout;
     }
@@ -304,6 +315,12 @@ pub fn reset(self: *Timers) void {
     self._raf_throttled = null;
     self._raf_input_boost_until = 0;
     self._repeating = 0;
+}
+
+// A worker's close(), once its scheduler was reset.
+pub fn close(self: *Timers) void {
+    self.reset();
+    self._closed = true;
 }
 
 pub fn clear(self: *Timers, id: u32) void {
