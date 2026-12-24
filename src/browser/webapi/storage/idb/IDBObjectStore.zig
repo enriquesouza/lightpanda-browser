@@ -355,7 +355,11 @@ fn write(self: *IDBObjectStore, value: js.Value, key_or_undefined: ?js.Value, ki
     // arena to outlive this call.
     const prepared: PreparedKey = blk: {
         if (self._key_path) |kp| {
-            if (try Key.extractKeyPath(exec.js.local.?, value, kp)) |extracted| {
+            // W3C IndexedDB §4.2: extract and validate in-line keys against the
+            // structured clone, not the live input object (avoids double getter
+            // invocation and matches Chromium on prototype/non-cloned properties).
+            const cloned = try js.Value.deserialize(exec.js.local.?, txn.cloneBytes(clone));
+            if (try Key.extractKeyPath(exec.js.local.?, cloned, kp)) |extracted| {
                 break :blk .{ .explicit = .{
                     .encoded = try Key.encodeValue(txn._arena.allocator(), extracted),
                     .bump = if (self._auto_increment and extracted.isNumber()) try extracted.toF64() else null,
@@ -367,7 +371,7 @@ fn write(self: *IDBObjectStore, value: js.Value, key_or_undefined: ?js.Value, ki
             }
             // A compound or empty key path can't carry a generated key, so
             // auto_increment implies a non-empty single-property path here.
-            if (Key.canInjectKey(value, kp.string) == false) {
+            if (Key.canInjectKey(cloned, kp.string) == false) {
                 return error.DataError;
             }
             break :blk .generate_in_line;
