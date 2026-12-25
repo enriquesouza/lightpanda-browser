@@ -2228,3 +2228,197 @@
   testing.expectError('TypeError', () => document.queryCommandSupported());
 }
 </script>
+
+<script id="format_block">
+{
+  const host = $('#host');
+  testing.expectEqual(true, document.queryCommandSupported('formatBlock'));
+  testing.expectEqual(true, document.queryCommandSupported('formatblock'));
+
+  // Replace enclosing <p> with <h2> (optional angle brackets & case-insensitivity)
+  host.innerHTML = '<p>hello world</p>';
+  host.focus();
+  getSelection().collapse(host.firstChild.firstChild, 2);
+  testing.expectEqual(true, document.queryCommandEnabled('formatBlock'));
+  testing.expectEqual('p', document.queryCommandValue('formatBlock'));
+
+  const inputEvents = [];
+  const onInput = (e) => inputEvents.push([e.isTrusted, e.inputType]);
+  host.addEventListener('input', onInput);
+
+  testing.expectEqual(true, document.execCommand('formatBlock', false, '<H2>'));
+  testing.expectEqual('<h2>hello world</h2>', host.innerHTML);
+  testing.expectEqual('h2', document.queryCommandValue('formatBlock'));
+  testing.expectEqual(1, inputEvents.length);
+  testing.expectEqual(true, inputEvents[0][0]);
+  testing.expectEqual('', inputEvents[0][1]);
+
+  // Same-tag no-op returns true without mutating or firing an extra input event
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2>hello world</h2>', host.innerHTML);
+  testing.expectEqual(1, inputEvents.length);
+
+  // Multi-block selection formats every intersected block and preserves range
+  host.innerHTML = '<p>one</p><p>two</p><p>three</p>';
+  getSelection().setBaseAndExtent(host.children[0].firstChild, 1, host.children[2].firstChild, 2);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h3'));
+  testing.expectEqual('<h3>one</h3><h3>two</h3><h3>three</h3>', host.innerHTML);
+  testing.expectEqual(false, getSelection().isCollapsed);
+  testing.expectEqual(host.children[0].firstChild, getSelection().anchorNode);
+  testing.expectEqual(1, getSelection().anchorOffset);
+  testing.expectEqual(host.children[2].firstChild, getSelection().focusNode);
+  testing.expectEqual(2, getSelection().focusOffset);
+
+  // Multi-block + bare inline run with backward selection preserves backward direction
+  host.innerHTML = '<p>first</p>bare <b>mid</b><p>last</p>';
+  getSelection().setBaseAndExtent(host.lastChild.firstChild, 2, host.firstChild.firstChild, 1);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2>first</h2><h2>bare <b>mid</b></h2><h2>last</h2>', host.innerHTML);
+  testing.expectEqual(host.lastChild.firstChild, getSelection().anchorNode);
+  testing.expectEqual(2, getSelection().anchorOffset);
+  testing.expectEqual(host.firstChild.firstChild, getSelection().focusNode);
+  testing.expectEqual(1, getSelection().focusOffset);
+
+  // Collapsed caret inside <ul><li> wraps inline run inside <li> without inserting empty block before <ul>
+  host.innerHTML = '<ul><li>hello</li></ul>';
+  const liText = host.querySelector('li').firstChild;
+  getSelection().collapse(liText, 2);
+  testing.expectEqual('', document.queryCommandValue('formatBlock'));
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<ul><li><h2>hello</h2></li></ul>', host.innerHTML);
+  testing.expectEqual(liText, getSelection().anchorNode);
+  testing.expectEqual(2, getSelection().anchorOffset);
+
+  // Collapsed caret inside <td> and <fieldset> wraps inline run inside container
+  host.innerHTML = '<table><tr><td>cell</td></tr></table>';
+  const tdText = host.querySelector('td').firstChild;
+  getSelection().collapse(tdText, 1);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<table><tbody><tr><td><h2>cell</h2></td></tr></tbody></table>', host.innerHTML);
+  testing.expectEqual(tdText, getSelection().anchorNode);
+  testing.expectEqual(1, getSelection().anchorOffset);
+
+  host.innerHTML = '<fieldset>field</fieldset>';
+  const fsText = host.querySelector('fieldset').firstChild;
+  getSelection().collapse(fsText, 2);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<fieldset><h2>field</h2></fieldset>', host.innerHTML);
+  testing.expectEqual(fsText, getSelection().anchorNode);
+
+  // Host-container range (host, 0)..(host, 1) over <p>a</p> formats the <p>
+  host.innerHTML = '<p>a</p>';
+  getSelection().setBaseAndExtent(host, 0, host, 1);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2>a</h2>', host.innerHTML);
+
+  // Caret after a<p>b</p> at (host, 2) formats <p>b</p> rather than inserting empty block
+  host.innerHTML = 'a<p>b</p>';
+  getSelection().collapse(host, 2);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('a<h2>b</h2>', host.innerHTML);
+
+  // Wrap contiguous bare inline/text nodes under host without touching sibling blocks
+  host.innerHTML = 'bare <b>inline</b><p>keep</p>';
+  getSelection().collapse(host.firstChild, 2);
+  testing.expectEqual('', document.queryCommandValue('formatBlock'));
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'blockquote'));
+  testing.expectEqual('<blockquote>bare <b>inline</b></blockquote><p>keep</p>', host.innerHTML);
+  testing.expectEqual('blockquote', document.queryCommandValue('formatBlock'));
+
+  // Host-container offset remapping when wrapping bare inline run
+  host.innerHTML = 'bare <b>inline</b><p>keep</p>';
+  getSelection().setBaseAndExtent(host, 0, host, 2);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2>bare <b>inline</b></h2><p>keep</p>', host.innerHTML);
+  testing.expectEqual(host.firstChild, getSelection().anchorNode);
+  testing.expectEqual(0, getSelection().anchorOffset);
+  testing.expectEqual(2, getSelection().focusOffset);
+
+  // Empty host creates target block and places caret inside; formatting empty block replaces in place
+  host.innerHTML = '';
+  getSelection().collapse(host, 0);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2></h2>', host.innerHTML);
+  testing.expectEqual(host.firstChild, getSelection().anchorNode);
+  testing.expectEqual(0, getSelection().anchorOffset);
+  const countAfterEmptyH2 = inputEvents.length;
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2></h2>', host.innerHTML);
+  testing.expectEqual(countAfterEmptyH2, inputEvents.length);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h3'));
+  testing.expectEqual('<h3></h3>', host.innerHTML);
+  testing.expectEqual(host.firstChild, getSelection().anchorNode);
+  testing.expectEqual(0, getSelection().anchorOffset);
+
+  // Nested <ul><li> inside <div> must NOT destroy outer <div> (stop at block-separator barrier)
+  host.innerHTML = '<div><ul><li>hello</li></ul></div>';
+  const nestedLiText = host.querySelector('li').firstChild;
+  getSelection().collapse(nestedLiText, 2);
+  testing.expectEqual('', document.queryCommandValue('formatBlock'));
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<div><ul><li><h2>hello</h2></li></ul></div>', host.innerHTML);
+
+  // Nested container blocks <div><p>a</p></div><p>b</p> format leaf blocks only (no nested headings)
+  host.innerHTML = '<div><p>a</p></div><p>b</p>';
+  getSelection().setBaseAndExtent(host, 0, host, 2);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h1'));
+  testing.expectEqual('<div><h1>a</h1></div><h1>b</h1>', host.innerHTML);
+
+  // contenteditable="false" island inside selection is left untouched and stays non-editable
+  host.innerHTML = '<p>a</p><div contenteditable="false"><p>locked</p></div><p>b</p>';
+  getSelection().setBaseAndExtent(host.children[0].firstChild, 0, host.children[2].firstChild, 1);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2>a</h2><div contenteditable="false"><p>locked</p></div><h2>b</h2>', host.innerHTML);
+
+  // Non-collapsed range starting at (el, childCount) advances to following block without corrupting start el
+  host.innerHTML = '<p>a</p><p>b</p>';
+  getSelection().setBaseAndExtent(host.children[0], 1, host.children[1].firstChild, 1);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<p>a</p><h2>b</h2>', host.innerHTML);
+  testing.expectEqual(false, getSelection().isCollapsed);
+
+  // queryCommandValue skips empty non-formattable start element in non-collapsed range
+  host.innerHTML = '<span></span><p>hello</p>';
+  getSelection().setBaseAndExtent(host.children[0], 0, host.children[1].firstChild, 5);
+  testing.expectEqual('p', document.queryCommandValue('formatBlock'));
+
+  // Non-collapsed end=(element, 0) formats intermediate blocks without crossing into end element
+  host.innerHTML = '<p>a</p><p>b</p><p>c</p>';
+  getSelection().setBaseAndExtent(host.children[0].firstChild, 0, host.children[2], 0);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2>a</h2><h2>b</h2><p>c</p>', host.innerHTML);
+
+  // Empty-interior range (host, 0)..(span, 0) must NOT over-collect span's descendants
+  host.innerHTML = '<span>a<p>b</p></span>';
+  getSelection().setBaseAndExtent(host, 0, host.firstChild, 0);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<span>a<p>b</p></span>', host.innerHTML);
+
+  // Caret at (ul, 0) must NOT insert invalid heading directly inside <ul>
+  host.innerHTML = '<ul><li>x</li></ul>';
+  getSelection().collapse(host.firstChild, 0);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<ul><li>x</li></ul>', host.innerHTML);
+
+  // Empty-target caret at (host, 0) before <ul> inserts at offset 0 rather than appending at end
+  host.innerHTML = '<ul><li>x</li></ul><p>y</p>';
+  getSelection().collapse(host, 0);
+  testing.expectEqual(true, document.execCommand('formatBlock', false, 'h2'));
+  testing.expectEqual('<h2></h2><ul><li>x</li></ul><p>y</p>', host.innerHTML);
+
+  // Sectioning & dl tags match Chrome 1260 queryCommandValue('formatBlock')
+  host.innerHTML = '<section>sec</section>';
+  getSelection().collapse(host.firstChild.firstChild, 1);
+  testing.expectEqual('section', document.queryCommandValue('formatBlock'));
+
+  // Invalid / non-block tags return false without mutating DOM
+  const countBeforeInvalid = inputEvents.length;
+  testing.expectEqual(false, document.execCommand('formatBlock', false, 'span'));
+  testing.expectEqual(false, document.execCommand('formatBlock', false, ''));
+  testing.expectEqual('<section>sec</section>', host.innerHTML);
+  testing.expectEqual(countBeforeInvalid, inputEvents.length);
+
+  host.removeEventListener('input', onInput);
+  getSelection().removeAllRanges();
+}
+</script>
