@@ -1857,12 +1857,22 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
     const fragment = try Node.DocumentFragment.init(self, frame);
     const fragment_node = fragment.asNode();
 
+    const arena = try frame.getArena("Document.write");
+    defer arena.release();
+
     const previous_parse_mode = frame._parse_mode;
     frame._parse_mode = .document_write;
     defer frame._parse_mode = previous_parse_mode;
 
-    const arena = try frame.getArena("Document.write");
-    defer arena.release();
+    var dw_scripts: Frame.DocumentWriteScripts = .{ .allocator = arena.allocator() };
+    const previous_dw_scripts = frame._document_write_scripts;
+    frame._document_write_scripts = &dw_scripts;
+    defer {
+        frame._document_write_scripts = previous_dw_scripts;
+        for (dw_scripts.list.items) |s| {
+            s._document_write_inserted = false;
+        }
+    }
 
     var parser = Parser.init(arena.allocator(), fragment_node, frame, .{ .allow_declarative_shadow = true });
     parser.parseFragment(html);
