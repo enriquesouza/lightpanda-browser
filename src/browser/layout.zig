@@ -93,12 +93,13 @@ pub fn boxWidth(self: *Element, owner: *Frame) f64 {
     return width;
 }
 
-// The padding on an axis's two sides together, and the box a declared size
-// is. Borders aren't modelled, so the padding is all there is between a
-// content box and its border box. Every size here is a border box's: the
-// content sits inside it at contentStart.
+// The padding and author borders on an axis's two sides together, and the
+// box a declared size is. Every size here is a border box's: the content sits
+// inside it at contentStart.
 const Edges = struct {
+    // padding + border (content box to border box delta)
     padding: f64,
+    border: f64 = 0,
     border_box: bool,
 
     // A percentage is of the containing block's width. A box's contribution
@@ -113,7 +114,9 @@ const Edges = struct {
             }
             padding = edges.padding.of(containingBlockWidth(el, owner));
         }
-        return .{ .padding = @max(0, padding), .border_box = edges.border_box };
+        const pad = @max(0, padding);
+        const border = @max(0, edges.border);
+        return .{ .padding = pad + border, .border = border, .border_box = edges.border_box };
     }
 
     // A declared size, as the border box's: one narrower than its padding
@@ -161,16 +164,15 @@ pub fn queryHeight(self: *Element, owner: *Frame) f64 {
 pub fn contentStart(self: *Element, comptime axis: Element.Axis, owner: *Frame) f64 {
     const style_manager = &owner._style_manager;
     const padding = style_manager.paddingStart(self, axis);
-    if (padding.fraction == 0 and padding.px == 0) {
+    const border = if (style_manager.mayBorder(self)) style_manager.borderStart(self, axis) else 0;
+    if (padding.fraction == 0 and padding.px == 0 and border == 0) {
         return 0;
     }
     if (style_manager.boxElement(self) != self) {
         return 0;
     }
-    if (padding.fraction == 0) {
-        return padding.px;
-    }
-    return @max(0, padding.of(containingBlockWidth(self, owner)));
+    const pad = if (padding.fraction == 0) padding.px else @max(0, padding.of(containingBlockWidth(self, owner)));
+    return pad + border;
 }
 
 /// The box's margin on one side: its left one moves it from where the flow
@@ -1363,8 +1365,8 @@ pub fn containingBlockWidth(self: *Element, owner: *Frame) f64 {
         return @floatFromInt(owner.page.getViewport().width);
     };
     if (style_manager.position(self) == .absolute) {
-        // Its padding box, which without borders is the whole box
-        return boxWidth(parent, owner);
+        // Its padding box
+        return containingSize(parent, .horizontal, owner);
     }
     return innerWidth(parent, owner);
 }
@@ -1877,15 +1879,17 @@ pub fn scrollSize(self: *Element, comptime axis: Element.Axis, owner: *Frame) f6
             return oracle.check("scrollSize", self, scrollSize, .{ self, axis, owner });
         }
     }
-    const padding = Edges.of(self, axis, true, owner).padding;
+    const edges = Edges.of(self, axis, true, owner);
+    const pad_only = @max(0, edges.padding - edges.border);
+    const border_start = if (edges.border > 0) owner._style_manager.borderStart(self, axis) else 0;
     const reach = positionedReach(self, owner);
     return switch (axis) {
-        .width => @max(boxWidth(self, owner), contentWidth(self, .scrollable, owner) + padding, reach.x),
+        .width => @max(@max(0, boxWidth(self, owner) - edges.border), contentWidth(self, .scrollable, owner) + pad_only, @max(0, reach.x - border_start)),
         .height => blk: {
             // A list box scrolls through its options, whatever its rows
             const select = self.is(Element.Html.Select);
             const content = if (select != null and select.?.isMenuList() == false) childrenHeight(self, owner) else contentHeight(self, owner);
-            break :blk @max(boxHeight(self, owner), content + padding, reach.y);
+            break :blk @max(@max(0, boxHeight(self, owner) - edges.border), content + pad_only, @max(0, reach.y - border_start));
         },
     };
 }
@@ -2233,6 +2237,12 @@ pub const Anchor = struct {
             }
         }
 
+        if (base) |b| {
+            if (style_manager.mayBorder(b)) {
+                const edge_axis: Element.Axis = if (axis == .horizontal) .width else .height;
+                offset += style_manager.borderStart(b, edge_axis);
+            }
+        }
         if (position == .fixed) {
             // against the viewport, wherever it's scrolled to
             const window = owner.window;
@@ -2319,6 +2329,12 @@ pub fn placedInsets(el: *Element, comptime axis: Axis, owner: *Frame) [2]f64 {
         .vertical => boxTop(el, owner) - translateShift(el, .vertical, owner) - if (base) |b| boxTop(b, owner) else 0,
         .horizontal => el.horizontalPositionIn(base, owner) - translateShift(el, .horizontal, owner),
     };
+    if (base) |b| {
+        if (style_manager.mayBorder(b)) {
+            const edge_axis: Element.Axis = if (axis == .horizontal) .width else .height;
+            start -= style_manager.borderStart(b, edge_axis);
+        }
+    }
     if (style_manager.position(el) == .fixed) {
         // the viewport, wherever it's scrolled to
         const window = owner.window;
@@ -2346,10 +2362,12 @@ fn resolveInset(length: StyleManager.BoxLength, base: ?*Element, comptime axis: 
     };
 }
 
-// The containing block's size on the axis; the viewport's for null
+// The containing block's padding-box size on the axis; the viewport's for null
 fn containingSize(base: ?*Element, comptime axis: Axis, owner: *Frame) f64 {
     if (base) |b| {
-        return boxSize(b, axis, owner);
+        const edge_axis: Element.Axis = if (axis == .horizontal) .width else .height;
+        const border = if (owner._style_manager.mayBorder(b)) owner._style_manager.boxEdges(b, edge_axis).border else 0;
+        return @max(0, boxSize(b, axis, owner) - border);
     }
     const viewport = owner.page.getViewport();
     return @floatFromInt(if (axis == .vertical) viewport.height else viewport.width);
@@ -3122,7 +3140,7 @@ fn percentHeight(self: *Element, percent: StyleManager.Percent, owner: *Frame) ?
     };
     const space = if (style_manager.isOutOfFlow(self)) blk: {
         if (definiteFor(self, base, .percent, owner) == false) return null;
-        break :blk boxHeight(base, owner);
+        break :blk containingSize(base, .vertical, owner);
     } else definiteInnerHeight(self, base, .percent, owner) orelse return null;
     return @max(0, percent.of(space));
 }

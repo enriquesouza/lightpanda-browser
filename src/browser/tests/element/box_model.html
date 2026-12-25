@@ -641,3 +641,176 @@
   testing.expectEqual(el, document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
 }
 </script>
+
+<style>
+  .bordered-sheet { width: 100px; height: 40px; padding: 4px 8px; border: 2px solid #000; box-sizing: border-box; }
+</style>
+
+<script id="authorBorderEdges">
+{
+  // Author CSS border widths in content-box
+  const cb = document.createElement('div');
+  cb.style.cssText = 'width: 100px; height: 40px; border: 2px solid #000';
+  document.body.appendChild(cb);
+  testing.expectEqual(104, cb.getBoundingClientRect().width);
+  testing.expectEqual(44, cb.getBoundingClientRect().height);
+  testing.expectEqual(2, cb.clientLeft);
+  testing.expectEqual(2, cb.clientTop);
+  testing.expectEqual(100, cb.clientWidth);
+  testing.expectEqual(40, cb.clientHeight);
+  cb.remove();
+
+  // Author CSS border widths + padding in border-box
+  const bb = document.createElement('div');
+  bb.style.cssText = 'width: 100px; height: 40px; padding: 5px; border: 3px solid #000; box-sizing: border-box';
+  bb.innerHTML = '<div id="bb-child" style="height: 10px"></div>';
+  document.body.appendChild(bb);
+  const bbRect = bb.getBoundingClientRect();
+  const bbChild = $('#bb-child').getBoundingClientRect();
+  testing.expectEqual(100, bbRect.width);
+  testing.expectEqual(40, bbRect.height);
+  testing.expectEqual(3, bb.clientLeft);
+  testing.expectEqual(3, bb.clientTop);
+  testing.expectEqual(94, bb.clientWidth);
+  testing.expectEqual(34, bb.clientHeight);
+  testing.expectEqual(8, bbChild.left - bbRect.left);
+  testing.expectEqual(8, bbChild.top - bbRect.top);
+  testing.expectEqual(84, bbChild.width);
+  bb.remove();
+
+  // Stylesheet border rules apply identically to inline style borders
+  const sh = document.createElement('div');
+  sh.className = 'bordered-sheet';
+  sh.innerHTML = '<div id="sh-child" style="height: 10px"></div>';
+  document.body.appendChild(sh);
+  const shRect = sh.getBoundingClientRect();
+  const shChild = $('#sh-child').getBoundingClientRect();
+  testing.expectEqual(100, shRect.width);
+  testing.expectEqual(2, sh.clientLeft);
+  testing.expectEqual(96, sh.clientWidth);
+  testing.expectEqual(10, shChild.left - shRect.left);
+  testing.expectEqual(80, shChild.width);
+  sh.remove();
+
+  // border-width without border-style contributes 0
+  const ns = document.createElement('div');
+  ns.style.cssText = 'width: 100px; border-width: 5px';
+  document.body.appendChild(ns);
+  testing.expectEqual(100, ns.getBoundingClientRect().width);
+  testing.expectEqual(0, ns.clientLeft);
+  ns.remove();
+
+  // border: 0; border-style: solid must produce 0px (not phantom medium 3px)
+  const b0 = document.createElement('div');
+  b0.style.cssText = 'width: 100px; border: 0; border-style: solid';
+  document.body.appendChild(b0);
+  testing.expectEqual(0, b0.clientLeft);
+  testing.expectEqual(100, b0.getBoundingClientRect().width);
+  b0.remove();
+
+  // Keywords (thin/medium/thick), hidden, calc(), and 2/3-value shorthands
+  const kw = document.createElement('div');
+  kw.style.cssText = 'width: 100px; border-style: solid dashed dotted hidden; border-width: thin medium thick calc(2px + 4px)';
+  document.body.appendChild(kw);
+  testing.expectEqual(1, kw.clientTop);
+  testing.expectEqual(0, kw.clientLeft); // hidden => 0
+  testing.expectEqual(103, kw.getBoundingClientRect().width); // 100 + 3 (right) + 0 (left)
+  testing.expectEqual(6, kw.getBoundingClientRect().height); // 0 + 1 (top) + 5 (bottom)
+  kw.remove();
+
+  const cw = document.createElement('div');
+  cw.style.cssText = 'width: 100px; border: calc(2px + 1px) solid #000';
+  document.body.appendChild(cw);
+  testing.expectEqual(3, cw.clientLeft);
+  testing.expectEqual(106, cw.getBoundingClientRect().width);
+  cw.remove();
+
+  // Later border-style: none overrides earlier border-top: 4px solid;
+  // invalid border shorthands do NOT wipe earlier valid borders
+  const ovStyle = document.createElement('div');
+  ovStyle.style.cssText = 'width: 100px; border-top: 4px solid #000; border-style: none';
+  document.body.appendChild(ovStyle);
+  testing.expectEqual(0, ovStyle.clientTop);
+  ovStyle.remove();
+
+  const invSh = document.createElement('div');
+  invSh.style.cssText = 'width: 100px; border-top: 4px solid #000; border: foo; border: 1px 2px 3px 4px';
+  document.body.appendChild(invSh);
+  testing.expectEqual(4, invSh.clientTop);
+  invSh.remove();
+
+  // Asymmetric borders + offsetLeft/offsetTop + absolute positioning + scrollWidth/scrollHeight
+  const cbAsym = document.createElement('div');
+  cbAsym.style.cssText = 'position: relative; width: 100px; height: 80px; padding: 10px; border-top: 2px solid #000; border-right: 4px solid #000; border-bottom: 6px solid #000; border-left: 8px solid #000; box-sizing: content-box';
+  cbAsym.innerHTML =
+    '<div id="ab-flow" style="width: 20px; height: 20px"></div>' +
+    '<div id="ab-abs0" style="position: absolute; left: 0; top: 0; width: 20px; height: 20px"></div>' +
+    '<div id="ab-absR" style="position: absolute; right: 0; bottom: 0; width: 20px; height: 20px"></div>' +
+    '<div id="ab-absP" style="position: absolute; left: 50%; top: 50%; width: 20px; height: 20px"></div>' +
+    '<div id="ab-absFull" style="position: absolute; left: 0; top: 0; width: 100%; height: 100%"></div>';
+  document.body.appendChild(cbAsym);
+  const cbr = cbAsym.getBoundingClientRect();
+  const abFlow = $('#ab-flow');
+  const abAbs0 = $('#ab-abs0');
+  const abAbsR = $('#ab-absR');
+  const abAbsP = $('#ab-absP');
+  const abAbsFull = $('#ab-absFull');
+  testing.expectEqual(132, cbr.width);
+  testing.expectEqual(108, cbr.height);
+  testing.expectEqual(8, cbAsym.clientLeft);
+  testing.expectEqual(2, cbAsym.clientTop);
+  testing.expectEqual(120, cbAsym.clientWidth);
+  testing.expectEqual(100, cbAsym.clientHeight);
+  testing.expectEqual(120, cbAsym.scrollWidth);
+  testing.expectEqual(100, cbAsym.scrollHeight);
+  testing.expectEqual(120, abAbsFull.getBoundingClientRect().width);
+  testing.expectEqual(100, abAbsFull.getBoundingClientRect().height);
+  testing.expectEqual(18, abFlow.getBoundingClientRect().left - cbr.left);
+  testing.expectEqual(12, abFlow.getBoundingClientRect().top - cbr.top);
+  testing.expectEqual(10, abFlow.offsetLeft);
+  testing.expectEqual(10, abFlow.offsetTop);
+  testing.expectEqual(8, abAbs0.getBoundingClientRect().left - cbr.left);
+  testing.expectEqual(2, abAbs0.getBoundingClientRect().top - cbr.top);
+  testing.expectEqual(0, abAbs0.offsetLeft);
+  testing.expectEqual(0, abAbs0.offsetTop);
+  testing.expectEqual(108, abAbsR.getBoundingClientRect().left - cbr.left);
+  testing.expectEqual(82, abAbsR.getBoundingClientRect().top - cbr.top);
+  testing.expectEqual(100, abAbsR.offsetLeft);
+  testing.expectEqual(80, abAbsR.offsetTop);
+  testing.expectEqual(68, abAbsP.getBoundingClientRect().left - cbr.left);
+  testing.expectEqual(52, abAbsP.getBoundingClientRect().top - cbr.top);
+  testing.expectEqual(60, abAbsP.offsetLeft);
+  testing.expectEqual(50, abAbsP.offsetTop);
+  cbAsym.remove();
+
+  // scrollWidth / scrollHeight with overflowing position:absolute child inside bordered box
+  const ovAbs = document.createElement('div');
+  ovAbs.style.cssText = 'position: relative; width: 100px; height: 60px; padding: 5px; border: 10px solid #000; box-sizing: content-box';
+  ovAbs.innerHTML = '<div style="position: absolute; left: 50px; top: 30px; width: 200px; height: 150px"></div>';
+  document.body.appendChild(ovAbs);
+  testing.expectEqual(110, ovAbs.clientWidth);
+  testing.expectEqual(70, ovAbs.clientHeight);
+  testing.expectEqual(250, ovAbs.scrollWidth);
+  testing.expectEqual(180, ovAbs.scrollHeight);
+  ovAbs.remove();
+
+  // scrollWidth / scrollHeight with overflowing flow child inside bordered box
+  const ovFlow = document.createElement('div');
+  ovFlow.style.cssText = 'width: 100px; height: 60px; border: 10px solid #000; box-sizing: content-box';
+  ovFlow.innerHTML = '<div style="width: 200px; height: 150px"></div>';
+  document.body.appendChild(ovFlow);
+  testing.expectEqual(100, ovFlow.clientWidth);
+  testing.expectEqual(60, ovFlow.clientHeight);
+  testing.expectEqual(200, ovFlow.scrollWidth);
+  testing.expectEqual(150, ovFlow.scrollHeight);
+  ovFlow.remove();
+
+  // border-*-width / border-*-style inherit
+  const inhParent = document.createElement('div');
+  inhParent.style.cssText = 'border-left: 6px solid #000';
+  inhParent.innerHTML = '<div id="inh-child" style="width: 50px; border-left: 2px solid #000; border-left-width: inherit; border-left-style: inherit"></div>';
+  document.body.appendChild(inhParent);
+  testing.expectEqual(6, $('#inh-child').clientLeft);
+  inhParent.remove();
+}
+</script>
