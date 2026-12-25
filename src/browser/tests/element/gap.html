@@ -293,3 +293,117 @@
   row.remove();
 }
 </script>
+
+<script id="zeroWidthFlexGapAndInlineWrap">
+{
+  // A zero-width flex item still contributes a gap before the next item
+  const row = document.createElement('div');
+  row.style.cssText = 'display: inline-flex; gap: 10px';
+  row.innerHTML = '<span style="width: 0; height: 10px"></span><span style="width: 50px; height: 10px"></span>';
+  document.body.appendChild(row);
+  testing.expectEqual(60, row.getBoundingClientRect().width);
+  row.remove();
+
+  // Wrapping inline-flex boxes inside a block container: scrollWidth does not
+  // exceed the container and subsequent boxes wrap onto new lines (3-item resumption).
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'width: 200px';
+  wrap.innerHTML =
+    '<span id="iw1" style="display:inline-flex;width:120px;height:20px"></span>' +
+    '<span id="iw2" style="display:inline-flex;width:120px;height:20px"></span>' +
+    '<span id="iw3" style="display:inline-flex;width:120px;height:20px"></span>';
+  document.body.appendChild(wrap);
+  const wRect = wrap.getBoundingClientRect();
+  const r1 = $('#iw1').getBoundingClientRect();
+  const r2 = $('#iw2').getBoundingClientRect();
+  const r3 = $('#iw3').getBoundingClientRect();
+  testing.expectEqual(200, wrap.scrollWidth);
+  testing.expectTrue(wrap.scrollWidth <= wrap.clientWidth);
+  testing.expectEqual(wRect.left, r1.left);
+  testing.expectEqual(wRect.left, r2.left);
+  testing.expectEqual(wRect.left, r3.left);
+  testing.expectEqual(20, r2.top - r1.top);
+  testing.expectEqual(20, r3.top - r2.top);
+  testing.expectEqual(60, wRect.height);
+  wrap.remove();
+
+  // Preceding text + atomic inline must wrap consistently in both LineCursor (x) and Flow (y)
+  const mixed = document.createElement('div');
+  mixed.style.cssText = 'width: 200px; font-size: 16px';
+  mixed.innerHTML = 'hello world hello world <span id="mib" style="display:inline-block;width:120px;height:20px"></span>';
+  document.body.appendChild(mixed);
+  const mRect = mixed.getBoundingClientRect();
+  const ibRect = $('#mib').getBoundingClientRect();
+  testing.expectEqual(mRect.left, ibRect.left);
+  testing.expectTrue(ibRect.top > mRect.top);
+  testing.expectTrue(mRect.height > 20);
+  testing.expectTrue(mixed.scrollWidth <= mixed.clientWidth);
+  mixed.remove();
+
+  // Preceding plain inline <span> + atomic inline also wraps consistently
+  const plainMix = document.createElement('div');
+  plainMix.style.cssText = 'width: 200px; font-size: 16px';
+  plainMix.innerHTML = '<span>hello world hello world</span> <span id="pib" style="display:inline-block;width:120px;height:20px"></span>';
+  document.body.appendChild(plainMix);
+  const pmRect = plainMix.getBoundingClientRect();
+  const pibRect = $('#pib').getBoundingClientRect();
+  testing.expectEqual(pmRect.left, pibRect.left);
+  testing.expectTrue(pibRect.top > pmRect.top);
+  plainMix.remove();
+
+  // white-space: nowrap must NOT wrap atomic inlines
+  const nowrap = document.createElement('div');
+  nowrap.style.cssText = 'width: 200px; white-space: nowrap';
+  nowrap.innerHTML =
+    '<span id="nw1" style="display:inline-block;width:120px;height:20px"></span>' +
+    '<span id="nw2" style="display:inline-block;width:120px;height:20px"></span>';
+  document.body.appendChild(nowrap);
+  const nw1 = $('#nw1').getBoundingClientRect();
+  const nw2 = $('#nw2').getBoundingClientRect();
+  testing.expectEqual(nw1.top, nw2.top);
+  testing.expectEqual(120, nw2.left - nw1.left);
+  testing.expectEqual(240, nowrap.scrollWidth);
+  nowrap.remove();
+
+  // Exact fit (100+100 in 200) does NOT wrap; adding horizontal margin pushes past 200 and DOES wrap
+  const exact = document.createElement('div');
+  exact.style.cssText = 'width: 200px';
+  exact.innerHTML =
+    '<span id="ex1" style="display:inline-block;width:100px;height:20px"></span>' +
+    '<span id="ex2" style="display:inline-block;width:100px;height:20px"></span>';
+  document.body.appendChild(exact);
+  testing.expectEqual($('#ex1').getBoundingClientRect().top, $('#ex2').getBoundingClientRect().top);
+  testing.expectEqual(100, $('#ex2').getBoundingClientRect().left - $('#ex1').getBoundingClientRect().left);
+  $('#ex2').style.marginLeft = '4px';
+  testing.expectEqual(20, $('#ex2').getBoundingClientRect().top - $('#ex1').getBoundingClientRect().top);
+  testing.expectEqual(exact.getBoundingClientRect().left + 4, $('#ex2').getBoundingClientRect().left);
+  exact.remove();
+
+  // Wrapping flex row scrollWidth uses per-item width rather than summed single-line width
+  const flexWrap = document.createElement('div');
+  flexWrap.style.cssText = 'display: flex; flex-wrap: wrap; width: 200px';
+  flexWrap.innerHTML =
+    '<div style="width:120px;height:20px"></div>' +
+    '<div style="width:120px;height:20px"></div>';
+  document.body.appendChild(flexWrap);
+  testing.expectEqual(200, flexWrap.scrollWidth);
+  flexWrap.remove();
+
+  // Atomic inlines inside a display:contents wrapper wrap consistently in both Flow and LineCursor
+  const dcWrap = document.createElement('div');
+  dcWrap.style.cssText = 'width: 200px';
+  dcWrap.innerHTML =
+    '<div style="display: contents">' +
+    '<span id="dc1" style="display:inline-block;width:120px;height:20px"></span>' +
+    '<span id="dc2" style="display:inline-block;width:120px;height:20px"></span>' +
+    '</div>';
+  document.body.appendChild(dcWrap);
+  const dcBox = dcWrap.getBoundingClientRect();
+  const dc1 = $('#dc1').getBoundingClientRect();
+  const dc2 = $('#dc2').getBoundingClientRect();
+  testing.expectEqual(dcBox.left, dc1.left);
+  testing.expectEqual(dcBox.left, dc2.left);
+  testing.expectEqual(dc1.top + 20, dc2.top);
+  dcWrap.remove();
+}
+</script>

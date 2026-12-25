@@ -1550,10 +1550,16 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
     // A wrapping grid's columns aren't counted: its items are summed as one
     // line, already more than it takes
     const gap = if (child_flow == .row) style_manager.gap(row_box, .width) else 0;
-    // At its least, a wrapping flex row has each item on its own line
-    const item_per_line = if (comptime mode == .min) style_manager.flexWraps(row_box) else false;
+    // At its least, or when computing scrollWidth of a wrapping flex row,
+    // items wrap onto separate lines rather than summing onto one line.
+    const item_per_line = if (comptime mode == .min or mode == .scrollable) style_manager.flexWraps(row_box) else false;
+    const wrap_avail: f64 = if (comptime mode == .scrollable)
+        (if (child_flow == .block and style_manager.whiteSpace(self).wrap) innerWidth(self, owner) else 0)
+    else
+        0;
     var widest: f64 = 0;
     var line: f64 = 0;
+    var row_items: usize = 0;
     var text: LineText(mode) = .{ .parent = self };
     var keeps_newlines: ?bool = null;
     var children: TreeWalker.FlatChildren = .init(self.asNode(), .{ .frame = owner });
@@ -1589,17 +1595,27 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
         }
         const width = if (child_flow == .row) rowContribution(el, mode, owner) else widthContribution(el, mode, owner);
         if (item_per_line) {
-            widest = @max(widest, addRowText(0, &text, 0), width);
+            widest = @max(widest, snapWidth(text.end()), width);
             continue;
         }
         if (child_flow == .row) {
             // The text before an item is an item of its own, gaps included,
             // as rowFit counts it
-            line = addRowText(line, &text, gap);
-        }
-        if (in_row or role != .block) {
-            if (line > 0) {
+            line = addRowText(line, &text, gap, &row_items);
+            if (row_items > 0) {
                 line += gap;
+            }
+            line += width;
+            row_items += 1;
+        } else if (in_row or role != .block) {
+            if (comptime mode == .scrollable) {
+                if (wrap_avail > 0 and style_manager.isAtomicInline(el)) {
+                    const cur = line + text.widthBefore();
+                    if (cur > 0 and cur + width > wrap_avail + 1e-6) {
+                        widest = @max(widest, line + text.end());
+                        line = 0;
+                    }
+                }
             }
             line += width;
         } else {
@@ -1608,7 +1624,7 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
         }
     }
     if (child_flow == .row) {
-        line = addRowText(line, &text, gap);
+        line = addRowText(line, &text, gap, &row_items);
     }
     const width = @max(widest, line + text.end());
     style_manager.layout_memo.setCacheLayout(self, kind, width);
@@ -1617,12 +1633,14 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
 
 // Ends a flex row's text run and adds it to the line as an item, snapped as
 // RowItems does
-fn addRowText(line: f64, text: anytype, gap: f64) f64 {
+fn addRowText(line: f64, text: anytype, gap: f64, row_items: *usize) f64 {
     const width = snapWidth(text.end());
     if (width == 0) {
         return line;
     }
-    return if (line > 0) line + gap + width else width;
+    const out = if (row_items.* > 0) line + gap + width else width;
+    row_items.* += 1;
+    return out;
 }
 
 // Where el's text wraps, for each mode: never for its full width, at the
@@ -2627,11 +2645,16 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
             if (flow.mode == .block) {
                 if (node.is(Node.CData.Text)) |text| {
                     var lines: ForcedLines = .init(text.ownData(), parent, &keeps_newlines, owner);
-                    _ = lines.next();
-                    while (lines.next()) |_| {
-                        const h = line_height orelse textLineHeight(parent, owner);
-                        line_height = h;
-                        flow.breakLine(h);
+                    var first = true;
+                    while (lines.next()) |segment| : (first = false) {
+                        if (first == false) {
+                            const h = line_height orelse textLineHeight(parent, owner);
+                            line_height = h;
+                            flow.breakLine(h);
+                            flow.noteLineTail(node, segment);
+                        } else {
+                            flow.noteLineNode(node);
+                        }
                     }
                 }
             }
@@ -2657,18 +2680,19 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
             }
             continue;
         }
-        if (el == self and position <= placed and within_line == false and flow.floats.len != 0 and flow.floats.bottom() > flow.offset) {
+        const atomic_inline = flow.mode == .block and role == .line and flow.canWrap(owner) and style_manager.isAtomicInline(el);
+        if (el == self and position <= placed and within_line == false and ((flow.floats.len != 0 and flow.floats.bottom() > flow.offset) or (role != .block and (flow.atomic_seen or atomic_inline)))) {
             // Reading the siblings after it goes on from here, once its
             // offset is cached (see StyleManager.flowResume)
             style_manager.layout_memo.setFlowResume(.{ .parent = parent, .el = el, .position = position, .flow = flow });
         }
-        const at = flow.at(el, role, owner);
+        const at = flow.at(el, role, atomic_inline, owner);
         // A flex column's out-of-flow child is placed as if it were the only
         // item (CSS Flexbox 1 §4.1): from the top, not below the items before
         const offset = start + if (justify != null and role == .out_of_flow) blockMargins(el, owner)[0] else at;
         const shifts = if (justify) |j| columnShifts(el, role, j, &auto_above, style_manager) else false;
         if (placed == position) {
-            const cached = style_manager.layout_memo.setCacheOffset(el, position, offset, if (shifts) main_shifted else flow.columnOf(el));
+            const cached = style_manager.layout_memo.setCacheOffset(el, position, offset, if (shifts) main_shifted else flow.columnOf(el, role, atomic_inline));
             if (cached) {
                 placed += 1;
             }
@@ -2750,7 +2774,7 @@ fn resumeWalk(comptime through: bool, self: *Element, parent: *Element, gap: f64
     // at the line's top too, below its top margin. One the flow doesn't place
     // isn't: it sits above the margin the block before it left (Flow.at).
     // A preserved newline between them puts them on different lines.
-    var adjacent = style_manager.flowRole(self) != .block;
+    var adjacent = style_manager.flowRole(self) != .block and !(style_manager.whiteSpace(parent).wrap and style_manager.isAtomicInline(self));
     // A <br> ends the line before self's (or one further up): its cached
     // offset is that line's top, which a walk from the line's first box
     // starts at. That box comes after the break before it, so self's line
@@ -3517,8 +3541,9 @@ fn measureContentHeight(self: *Element, owner: *Frame) f64 {
             }
             if (wrap) |*w| {
                 // The text so far is the lines above a block, or the
-                // lines a <br> ends
-                if (flow.mode == .block and (role == .block or role == .line_break)) {
+                // lines a <br> ends, or the line before a wrapped atomic inline.
+                const wraps_atomic = flow.mode == .block and role == .line and flow.canWrap(owner) and flow.probeAtomic(el, style_manager.isAtomicInline(el), owner).wraps;
+                if (flow.mode == .block and (role == .block or role == .line_break or wraps_atomic)) {
                     flow.line = @max(flow.line, w.wrappedHeight());
                     w.* = .{ .line_width = w.line_width, .font_size = w.font_size, .white_space = w.white_space };
                 }
@@ -3552,6 +3577,11 @@ fn measureContentHeight(self: *Element, owner: *Frame) f64 {
                 const h = line_height orelse textLineHeight(self, owner);
                 line_height = h;
                 flow.breakLine(h);
+                if (flow.mode == .block) {
+                    flow.noteLineTail(node, data);
+                }
+            } else if (flow.mode == .block) {
+                flow.noteLineNode(node);
             }
             if (wrap) |*w| {
                 if (flow.margin.size() != 0 and isAllWhitespace(data) == false) {
@@ -3719,6 +3749,11 @@ const Floats = struct {
 const Flow = struct {
     mode: Mode,
     line: f64 = 0, // The current line's height
+    line_x: f64 = 0, // Horizontal extent of inline boxes on the current line
+    line_text: ?LineText(.full) = null, // Preceding text width on the current line
+    wraps_line: ?bool = null, // Cached whiteSpace(parent).wrap for block flow
+    atomic_seen: bool = false, // Whether an atomic inline box was placed on the current line
+    atomic_probe: ?AtomicProbe = null, // Wrap probe from at() reused by advance()
     offset: f64 = 0, // The current line's top, from the parent's
     column: u32 = 0, // A grid's next free column on the current row
     // A flex column's or a grid's gap between its rows. A stacked block
@@ -3749,6 +3784,20 @@ const Flow = struct {
     float: ?struct { el: *Element, rect: Floats.Rect } = null,
     // A line of the parent's text, read at the first <br>: 0 until then
     text_height: f64 = 0,
+    // First unmeasured inline node on the current line; measured lazily only
+    // when an atomic inline is probed so blocks without atomic inlines pay
+    // zero LineText/boxWidth overhead.
+    line_start: ?*Node = null,
+    // Trailing text segment after a preserved newline that started the line.
+    line_tail_node: ?*Node = null,
+    line_tail_segment: ?[]const u8 = null,
+
+    const AtomicProbe = struct {
+        el: *Element,
+        atomic: bool,
+        wraps: bool,
+        item_w: f64,
+    };
 
     // Where the floats go across: a plain inline parent's are its block
     // container's, so Floats places them there, `origin` being the parent's
@@ -3821,13 +3870,149 @@ const Flow = struct {
         self.margin = .{};
     }
 
+    fn canWrap(self: *Flow, owner: *Frame) bool {
+        if (self.wraps_line) |w| return w;
+        const parent = self.parent orelse {
+            self.wraps_line = false;
+            return false;
+        };
+        const w = owner._style_manager.whiteSpace(parent).wrap;
+        self.wraps_line = w;
+        return w;
+    }
+
+    fn addText(self: *Flow, segment: []const u8, owner: *Frame) void {
+        if (self.mode != .block or !self.canWrap(owner)) {
+            return;
+        }
+        if (self.line_text) |*lt| {
+            lt.add(segment, owner);
+            return;
+        }
+        if (isAllWhitespace(segment)) {
+            return;
+        }
+        const parent = self.parent orelse return;
+        var lt: LineText(.full) = .{ .parent = parent };
+        lt.add(segment, owner);
+        self.line_text = lt;
+    }
+
+    fn resetLineText(self: *Flow) void {
+        if (self.line_text) |*lt| {
+            _ = lt.end();
+        }
+    }
+
+    fn currentLineX(self: *const Flow) f64 {
+        const text_w: f64 = if (self.line_text) |lt| lt.widthBefore() else 0;
+        return self.line_x + text_w;
+    }
+
+    fn wrappedLineHeight(self: *Flow, owner: *Frame) f64 {
+        if (self.line > 0) return self.line;
+        if (self.text_height == 0) {
+            if (self.parent) |p| {
+                self.text_height = textLineHeight(p, owner);
+            }
+        }
+        return self.text_height;
+    }
+
+    fn clearPendingLine(self: *Flow) void {
+        self.line_start = null;
+        self.line_tail_node = null;
+        self.line_tail_segment = null;
+    }
+
+    fn noteLineNode(self: *Flow, node: *Node) void {
+        if (self.line_start == null and self.line_tail_node == null) {
+            self.line_start = node;
+        }
+    }
+
+    fn noteLineTail(self: *Flow, node: *Node, segment: []const u8) void {
+        self.line_start = null;
+        self.line_tail_node = node;
+        self.line_tail_segment = segment;
+    }
+
+    fn flushPendingLine(self: *Flow, stop_el: *Element, owner: *Frame) void {
+        if (self.line_start == null and self.line_tail_node == null) return;
+        const parent = self.parent orelse {
+            self.clearPendingLine();
+            return;
+        };
+        const style_manager = &owner._style_manager;
+        var cur: ?*Node = null;
+        if (self.line_tail_node) |tail_node| {
+            if (self.line_tail_segment) |seg| {
+                self.addText(seg, owner);
+            }
+            cur = flowNext(tail_node, parent, false, owner);
+        } else {
+            cur = self.line_start;
+        }
+        self.clearPendingLine();
+        const stop_node = stop_el.asNode();
+        while (cur) |n| {
+            if (n == stop_node) break;
+            var through = false;
+            if (n.is(Element)) |child_el| {
+                const r = style_manager.flowRole(child_el);
+                if (r == .line and style_manager.flowsThrough(child_el)) {
+                    through = true;
+                } else if (r == .line) {
+                    self.line_x += boxWidth(child_el, owner) + inlineMargins(child_el, owner);
+                }
+            } else if (n.is(Node.CData.Text)) |t| {
+                self.addText(t.ownData(), owner);
+            }
+            cur = flowNext(n, parent, through, owner);
+        }
+    }
+
     // A preserved newline ends the line: the next starts below it. A line
     // is at least a line of text tall, even an empty one.
     fn breakLine(self: *Flow, text_height: f64) void {
         self.settle();
         self.offset += @max(self.line, text_height);
         self.line = 0;
+        self.line_x = 0;
+        self.resetLineText();
+        self.clearPendingLine();
+        self.atomic_seen = false;
         self.trailing_gap = false;
+    }
+
+    fn probeAtomic(self: *Flow, el: *Element, atomic: bool, owner: *Frame) AtomicProbe {
+        if (self.atomic_probe) |p| {
+            if (p.el == el) return p;
+        }
+        if (self.mode != .block or !atomic or !self.canWrap(owner)) {
+            const probe: AtomicProbe = .{ .el = el, .atomic = false, .wraps = false, .item_w = 0 };
+            self.atomic_probe = probe;
+            return probe;
+        }
+        const parent = self.parent orelse {
+            const probe: AtomicProbe = .{ .el = el, .atomic = false, .wraps = false, .item_w = 0 };
+            self.atomic_probe = probe;
+            return probe;
+        };
+        self.flushPendingLine(el, owner);
+        const item_w = boxWidth(el, owner) + inlineMargins(el, owner);
+        const cur_x = self.currentLineX();
+        var wraps = false;
+        if (cur_x > 0) {
+            owner._style_manager.layout_memo.setHeightReadsWidth(parent);
+            const avail = self.containing(owner).width;
+            if (avail > 0 and cur_x + item_w > avail + 1e-6) {
+                wraps = true;
+            }
+        }
+        const probe: AtomicProbe = .{ .el = el, .atomic = true, .wraps = wraps, .item_w = item_w };
+        self.atomic_probe = probe;
+        return probe;
     }
 
     fn marginsOf(self: *Flow, el: *Element, owner: *Frame) [2]f64 {
@@ -3910,7 +4095,7 @@ const Flow = struct {
 
     // Where el goes, from the parent's top: below its top margin. Its own
     // height only moves what comes after it.
-    fn at(self: *Flow, el: *Element, role: StyleManager.FlowRole, owner: *Frame) f64 {
+    fn at(self: *Flow, el: *Element, role: StyleManager.FlowRole, atomic_inline: bool, owner: *Frame) f64 {
         if (role == .none) {
             return self.offset;
         }
@@ -3920,7 +4105,14 @@ const Flow = struct {
                 .none => unreachable,
                 // Where it would be, without moving anything
                 .out_of_flow => return self.offset + self.margin.with(.of(self.marginsOf(el, owner)[0])).size(),
-                .line, .line_break => {
+                .line => {
+                    self.settle();
+                    if (self.probeAtomic(el, atomic_inline, owner).wraps) {
+                        return self.offset + self.wrappedLineHeight(owner) + self.marginsOf(el, owner)[0];
+                    }
+                    return self.offset + self.marginsOf(el, owner)[0];
+                },
+                .line_break => {
                     self.settle();
                     return self.offset + self.marginsOf(el, owner)[0];
                 },
@@ -3976,6 +4168,10 @@ const Flow = struct {
                     const bottom = self.marginsOf(el, owner)[1];
                     self.pend(if (self.collapses) withEscaping(el, .bottom, bottom, owner) else .of(bottom));
                     self.line = 0;
+                    self.line_x = 0;
+                    self.resetLineText();
+                    self.clearPendingLine();
+                    self.atomic_seen = false;
                     self.trailing_gap = true;
                     return;
                 }
@@ -3988,6 +4184,23 @@ const Flow = struct {
                     return;
                 }
                 self.settle();
+                if (self.canWrap(owner)) {
+                    const cached_probe = if (self.atomic_probe) |p| (if (p.el == el) p else null) else null;
+                    const probe = cached_probe orelse self.probeAtomic(el, owner._style_manager.isAtomicInline(el), owner);
+                    if (probe.atomic) {
+                        if (probe.wraps) {
+                            self.offset += self.wrappedLineHeight(owner);
+                            self.line = 0;
+                            self.line_x = 0;
+                            self.resetLineText();
+                            self.clearPendingLine();
+                        }
+                        self.line_x += probe.item_w;
+                        self.atomic_seen = true;
+                    } else {
+                        self.noteLineNode(el.asNode());
+                    }
+                }
                 self.line = @max(self.line, top + box_height + bottom);
                 return;
             },
@@ -4004,10 +4217,12 @@ const Flow = struct {
     }
 
     // The column at() put el at, in a grid; in a block flow, beside_floats
-    // when a float reaches below the line el is on; 0 otherwise
-    fn columnOf(self: *const Flow, el: *Element) u16 {
+    // when a float reaches below the line el is on (or an atomic inline sits on
+    // a wrapping line); 0 otherwise. A block clears the line, so ignore atomic_seen.
+    fn columnOf(self: *const Flow, el: *Element, role: StyleManager.FlowRole, atomic: bool) u16 {
         if (self.mode == .block) {
-            return if (self.floats.len != 0 and self.floats.bottom() > self.offset) beside_floats else 0;
+            const on_atomic_line = role != .block and (self.atomic_seen or atomic);
+            return if ((self.floats.len != 0 and self.floats.bottom() > self.offset) or on_atomic_line) beside_floats else 0;
         }
         const c = self.cell orelse return 0;
         return if (c.el == el) @intCast(@min(c.cell.column, std.math.maxInt(u16))) else 0;

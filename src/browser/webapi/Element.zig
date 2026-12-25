@@ -2204,6 +2204,8 @@ pub const LineCursor = struct {
     space: ??layout.RowSpace = null,
     // A row's gap between its items, read at the first offsetOf
     gap: ?f64 = null,
+    // Wrapping line's available width (0 when wrapping is disabled), read at the first atomic inline
+    line_avail: ?f64 = null,
     // In a row: the items before `next`, and, with space to place, their
     // auto margins
     items: f64 = 0,
@@ -2348,7 +2350,16 @@ pub const LineCursor = struct {
                 }
                 continue;
             }
-            self.x += width + layout.inlineMargins(sibling, owner);
+            const item_w = width + layout.inlineMargins(sibling, owner);
+            if (style_manager.isAtomicInline(sibling)) {
+                const avail = self.lineAvail(owner);
+                const cur_x = self.x + if (self.text) |*t| t.widthBefore() else 0;
+                if (cur_x > 0 and avail > 0 and cur_x + item_w > avail + 1e-6) {
+                    self.x = 0;
+                    if (self.text) |*t| _ = t.end();
+                }
+            }
+            self.x += item_w;
         }
         if (self.mode == .row) {
             self.addTextItem();
@@ -2364,7 +2375,37 @@ pub const LineCursor = struct {
             }
             return x + placed.lead + placed.between * self.items + placed.auto * autos;
         }
-        return self.x + if (self.text) |*t| t.widthBefore() else 0;
+        const cur_x = self.x + if (self.text) |*t| t.widthBefore() else 0;
+        if (cur_x > 0) {
+            if (node.is(Element)) |el| {
+                if (style_manager.isAtomicInline(el)) {
+                    const avail = self.lineAvail(owner);
+                    if (avail > 0) {
+                        const node_w = layout.boxWidth(el, owner) + layout.inlineMargins(el, owner);
+                        if (cur_x + node_w > avail + 1e-6) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+        }
+        return cur_x;
+    }
+
+    // Available width for atomic inline line wrapping (resolves display: contents to its box ancestor)
+    fn lineAvail(self: *LineCursor, owner: *Frame) f64 {
+        return self.line_avail orelse blk: {
+            const style_manager = &owner._style_manager;
+            const w: f64 = if (self.text) |t|
+                if (style_manager.whiteSpace(t.parent).wrap)
+                    layout.innerWidth(style_manager.boxElement(t.parent) orelse t.parent, owner)
+                else
+                    0
+            else
+                0;
+            self.line_avail = w;
+            break :blk w;
+        };
     }
 
     // A row's next item, a gap after the one before it
