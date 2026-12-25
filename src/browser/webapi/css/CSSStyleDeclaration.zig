@@ -22,6 +22,7 @@ const js = @import("../../js/js.zig");
 const color = @import("../../color.zig");
 const Frame = @import("../../Frame.zig");
 const layout = @import("../../layout.zig");
+const GridLayout = @import("../../GridLayout.zig");
 const StyleManager = @import("../../StyleManager.zig");
 
 const image = @import("../../css/image.zig");
@@ -436,6 +437,12 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
         .bottom => if (computedInset(.vertical, .end, element, style_manager, owner, frame)) |value| return value,
         .left => if (computedInset(.horizontal, .start, element, style_manager, owner, frame)) |value| return value,
         .right => if (computedInset(.horizontal, .end, element, style_manager, owner, frame)) |value| return value,
+        .@"grid-template-columns" => if (element.hasLayoutBox(frame) and style_manager.isGridContainer(element)) {
+            if (GridLayout.resolvedTracks(element, .column, frame.local_arena, owner)) |resolved| return resolved;
+        },
+        .@"grid-template-rows" => if (element.hasLayoutBox(frame) and style_manager.isGridContainer(element)) {
+            if (GridLayout.resolvedTracks(element, .row, frame.local_arena, owner)) |resolved| return resolved;
+        },
         else => {},
     }
     const inherited = declaredOrInherited(frame.local_arena, style_manager, element, id, owner);

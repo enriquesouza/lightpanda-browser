@@ -5925,7 +5925,17 @@ fn placesItems(self: *StyleManager, grid: *Element) bool {
         .start, .stretch => {},
         .center, .end, .space_between, .space_around, .space_evenly => return true,
     }
-    if (self.visibilityProps(grid).justify != .stretch and props.leavesSpace()) {
+    const vis = self.visibilityProps(grid);
+    if (vis.justify != .stretch and props.leavesSpace()) {
+        return true;
+    }
+    if (vis.align_items != .start and vis.align_items != .stretch) {
+        return true;
+    }
+    if (vis.align_items == .stretch and (props.tracks > 1 or props.fill_px != 0)) {
+        return true;
+    }
+    if (props.justify_items != .stretch and props.justify_items != .auto and props.justify_items != .start) {
         return true;
     }
     return self.anyPlacedIn(grid, props);
@@ -5956,7 +5966,15 @@ fn isPlacedIn(self: *StyleManager, node: *Node, grid: Grid.Computed) bool {
     if (self.flowsThrough(el)) {
         return self.anyPlacedIn(el, grid);
     }
-    return self.gridProps(el).isPlaced(grid);
+    const item = self.gridProps(el);
+    if (item.isPlaced(grid)) {
+        return true;
+    }
+    if (item.justify_self != .auto and item.justify_self != .stretch and item.justify_self != .start) {
+        return true;
+    }
+    const align_self = self.visibilityProps(el).align_self;
+    return align_self != .auto and align_self != .stretch and align_self != .start;
 }
 
 /// Whether `node`, new in a grid that wasn't gridPlaced or restyled there,
@@ -5965,6 +5983,13 @@ pub fn placesGrid(self: *StyleManager, node: *Node) bool {
     const parent = node.flatTreeParentElement(self.frame) orelse return false;
     const grid = self.boxElement(parent) orelse return false;
     return self.visibilityProps(grid).display == .grid and self.isPlacedIn(node, self.gridProps(grid));
+}
+
+/// Whether `el` is a CSS grid container (`display: grid` or `inline-grid`).
+pub fn isGridContainer(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.visibilityProps(el).display == .grid;
 }
 
 /// The grid whose columns and rows el, an in-flow item, sits in (see
@@ -12265,7 +12290,7 @@ const Grid = struct {
                 }
                 const min, const max = Tokens.pair(Tokens.arguments(token, "minmax") orelse return null) orelse return null;
                 const least = Track.parse(min) orelse return null;
-                const most = Track.parse(max) orelse return null;
+                const most = Track.parseMax(max) orelse return null;
                 return if (least.kind == .px and least.value > 0 and most.kind == .fr and most.value >= 100) least.value else null;
             }
         };
@@ -12290,9 +12315,10 @@ const Grid = struct {
         fn parse(token: []const u8) ?Track {
             if (Tokens.arguments(token, "minmax")) |args| {
                 const min, const max = Tokens.pair(args) orelse return null;
-                var track = Track.parse(max) orelse return null;
+                var track = Track.parseMax(max) orelse return null;
                 if (track.kind == .fr and std.ascii.eqlIgnoreCase(min, "auto")) {
-                    return track;
+                    // minmax(auto, Nfr) has an automatic minimum size from content: GridLayout sizes it.
+                    return null;
                 }
                 const least = Track.parse(min) orelse return null;
                 if (least.kind == .fr or least.kind == .expr or least.value != 0) {
@@ -12306,12 +12332,24 @@ const Grid = struct {
                 }
                 return track;
             }
-            if (Calc.isCalc(token)) {
-                return .{ .kind = .expr };
+            // Bare `<flex>` is `minmax(auto, <flex>)` (CSS Grid §7.2.3): content can size it.
+            if (std.ascii.endsWithIgnoreCase(token, "fr")) {
+                return null;
             }
+            return Track.parseNonFr(token);
+        }
+
+        fn parseMax(token: []const u8) ?Track {
             if (std.ascii.endsWithIgnoreCase(token, "fr")) {
                 const factor = std.fmt.parseFloat(f64, token[0 .. token.len - 2]) catch return null;
                 return Track.exact(.fr, factor * 100);
+            }
+            return Track.parseNonFr(token);
+        }
+
+        fn parseNonFr(token: []const u8) ?Track {
+            if (Calc.isCalc(token)) {
+                return .{ .kind = .expr };
             }
             const length = units.parse(token) catch return null;
             return switch (length.unit) {

@@ -79,3 +79,41 @@
   testing.expectEqual(200, box('gt-short-b').width);
 }
 </script>
+
+<div id="g1" style="display:grid; width:400px; grid-template-columns:1fr 1fr">
+  <div id="g1-a"><div style="width:260px; height:60px"></div></div>
+  <div id="g1-b">hi</div>
+</div>
+<div id="g2" style="display:grid; width:200px; height:100px; grid-template-columns:1fr 1fr; place-items:center">
+  <div id="g2-c" style="width:40px; height:20px"></div>
+</div>
+<div id="g3" style="display:grid; width:300px">
+  <div id="g3-x">x</div>
+</div>
+<div id="g4-hidden" style="display:none; width:400px; grid-template-columns:1fr 1fr"></div>
+
+<script id="grid_min_stretch_and_computed_tracks">
+{
+  const g1 = $('#g1');
+  const g1a = $('#g1-a').getBoundingClientRect();
+  const g1b = $('#g1-b').getBoundingClientRect();
+  testing.expectEqual(260, g1a.width);
+  testing.expectEqual(60, g1a.height);
+  testing.expectEqual(140, g1b.width);
+  testing.expectEqual(60, g1b.height);
+  testing.expectEqual('260px 140px', getComputedStyle(g1).gridTemplateColumns);
+  testing.expectEqual('60px', getComputedStyle(g1).gridTemplateRows);
+
+  const g2 = $('#g2').getBoundingClientRect();
+  const g2c = $('#g2-c').getBoundingClientRect();
+  testing.expectEqual(30, g2c.left - g2.left);
+  testing.expectEqual(40, g2c.top - g2.top);
+
+  const g3 = $('#g3');
+  testing.expectEqual('300px', getComputedStyle(g3).gridTemplateColumns);
+  testing.expectTrue(getComputedStyle(g3).gridTemplateRows.endsWith('px'));
+
+  // Non-rendered grid keeps specified value (not resolved pixel tracks)
+  testing.expectEqual('1fr 1fr', getComputedStyle($('#g4-hidden')).gridTemplateColumns);
+}
+</script>

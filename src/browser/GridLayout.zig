@@ -29,6 +29,7 @@ const lp = @import("lightpanda");
 const Frame = @import("Frame.zig");
 const layout = @import("layout.zig");
 const StyleManager = @import("StyleManager.zig");
+const lengths = @import("css/lengths.zig");
 const text_measure = @import("text_measure.zig");
 const isAllWhitespace = @import("../string.zig").isAllWhitespace;
 
@@ -109,7 +110,7 @@ const Item = struct {
     }
 };
 
-const Axis = enum { column, row };
+pub const Axis = enum { column, row };
 
 // The tracks an item is in on an axis: from the explicit grid's first, then,
 // once place() ran, from the implicit one's
@@ -332,6 +333,83 @@ fn onRows(grid: *Element, asked: ?*Element, owner: *Frame) !Row {
     }
     memo.setCachePlaced(grid, placed);
     return row;
+}
+
+/// The resolved track sizes of `grid` along `axis` (CSS Grid §7.2.6),
+/// formatted as space-separated pixel lengths or `"none"` when there are no
+/// tracks. Returns null on failure.
+pub fn resolvedTracks(grid: *Element, comptime axis: Axis, arena: Allocator, owner: *Frame) ?[]const u8 {
+    const fill = StyleManager.fill_check.enter(&owner._style_manager);
+    defer StyleManager.fill_check.exit(fill);
+    return resolvedTracksInner(grid, axis, arena, owner) catch |err| {
+        logFailure("grid resolved", err);
+        return null;
+    };
+}
+
+fn resolvedTracksInner(grid: *Element, comptime axis: Axis, out_arena: Allocator, owner: *Frame) ![]const u8 {
+    const style_manager = &owner._style_manager;
+    const memo = &style_manager.layout_memo;
+    const scratch = try owner.getArena("GridLayout.resolved");
+    defer scratch.release();
+
+    const width = layout.innerWidth(grid, owner);
+    var self: GridLayout = .init(scratch.allocator(), grid, owner);
+    defer self.close();
+    try self.collect();
+
+    const tracks: []const Track = switch (axis) {
+        .column => blk: {
+            try self.place(width, self.declaredHeight());
+            _ = try self.sizeColumns(width, .full);
+            break :blk self.columns.tracks;
+        },
+        .row => blk: {
+            var space: Space = .{ .content = style_manager.gridAlignment(grid, .height) };
+            for (self.items.items) |item| {
+                const el = item.el orelse continue;
+                space.size = layout.containerSpace(el, grid, owner);
+            }
+            if (space.size == null) {
+                space.min, space.max = layout.innerHeightLimits(grid, owner);
+            }
+            try self.place(width, space.size);
+            for (self.items.items) |item| {
+                if (item.el == null) {
+                    _ = try self.sizeColumns(width, .full);
+                    break;
+                }
+            }
+            if (memo.beginSizingItems(grid)) {
+                defer memo.endSizingItems(grid);
+                try self.measureHeights(space);
+            } else {
+                try self.measureHeights(space);
+            }
+            try self.sizeRows(space);
+            if (space.size == null and std.mem.findScalar(u8, self.template.rows, '%') != null) {
+                const content = self.rows.total();
+                space.size = std.math.clamp(content, space.min, @max(space.min, space.max));
+                const listed = try self.listTracks(self.allocator, &self.rows, self.template.rows, space.size);
+                try self.fillTracks(self.rows, listed, self.template.auto_rows, space.size);
+                try self.sizeRows(space);
+            }
+            break :blk self.rows.tracks;
+        },
+    };
+
+    if (tracks.len == 0) {
+        return "none";
+    }
+    var buf = std.Io.Writer.Allocating.init(out_arena);
+    for (tracks, 0..) |track, i| {
+        if (i != 0) {
+            try buf.writer.writeByte(' ');
+        }
+        try lengths.writeNumber(&buf.writer, track.size);
+        try buf.writer.writeAll("px");
+    }
+    return buf.written();
 }
 
 fn init(allocator: Allocator, grid: *Element, owner: *Frame) GridLayout {
