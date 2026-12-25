@@ -1645,8 +1645,11 @@ pub fn outermostEditingHost(target: *Element) ?*Element {
 /// Mousedown default action. A mousedown outside any focusable element moves
 /// focus to the body.
 fn focusForMouseDown(frame: *Frame, target: *Element, g: Gesture) !void {
+    if (target.ownerFrame(frame)) |owner| {
+        owner.document._last_input_pointer = true;
+    }
     if (outermostEditingHost(target)) |host| {
-        try host.focusWith(.none, frame);
+        try host.focusWithModality(.none, .pointer, frame);
         try caretForMouseDown(frame, host, target, g.modifiers.shift);
         return;
     }
@@ -1657,7 +1660,7 @@ fn focusForMouseDown(frame: *Frame, target: *Element, g: Gesture) !void {
         // Unlike sequential focus navigation, a negative tabindex is still
         // mouse-focusable, so any focusable area qualifies.
         if (el.focusTabIndex() != null) {
-            try el.focus(frame);
+            try el.focusWithModality(.restore, .pointer, frame);
             if (g.click_count == 3 and g.button == mouse_button.main and g.pointer_id == mouse_pointer_id) {
                 if (el.is(Element.Html.Input)) |input| {
                     // Focus listeners can move focus or detach the input.
@@ -1953,11 +1956,22 @@ fn followLink(frame: *Frame, target: *Node, element: *Element, href: []const u8,
 
 pub fn triggerKeyDown(frame: *Frame, keydown: *KeyboardEvent, text: ?[]const u8) !bool {
     frame.window._timers.onUserInput();
+    frame.document._last_input_pointer = false;
+    if (frame.document._active_element != null and !isFocusVisibleModifierKey(keydown._key)) {
+        frame.document.setFocusVisible(true, frame);
+    }
     const element = focusedElement(frame) orelse {
         keydown.asEvent().deinit(frame.page_group);
         return false;
     };
     return pressKey(frame, element, keydown, text);
+}
+
+fn isFocusVisibleModifierKey(key: KeyboardEvent.Key) bool {
+    return switch (key) {
+        .Shift, .Control, .Alt, .Meta, .AltGraph => true,
+        else => false,
+    };
 }
 
 pub fn triggerKeyUp(frame: *Frame, keyup: *KeyboardEvent) !void {
@@ -4975,7 +4989,7 @@ fn moveFocus(frame: *Frame, forward: bool) !void {
     }
 
     const next = chosen orelse edge orelse return;
-    try next.focus(frame);
+    try next.focusWithModality(.restore, .keyboard, frame);
 }
 
 // Orders two focusable elements by sequential focus navigation order: positive
@@ -6613,6 +6627,57 @@ test "user_input: trusted label click forwards isTrusted and skips disabled cont
     const trusted_json = try (try ls.local.compileAndRun("JSON.stringify(window.__trustedEvents)", null)).toStringSliceWithAlloc(testing.arena_allocator);
     try testing.expectString("[true,false]", trusted_json);
     try testing.expect(!(try ls.local.compileAndRun("window.__disabledFocused || document.getElementById('cb_disabled').checked", null)).toBool());
+}
+
+test "user_input: focus-visible tracks keyboard vs pointer modality" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const body = (try doc.createElement("body", null, frame)).asNode();
+    _ = try html.appendChild(body, frame);
+    const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
+    try style_el.asNode().setTextContent("button:focus-visible { outline: 2px solid rgb(26, 86, 219); }", frame);
+    _ = try body.appendChild(style_el.asNode(), frame);
+    try Frame.parse.htmlAsChildren(
+        frame,
+        body,
+        "<button id='b1'>One</button><button id='b2'>Two</button><input id='inp' type='text'>",
+    );
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    const snapshot =
+        \\(() => {
+        \\  const a = document.activeElement;
+        \\  return [a ? a.id : '', a ? a.matches(':focus-visible') : false, a ? getComputedStyle(a).outlineStyle : ''].join(':');
+        \\})()
+    ;
+
+    // Keyboard Tab focuses b1 with :focus-visible matching and outline applied
+    const tab_key = try KeyboardEvent.initTrusted(comptime .wrap("keydown"), .{ .key = "Tab", .code = "Tab", .keyCode = 9 }, frame);
+    _ = try triggerKeyDown(frame, tab_key, null);
+    try testing.expectString("b1:true:solid", try (try ls.local.compileAndRun(snapshot, null)).toStringSliceWithAlloc(testing.arena_allocator));
+
+    // Pointer click on b2 focuses b2 WITHOUT :focus-visible
+    const b2 = doc.getElementById("b2").?;
+    try triggerClick(frame, b2, .{});
+    try testing.expectString("b2:false:none", try (try ls.local.compileAndRun(snapshot, null)).toStringSliceWithAlloc(testing.arena_allocator));
+
+    // Pointer click on text input DOES match :focus-visible
+    const inp = doc.getElementById("inp").?;
+    try triggerClick(frame, inp, .{});
+    try testing.expectString("inp:true:none", try (try ls.local.compileAndRun(snapshot, null)).toStringSliceWithAlloc(testing.arena_allocator));
+
+    // Pointer click back on b2 -> not :focus-visible, then non-modifier key upgrades it
+    try triggerClick(frame, b2, .{});
+    try testing.expectString("b2:false:none", try (try ls.local.compileAndRun(snapshot, null)).toStringSliceWithAlloc(testing.arena_allocator));
+    const arrow = try KeyboardEvent.initTrusted(comptime .wrap("keydown"), .{ .key = "ArrowDown", .code = "ArrowDown", .keyCode = 40 }, frame);
+    _ = try triggerKeyDown(frame, arrow, null);
+    try testing.expectString("b2:true:solid", try (try ls.local.compileAndRun(snapshot, null)).toStringSliceWithAlloc(testing.arena_allocator));
 }
 
 const CaptureTest = struct {

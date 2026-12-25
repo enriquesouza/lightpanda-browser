@@ -1108,7 +1108,7 @@ fn collectCompoundAttributeNames(self: *StyleManager, compound: Selector.Compoun
                 },
                 else => {
                     if (hover.sizes) switch (pseudo) {
-                        .focus => try self.focus_sizing.addStateKey(allocator, compound, hover.enclosing),
+                        .focus, .focus_visible => try self.focus_sizing.addStateKey(allocator, compound, hover.enclosing),
                         .focus_within => try self.focus_within_sizing.addStateKey(allocator, compound, hover.enclosing),
                         else => {},
                     };
@@ -2208,7 +2208,7 @@ fn collectCompoundClassReach(self: *StyleManager, compound: Selector.Compound, r
                 },
                 // tests the host, the element this compound tests
                 .host_matching => |argument| try self.collectCompoundClassReach(argument, reach, own, rule_subject, effect),
-                .focus => self.focus_reach = if (self.focus_reach) |current| current.widest(reach) else reach,
+                .focus, .focus_visible => self.focus_reach = if (self.focus_reach) |current| current.widest(reach) else reach,
                 .focus_within => self.focus_within_reach = if (self.focus_within_reach) |current| current.widest(reach) else reach,
                 else => {},
             },
@@ -3530,7 +3530,13 @@ fn movedAcross(self: *StyleManager, el: *Element, translated: bool) bool {
     }
     const old: Transform.Computed = if (translated) group.memo.get(el) orelse return false else .{};
     _ = group.memo.remove(el);
+    if (old.transform_y.unit == .expr or old.translate_y.unit == .expr) {
+        return false;
+    }
     const new = group.ownProps(self.arena.allocator(), el, self.frame);
+    if (new.transform_y.unit == .expr or new.translate_y.unit == .expr) {
+        return false;
+    }
     return old.transform_y == new.transform_y and old.translate_y == new.translate_y;
 }
 
@@ -9190,6 +9196,10 @@ pub const Length = packed struct(u36) {
     fn fromParsed(parsed: units.Parsed) Length {
         return switch (parsed.unit) {
             inline .vw, .vh, .vmin, .vmax, .em, .rem => |unit| .{ .value = @floatCast(parsed.value), .unit = @field(Unit, @tagName(unit)) },
+            .ex => .{ .value = @floatCast(parsed.value * 0.5), .unit = .em },
+            .ch => .{ .value = @floatCast(parsed.value * units.ch_factor), .unit = .em },
+            .rex => .{ .value = @floatCast(parsed.value * 0.5), .unit = .rem },
+            .rch => .{ .value = @floatCast(parsed.value * units.ch_factor), .unit = .rem },
             .cqw, .cqh, .cqi, .cqb, .cqmin, .cqmax => .{ .unit = .expr },
             .percentage => .{ .value = @floatCast(parsed.value), .unit = .percent },
             else => .{
@@ -9672,7 +9682,10 @@ pub const Calc = struct {
                         .vmax => n * @max(self.style_manager.viewportUnit(.width), self.style_manager.viewportUnit(.height)),
                         .em => n * (self.font_em_px orelse Length.unitSize(.em, self.style_manager, self.el orelse return null)),
                         .ex => n * (self.font_em_px orelse Length.unitSize(.em, self.style_manager, self.el orelse return null)) / 2.0,
+                        .ch => n * (self.font_em_px orelse Length.unitSize(.em, self.style_manager, self.el orelse return null)) * units.ch_factor,
                         .rem => n * (self.font_rem_px orelse Length.unitSize(.rem, self.style_manager, self.el orelse return null)),
+                        .rex => n * (self.font_rem_px orelse Length.unitSize(.rem, self.style_manager, self.el orelse return null)) / 2.0,
+                        .rch => n * (self.font_rem_px orelse Length.unitSize(.rem, self.style_manager, self.el orelse return null)) * units.ch_factor,
                         .cqw, .cqi => n * self.style_manager.containerQueryAxis(self.el orelse return null, .inline_size) / 100.0,
                         .cqh, .cqb => n * self.style_manager.containerQueryAxis(self.el orelse return null, .block_size) / 100.0,
                         .cqmin => n * @min(self.style_manager.containerQueryAxis(self.el orelse return null, .inline_size), self.style_manager.containerQueryAxis(self.el orelse return null, .block_size)) / 100.0,
@@ -9959,7 +9972,11 @@ pub const Calc = struct {
                         .vw => result.terms[@backingInt(Term.vw)] = n,
                         .vh => result.terms[@backingInt(Term.vh)] = n,
                         .em => result.terms[@backingInt(Term.em)] = n,
+                        .ex => result.terms[@backingInt(Term.em)] = n * 0.5,
+                        .ch => result.terms[@backingInt(Term.em)] = n * units.ch_factor,
                         .rem => result.terms[@backingInt(Term.rem)] = n,
+                        .rex => result.terms[@backingInt(Term.rem)] = n * 0.5,
+                        .rch => result.terms[@backingInt(Term.rem)] = n * units.ch_factor,
                         .cqw, .cqh, .cqi, .cqb, .cqmin, .cqmax => {
                             self.has_mixed_units = true;
                         },
@@ -11303,7 +11320,10 @@ const FontSize = struct {
                 .percentage => .{ .kind = .length, .em = v / 100 },
                 .em => .{ .kind = .length, .em = v },
                 .ex => .{ .kind = .length, .em = v / 2 },
+                .ch => .{ .kind = .length, .em = v * @as(f32, @floatCast(units.ch_factor)) },
                 .rem => .{ .kind = .length, .rem = v },
+                .rex => .{ .kind = .length, .rem = v / 2 },
+                .rch => .{ .kind = .length, .rem = v * @as(f32, @floatCast(units.ch_factor)) },
                 .vw => .{ .kind = .length, .vw = v },
                 .vh => .{ .kind = .length, .vh = v },
                 else => null,
@@ -11681,7 +11701,7 @@ const Transform = struct {
         if (a.unit == .expr or b.unit == .expr) return .{ .unit = .expr };
         if (b.unit == .px and b.value == 0) return a;
         if (a.unit == .px and a.value == 0) return b;
-        if (a.unit != b.unit) return a;
+        if (a.unit != b.unit) return .{ .unit = .expr };
         return .{ .value = a.value + b.value, .unit = a.unit };
     }
 
@@ -14051,7 +14071,10 @@ fn parseFontSize(self: *StyleManager, source: anytype, raw: []const u8, parent: 
         .percentage => self.computedFontSizeAt(source, parent, hops) / 100.0,
         .em => self.computedFontSizeAt(source, parent, hops),
         .ex => self.computedFontSizeAt(source, parent, hops) / 2.0,
+        .ch => self.computedFontSizeAt(source, parent, hops) * units.ch_factor,
         .rem => self.rootFontSize(source, parent, hops),
+        .rex => self.rootFontSize(source, parent, hops) / 2.0,
+        .rch => self.rootFontSize(source, parent, hops) * units.ch_factor,
         .vw => self.viewportUnit(.width),
         .vh => self.viewportUnit(.height),
         .vmin => @min(self.viewportUnit(.width), self.viewportUnit(.height)),
@@ -15108,7 +15131,7 @@ test "StyleManager: a selector no element can match isn't tracked" {
     try style_el.asNode().setTextContent(
         \\.menu:active .item { display: none }
         \\[data-open]:active > .item { display: none }
-        \\:is(.menu:active, .menu:focus-visible) ~ p { display: none }
+        \\:is(.menu:active, .menu:visited) ~ p { display: none }
         \\.live:not(:active) .y { display: none }
     , frame);
     _ = try body.appendChild(style_el.asNode(), frame);

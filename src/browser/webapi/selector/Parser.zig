@@ -252,7 +252,7 @@ fn compoundNeverMatches(compound: Selector.Compound) bool {
             .never => return true,
             .pseudo_class => |pseudo| switch (pseudo) {
                 // Unsupported interaction states and history
-                .active, .focus_visible, .visited => return true,
+                .active, .visited => return true,
                 .host_matching => |argument| {
                     if (compoundNeverMatches(argument)) {
                         return true;

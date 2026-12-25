@@ -94,6 +94,10 @@ _current_script: ?*Element.Html.Script = null,
 _current_script_is_module: bool = false,
 _ids: IdMap,
 _active_element: ?*Element = null,
+// True when `_active_element` should match `:focus-visible` (keyboard focus,
+// text-entry controls, or script focus before any pointer interaction).
+_focus_visible: bool = false,
+_last_input_pointer: bool = false,
 _style_sheets: ?*StyleSheetList = null,
 _implementation: ?*DOMImplementation = null,
 _fonts: ?*FontFaceSet = null,
@@ -926,15 +930,29 @@ fn focusedHost(self: *Document) ?*Element {
     return if (candidate.asNode().getRootNode(.{}) == self.asNode()) candidate else null;
 }
 
-/// Focus takes part in the cascade (`:focus`, `:focus-within`), so every write
-/// to `_active_element` has to go through here to stamp the style version.
+/// Focus takes part in the cascade (`:focus`, `:focus-within`, `:focus-visible`),
+/// so every write to `_active_element` has to go through here to stamp the style version.
 pub fn setActiveElement(self: *Document, element: ?*Element, frame: *Frame) void {
-    if (self._active_element == element) {
+    const visible = if (element != null) !self._last_input_pointer else false;
+    self.setActiveElementWithFocusVisible(element, visible, frame);
+}
+
+pub fn setActiveElementWithFocusVisible(self: *Document, element: ?*Element, focus_visible: bool, frame: *Frame) void {
+    const next_visible = if (element != null) focus_visible else false;
+    if (self._active_element == element and self._focus_visible == next_visible) {
         return;
     }
     const old = self._active_element;
     self._active_element = element;
+    self._focus_visible = next_visible;
     Frame.change.focusChanged(old, element, frame);
+}
+
+pub fn setFocusVisible(self: *Document, visible: bool, frame: *Frame) void {
+    if (self._active_element == null) return;
+    if (self._focus_visible == visible) return;
+    self._focus_visible = visible;
+    Frame.change.focusChanged(self._active_element, self._active_element, frame);
 }
 
 pub fn getStyleSheets(self: *Document, frame: *Frame) !*StyleSheetList {

@@ -1414,18 +1414,44 @@ pub const FocusCaret = enum {
     restore,
 };
 
+pub const FocusModality = enum {
+    script,
+    keyboard,
+    pointer,
+};
+
+fn alwaysFocusVisible(self: *Element) bool {
+    if (self.isEditingHost()) return true;
+    const html = self.is(Html) orelse return false;
+    return switch (html._type) {
+        .textarea => true,
+        .input => html.subtype(Html.Input).acceptsTextEntry(),
+        else => false,
+    };
+}
+
 pub fn focus(self: *Element, frame: *Frame) !void {
-    return self.focusWith(.restore, frame);
+    return self.focusWithModality(.restore, .script, frame);
 }
 
 pub fn focusWith(self: *Element, caret: FocusCaret, frame: *Frame) !void {
+    return self.focusWithModality(caret, .script, frame);
+}
+
+pub fn focusWithModality(self: *Element, caret: FocusCaret, modality: FocusModality, frame: *Frame) !void {
     if (self.asNode().isConnected() == false) {
         // a disconnected node cannot take focus
         return;
     }
 
     const owner = self.ownerFrame(frame) orelse return;
-    const already_active = owner.document._active_element == self;
+    const doc = owner.document;
+    const focus_visible = switch (modality) {
+        .keyboard => true,
+        .pointer => self.alwaysFocusVisible(),
+        .script => self.alwaysFocusVisible() or doc._focus_visible or !doc._last_input_pointer,
+    };
+    const already_active = doc._active_element == self;
     if (already_active == false and self.isFocusable(owner) == false) {
         return;
     }
@@ -1433,13 +1459,13 @@ pub fn focusWith(self: *Element, caret: FocusCaret, frame: *Frame) !void {
     try focusFrameAncestors(owner);
 
     if (already_active) {
+        doc.setFocusVisible(focus_visible, owner);
         return;
     }
 
-    const doc = owner.document;
     const old_active = doc._active_element;
     const new_target = self.asEventTarget();
-    doc.setActiveElement(self, owner);
+    doc.setActiveElementWithFocusVisible(self, focus_visible, owner);
 
     const old_related: ?*EventTarget = if (old_active) |old| try blurFocusedArea(old, new_target, owner) else null;
 
@@ -1690,6 +1716,14 @@ pub fn isVisible(self: *Element, frame: *Frame) bool {
     return !owner._style_manager.isHidden(self, .{});
 }
 
+/// Whether this element generates a layout box. Unlike `isVisible`, this
+/// excludes `<option>` / `<optgroup>` / `<hr>` inside a closed drop-down
+/// `<select>` (which still appear in `innerText` and the accessibility tree,
+/// but report empty `getClientRects()` and zero `getBoundingClientRect()`).
+pub fn hasLayoutBox(self: *Element, frame: *Frame) bool {
+    return self.isVisible(frame) and !StyleManager.inMenuList(self);
+}
+
 fn computedPosition(self: *Element, frame: *Frame) StyleManager.Position {
     const owner = self.ownerFrame(frame) orelse return .static;
     return owner._style_manager.position(self);
@@ -1937,7 +1971,7 @@ fn shownOrigin(self: *Element, frame: *Frame) layout.Origin {
 // getBoundingClientRect, getClientRects, and IntersectionObserver. A DOMRect is
 // only materialized at the JS boundary.
 pub fn boundingClientRectValues(self: *Element, frame: *Frame) DOMRect.Data {
-    if (!self.isVisible(frame)) {
+    if (!self.hasLayoutBox(frame)) {
         return .{};
     }
     return self.boundingClientRectValuesForVisible(frame);
@@ -3516,7 +3550,7 @@ pub const JsApi = struct {
     pub const scrollWidth = bridge.accessor(Element.getScrollWidth, null, .{});
     pub const getClientRects = bridge.function(struct {
         fn wrap(self: *Element, frame: *Frame) ![]js.NoIdentity(DOMRect) {
-            if (!self.isVisible(frame)) {
+            if (!self.hasLayoutBox(frame)) {
                 return &.{};
             }
             const rects = try frame.local_arena.alloc(js.NoIdentity(DOMRect), 1);

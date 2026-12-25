@@ -837,7 +837,10 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, ctx: Cont
             const active = doc._active_element orelse return false;
             return node.contains(active.asNode());
         },
-        .focus_visible => return false,
+        .focus_visible => {
+            const doc = node.ownerDocument(frame) orelse return false;
+            return doc._focus_visible and doc._active_element == el;
+        },
 
         // Link states. In a headless browser no link is ever visited, so
         // :link matches every hyperlink (a or area with an href attribute)
