@@ -467,6 +467,8 @@ fn lengthPx(token: Tokenizer.Token, viewport: Viewport) ?f64 {
             const unit = units.lookup(d.unit) orelse return null;
             return switch (unit) {
                 .em, .rem => v * 16,
+                .ex, .rex => v * 8,
+                .ch, .rch => v * 16 * units.ch_factor,
                 .vw => v * @as(f64, @floatFromInt(viewport.width)) / 100,
                 .vh => v * @as(f64, @floatFromInt(viewport.height)) / 100,
                 .vmin => v * @as(f64, @floatFromInt(@min(viewport.width, viewport.height))) / 100,
