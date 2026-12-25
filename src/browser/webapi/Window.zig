@@ -657,9 +657,8 @@ pub fn matchMedia(self: *const Window, query: []const u8, frame: *Frame) !*Media
 }
 
 pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]const u8, frame: *Frame) !*CSSStyleProperties {
-    // :before/:after get their own cache entry and no warning: our answer
-    // (the element's own computed style) is a reasonable default for the
-    // common probes
+    // ::before / ::after resolve through the pseudo-element cascade; other
+    // pseudo-elements fall back to the element's own computed style.
     const pseudo = Element.PseudoElement.parse(pseudo_element orelse "");
     const page = frame.page;
     const gop = try page.group.element_computed_styles.getOrPut(page.arena, .{ .element = element, .pseudo = pseudo });
@@ -667,7 +666,7 @@ pub fn getComputedStyle(_: *const Window, element: *Element, pseudo_element: ?[]
         if (pseudo == .other) {
             log.debug(.not_implemented, "window.GetComputedStyle", .{ .pseudo_element = pseudo_element.? });
         }
-        gop.value_ptr.* = try CSSStyleProperties.init(.{ .computed = element }, frame);
+        gop.value_ptr.* = try CSSStyleProperties.init(.{ .computed = .{ .element = element, .pseudo = pseudo } }, frame);
     }
     return gop.value_ptr.*;
 }

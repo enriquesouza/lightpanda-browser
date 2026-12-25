@@ -56,6 +56,27 @@
   @layer top { .rl-nothing { content: REVERT-LAYER; } }
   @layer top { .rl-important { content: revert-layer !important; } }
   .rl-important { content: "unlayered"; }
+
+  .pe-vars { --host-color: rgb(10, 20, 30); --own-label: "from-host"; color: rgb(1, 2, 3); }
+  .pe-vars::before { --own-label: "from-before"; content: var(--own-label); color: var(--host-color); display: block; font-size: 20px; }
+  .pe-vars::after { content: "after-only"; }
+
+  .pe-chain::before { --a: var(--b); --b: "chained" !important; content: var(--a); }
+  .pe-chain.pe-chain::before { --b: "lower-normal"; }
+  @layer base { .pe-layer::before { content: "from-base"; } }
+  @layer top { .pe-layer::before { content: "from-top"; } }
+  .pe-flex { display: flex; width: 200px; line-height: 2; }
+  .pe-flex::before { content: "f"; font-size: 20px; padding-top: 10%; }
+  .pe-grid { display: grid; }
+  .pe-grid::after { content: "g"; display: inline-flex; }
+  .pe-float::before { content: "fl"; float: left; }
+  .pe-abs::before { content: "ab"; position: absolute; }
+  .pe-inh-content { content: "host-c"; }
+  .pe-inh-content::before { content: inherit; }
+  .pe-inh-disp::before { content: "x"; display: inherit; }
+  .pe-pad-none { width: 200px; }
+  .pe-pad-none::before { content: initial; padding-top: 10%; }
+  .pe-pad-none::after { content: "x"; display: none; padding-top: 10%; }
 </style>
 
 <div id=plain></div>
@@ -98,6 +119,15 @@
 <div id=rl-inline class=rl-inline style="content: revert-layer"></div>
 <div id=rl-nothing class=rl-nothing></div>
 <div id=rl-important class=rl-important></div>
+<div id=pe-vars class=pe-vars></div>
+<div id=pe-chain class=pe-chain></div>
+<div id=pe-layer class=pe-layer></div>
+<div id=pe-flex class=pe-flex><span id=pe-inh-disp class=pe-inh-disp></span></div>
+<div id=pe-grid class=pe-grid></div>
+<div id=pe-float class=pe-float></div>
+<div id=pe-abs class=pe-abs></div>
+<div id=pe-inh-content class=pe-inh-content></div>
+<div id=pe-pad-none class=pe-pad-none></div>
 
 <script id=cascade>
 {
@@ -209,5 +239,51 @@
   document.body.appendChild(el);
   testing.expectEqual('"inserted"', getComputedStyle(el).content);
   testing.expectEqual('"a|b:1;c|d:2"', getComputedStyle($('#probe')).content);
+}
+</script>
+
+<script id=pseudoElements>
+{
+  // ::before / ::after and legacy :before / :after resolve their own cascade
+  testing.expectEqual('"pseudo"', getComputedStyle($('#pseudo'), '::before').content);
+  testing.expectEqual('"pseudo"', getComputedStyle($('#pseudo'), '::after').content);
+  testing.expectEqual('"pseudo"', getComputedStyle($('#pseudo'), ':before').content);
+  testing.expectEqual('"legacy"', getComputedStyle($('#legacy'), '::before').content);
+  testing.expectEqual('none', getComputedStyle($('#legacy'), '::after').content);
+  testing.expectEqual('"mixed"', getComputedStyle($('#mixed'), '::before').content);
+
+  // Custom properties declared on ::before override host values; host variables
+  // and inherited properties still fall through from the originating element.
+  const before = getComputedStyle($('#pe-vars'), '::before');
+  const after = getComputedStyle($('#pe-vars'), '::after');
+  testing.expectEqual('"from-before"', before.content);
+  testing.expectEqual('rgb(10, 20, 30)', before.color);
+  testing.expectEqual('block', before.display);
+  testing.expectEqual('20px', before.fontSize);
+  testing.expectEqual('"after-only"', after.content);
+  testing.expectEqual('rgb(1, 2, 3)', after.color);
+
+  // Chained pseudo var() with !important, @layer ordering, and content: inherit
+  testing.expectEqual('"chained"', getComputedStyle($('#pe-chain'), '::before').content);
+  testing.expectEqual('"from-top"', getComputedStyle($('#pe-layer'), '::before').content);
+  testing.expectEqual('"host-c"', getComputedStyle($('#pe-inh-content'), '::before').content);
+
+  // Flex/grid container blockification, float/position:absolute blockification,
+  // numeric line-height sized by pseudo font-size, and percentage paddingBase.
+  const flexBefore = getComputedStyle($('#pe-flex'), '::before');
+  testing.expectEqual('block', flexBefore.display);
+  testing.expectEqual('40px', flexBefore.lineHeight);
+  testing.expectEqual('20px', flexBefore.paddingTop);
+  testing.expectEqual('flex', getComputedStyle($('#pe-grid'), '::after').display);
+  testing.expectEqual('block', getComputedStyle($('#pe-float'), '::before').display);
+  testing.expectEqual('block', getComputedStyle($('#pe-abs'), '::before').display);
+  testing.expectEqual('block', getComputedStyle($('#pe-inh-disp'), '::before').display);
+  testing.expectEqual('10%', getComputedStyle($('#pe-pad-none'), '::before').paddingTop);
+  testing.expectEqual('10%', getComputedStyle($('#pe-pad-none'), '::after').paddingTop);
+
+  // Detached element returns initial values cleanly
+  const detached = document.createElement('div');
+  testing.expectEqual('none', getComputedStyle(detached, '::before').content);
+  testing.expectEqual('inline', getComputedStyle(detached, '::before').display);
 }
 </script>
