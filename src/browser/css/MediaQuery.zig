@@ -763,11 +763,16 @@ test "MediaQuery: absolute and viewport units" {
     try testing.expect(matches("(height: 100vh)", v));
     try testing.expect(matches("(50vw < width <= 100vw)", v));
 
+    // Font-relative ex and ch units resolve against the 16px initial font size.
+    try testing.expect(matches("(min-width: 1ex)", v));
+    try testing.expect(!matches("(min-width: 1000ex)", v));
+    try testing.expect(matches("(min-width: 1ch)", v));
+    try testing.expect(!matches("(min-width: 1000ch)", v));
+
     // Not lengths, or units we don't resolve: fail closed.
     try testing.expect(!matches("(min-width: 5deg)", v));
     try testing.expect(!matches("(min-width: 5%)", v));
     try testing.expect(!matches("(min-width: 5foo)", v));
-    try testing.expect(!matches("(min-width: 1ex)", v));
 }
 
 test "MediaQuery: range syntax" {

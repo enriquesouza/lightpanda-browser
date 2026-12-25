@@ -1909,7 +1909,13 @@ pub fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
     if (!self.isVisible(frame)) {
         return 0.0;
     }
-    return self.viewportAxis(frame, axis) orelse self.boxAxis(frame, axis);
+    if (self.viewportAxis(frame, axis)) |vp| {
+        return vp;
+    }
+    const box = self.boxAxis(frame, axis);
+    const owner = self.ownerFrame(frame) orelse return box;
+    const border = owner._style_manager.boxEdges(self, axis).border;
+    return @max(0, box - border);
 }
 
 /// Document.scrollSize, when self is the root scroller (see viewportAxis).
@@ -2190,14 +2196,20 @@ pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
     return null;
 }
 
-pub fn getClientTop(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientTop(self: *Element, frame: *Frame) f64 {
+    if (!self.isVisible(frame)) {
+        return 0.0;
+    }
+    const owner = self.ownerFrame(frame) orelse return 0.0;
+    return owner._style_manager.borderSide(self, .top);
 }
 
-pub fn getClientLeft(_: *Element) f64 {
-    // Border width - in our dummy layout, we don't apply borders to layout
-    return 0.0;
+pub fn getClientLeft(self: *Element, frame: *Frame) f64 {
+    if (!self.isVisible(frame)) {
+        return 0.0;
+    }
+    const owner = self.ownerFrame(frame) orelse return 0.0;
+    return owner._style_manager.borderSide(self, .left);
 }
 
 // An element sits to the right of the visible element siblings before it on
@@ -2317,6 +2329,7 @@ pub const LineCursor = struct {
     // auto margins
     items: f64 = 0,
     autos: f64 = 0,
+    before_checked: bool = false,
 
     pub const Mode = enum {
         // a flex row's item, a table cell: beside every sibling before it
@@ -2402,6 +2415,20 @@ pub const LineCursor = struct {
         if (self.mode == .row and self.gap == null) {
             // A display: contents parent's children are its box parent's items
             self.gap = if (self.text) |t| style_manager.gap(style_manager.boxElement(t.parent) orelse t.parent, .width) else 0;
+        }
+        if (self.before_checked == false) {
+            self.before_checked = true;
+            if (style_manager.has_pseudo_content) {
+                if (self.text) |t| {
+                    if (style_manager.pseudoBoxSize(t.parent, .before)) |pb| {
+                        if (self.mode == .row) {
+                            self.addItem(pb.width);
+                        } else if (!pb.is_block) {
+                            self.x += pb.width;
+                        }
+                    }
+                }
+            }
         }
         if (self.mode == .row) {
             if (self.text) |t| {

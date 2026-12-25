@@ -779,3 +779,63 @@
   gcol.remove();
 }
 </script>
+
+<style>
+  .ico-btn { display: inline-flex; gap: 6px; padding: 4px 8px; border: 2px solid #000; box-sizing: border-box; }
+  .ico-btn::before { content: ""; display: inline-block; width: 16px; height: 16px; }
+  .ico-label { width: 40px; height: 16px; }
+</style>
+
+<script id="borderEdgesAndPseudoContribution">
+{
+  // Author CSS border widths in content-box and border-box
+  const cb = document.createElement('div');
+  cb.style.cssText = 'width: 100px; height: 40px; border: 2px solid #000';
+  document.body.appendChild(cb);
+  testing.expectEqual(104, cb.getBoundingClientRect().width);
+  testing.expectEqual(44, cb.getBoundingClientRect().height);
+  testing.expectEqual(2, cb.clientLeft);
+  testing.expectEqual(2, cb.clientTop);
+  testing.expectEqual(100, cb.clientWidth);
+  testing.expectEqual(40, cb.clientHeight);
+  cb.remove();
+
+  const bb = document.createElement('div');
+  bb.style.cssText = 'width: 100px; height: 40px; padding: 5px; border: 3px solid #000; box-sizing: border-box';
+  bb.innerHTML = '<div id="bb-child" style="height: 10px"></div>';
+  document.body.appendChild(bb);
+  const bbRect = bb.getBoundingClientRect();
+  const bbChild = $('#bb-child').getBoundingClientRect();
+  testing.expectEqual(100, bbRect.width);
+  testing.expectEqual(40, bbRect.height);
+  testing.expectEqual(3, bb.clientLeft);
+  testing.expectEqual(94, bb.clientWidth);
+  testing.expectEqual(8, bbChild.left - bbRect.left);
+  testing.expectEqual(8, bbChild.top - bbRect.top);
+  testing.expectEqual(84, bbChild.width);
+  bb.remove();
+
+  // border-width without border-style contributes 0
+  const ns = document.createElement('div');
+  ns.style.cssText = 'width: 100px; border-width: 5px';
+  document.body.appendChild(ns);
+  testing.expectEqual(100, ns.getBoundingClientRect().width);
+  testing.expectEqual(0, ns.clientLeft);
+  ns.remove();
+
+  // ::before icon contribution inside an inline-flex button with gap + border
+  const btn = document.createElement('div');
+  btn.className = 'ico-btn';
+  btn.innerHTML = '<span id="ico-lbl" class="ico-label"></span>';
+  document.body.appendChild(btn);
+  const btnRect = btn.getBoundingClientRect();
+  const lblRect = $('#ico-lbl').getBoundingClientRect();
+  // width = 2*2 (border) + 2*8 (padding) + 16 (::before) + 6 (gap) + 40 (label) = 82
+  testing.expectEqual(82, btnRect.width);
+  // height = 2*2 (border) + 2*4 (padding) + 16 = 28
+  testing.expectEqual(28, btnRect.height);
+  // label left = border(2) + padding(8) + ::before(16) + gap(6) = 32
+  testing.expectEqual(32, lblRect.left - btnRect.left);
+  btn.remove();
+}
+</script>

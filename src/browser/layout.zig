@@ -97,12 +97,13 @@ pub fn boxWidth(self: *Element, owner: *Frame) f64 {
     return width;
 }
 
-// The padding on an axis's two sides together, and the box a declared size
-// is. Borders aren't modelled, so the padding is all there is between a
-// content box and its border box. Every size here is a border box's: the
-// content sits inside it at contentStart.
+// The padding and author borders on an axis's two sides together, and the
+// box a declared size is. Every size here is a border box's: the content sits
+// inside it at contentStart.
 const Edges = struct {
+    // padding + border (content box to border box delta)
     padding: f64,
+    border: f64 = 0,
     border_box: bool,
 
     // A percentage is of the containing block's width. A box's contribution
@@ -117,7 +118,9 @@ const Edges = struct {
             }
             padding = edges.padding.of(containingBlockWidth(el, owner));
         }
-        return .{ .padding = @max(0, padding), .border_box = edges.border_box };
+        const pad = @max(0, padding);
+        const border = @max(0, edges.border);
+        return .{ .padding = pad + border, .border = border, .border_box = edges.border_box };
     }
 
     // A declared size, as the border box's: one narrower than its padding
@@ -165,16 +168,15 @@ pub fn queryHeight(self: *Element, owner: *Frame) f64 {
 pub fn contentStart(self: *Element, comptime axis: Element.Axis, owner: *Frame) f64 {
     const style_manager = &owner._style_manager;
     const padding = style_manager.paddingStart(self, axis);
-    if (padding.fraction == 0 and padding.px == 0) {
+    const border = style_manager.borderStart(self, axis);
+    if (padding.fraction == 0 and padding.px == 0 and border == 0) {
         return 0;
     }
     if (style_manager.boxElement(self) != self) {
         return 0;
     }
-    if (padding.fraction == 0) {
-        return padding.px;
-    }
-    return @max(0, padding.of(containingBlockWidth(self, owner)));
+    const pad = if (padding.fraction == 0) padding.px else @max(0, padding.of(containingBlockWidth(self, owner)));
+    return pad + border;
 }
 
 /// The box's margin on one side: its left one moves it from where the flow
@@ -1772,6 +1774,20 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
     var row_items: usize = 0;
     var text: LineText(mode) = .{ .parent = self };
     var keeps_newlines: ?bool = null;
+    if (style_manager.has_pseudo_content) {
+        if (style_manager.pseudoBoxSize(self, .before)) |pb| {
+            if (item_per_line) {
+                widest = @max(widest, pb.width);
+            } else if (child_flow == .row) {
+                line += pb.width;
+                row_items += 1;
+            } else if (pb.is_block) {
+                widest = @max(widest, pb.width);
+            } else {
+                line += pb.width;
+            }
+        }
+    }
     var children: TreeWalker.FlatChildren = .init(self.asNode(), .{ .frame = owner });
     while (children.next()) |node| {
         const el = node.is(Element) orelse {
@@ -1831,6 +1847,23 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
         } else {
             widest = @max(widest, line + text.end(), width);
             line = 0;
+        }
+    }
+    if (style_manager.has_pseudo_content) {
+        if (style_manager.pseudoBoxSize(self, .after)) |pb| {
+            if (item_per_line) {
+                widest = @max(widest, snapWidth(text.end()), pb.width);
+            } else if (child_flow == .row) {
+                line = addRowText(line, &text, gap, &row_items);
+                if (row_items > 0) line += gap;
+                line += pb.width;
+                row_items += 1;
+            } else if (pb.is_block) {
+                widest = @max(widest, line + text.end(), pb.width);
+                line = 0;
+            } else {
+                line += pb.width;
+            }
         }
     }
     if (child_flow == .row) {
@@ -2108,11 +2141,13 @@ pub fn scrollSize(self: *Element, comptime axis: Element.Axis, owner: *Frame) f6
             return oracle.check("scrollSize", self, scrollSize, .{ self, axis, owner });
         }
     }
-    const padding = Edges.of(self, axis, true, owner).padding;
+    const edges = Edges.of(self, axis, true, owner);
+    const pad_only = @max(0, edges.padding - edges.border);
+    const border_start = owner._style_manager.borderStart(self, axis);
     const reach = positionedReach(self, owner);
     return switch (axis) {
-        .width => @max(boxWidth(self, owner), contentWidth(self, .scrollable, owner) + padding, reach.x),
-        .height => @max(boxHeight(self, owner), contentHeight(self, owner) + padding, reach.y),
+        .width => @max(@max(0, boxWidth(self, owner) - edges.border), contentWidth(self, .scrollable, owner) + pad_only, @max(0, reach.x - border_start)),
+        .height => @max(@max(0, boxHeight(self, owner) - edges.border), contentHeight(self, owner) + pad_only, @max(0, reach.y - border_start)),
     };
 }
 
@@ -4063,6 +4098,16 @@ fn measureContentHeight(self: *Element, owner: *Frame) f64 {
         if (style_manager.childFlow(box) == .grid) return 0;
     }
     const walks_through = flow.mode == .block or flow.mode == .grid;
+    if (style_manager.has_pseudo_content) {
+        if (style_manager.pseudoBoxSize(self, .before)) |pb| {
+            if (flow.mode == .block and pb.is_block) {
+                flow.offset += pb.height + flow.gap;
+                flow.trailing_gap = true;
+            } else {
+                flow.line = @max(flow.line, pb.height);
+            }
+        }
+    }
     var next = self.asNode().flatFirstChild(owner);
     // Whether next goes into the node (see flowNext)
     var through = false;
@@ -4162,6 +4207,17 @@ fn measureContentHeight(self: *Element, owner: *Frame) f64 {
     if (wrap) |w| {
         // Its lines share the last line's height with the inline boxes there
         flow.line = @max(flow.line, w.wrappedHeight());
+    }
+    if (style_manager.has_pseudo_content) {
+        if (style_manager.pseudoBoxSize(self, .after)) |pb| {
+            if (flow.mode == .block and pb.is_block) {
+                flow.offset += flow.line + pb.height + flow.gap;
+                flow.line = 0;
+                flow.trailing_gap = true;
+            } else {
+                flow.line = @max(flow.line, pb.height);
+            }
+        }
     }
     return flow.height(owner);
 }
