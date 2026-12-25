@@ -366,6 +366,7 @@ pub fn documentStateChanged(state: DocumentState, frame: *Frame) void {
 pub fn rulesChanged(frame: *Frame) void {
     styleChanged(frame, .rules);
     observers.scheduleResizeChecks(frame);
+    Element.Html.Image.scheduleLazyCheck(frame);
 }
 
 /// The host's children leave the flat tree until a slot takes them.
@@ -436,6 +437,7 @@ fn renderingChanged(frame: *Frame, cause: Cause) void {
 /// cascaded value, like an inline transform: only the layout observers look.
 fn layoutObserversChanged(frame: *Frame) void {
     observers.layoutChanged(frame, .all);
+    Element.Html.Image.scheduleLazyCheck(frame);
 }
 
 /// Stamps the cascade: any change that can alter a selector match or cascade

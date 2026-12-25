@@ -319,6 +319,10 @@ workers: std.ArrayList(*Worker) = .empty,
 // synchronous scripts and all iframes to be loaded. Scripts are handled by the
 // ScriptManager, so all scripts just count as 1 pending load.
 _pending_loads: u32,
+// Connected `<img loading="lazy">` elements whose fetch is currently deferred
+// (hidden or outside the viewport + margin), owned by this frame's `page_arena`.
+_deferred_lazy_images: std.ArrayList(*Element.Html.Image) = .empty,
+_lazy_check_scheduled: bool = false,
 
 _parent_notified: bool = false,
 
@@ -1631,6 +1635,7 @@ pub fn documentIsLoaded(self: *Frame) void {
         error.ExecutionTerminated => log.debug(.frame, "document is loaded", .{ .err = err, .type = self._type, .url = self.url }),
         else => log.err(.frame, "document is loaded", .{ .err = err, .type = self._type, .url = self.url }),
     };
+    Element.Html.Image.checkDeferredLazy(self);
 }
 
 fn _documentIsLoaded(self: *Frame) !void {
@@ -1755,6 +1760,7 @@ fn documentIsComplete(self: *Frame) void {
         self._maybe_meta_refresh = false;
         self.metaRefreshOnLoad();
     }
+    Element.Html.Image.scheduleLazyCheck(self);
 }
 
 fn _documentIsComplete(self: *Frame) !void {
@@ -3335,6 +3341,8 @@ fn disconnectShadowTrees(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot)
                     // drops its pending load/error event
                     Element.Html.Link.Build.disconnected(el, self) catch {};
                 }
+            } else if (el.is(Element.Html.Image) != null) {
+                Element.Html.Image.Build.disconnected(el, self) catch {};
             }
             if (el.hostedShadowRoot(self)) |inner| {
                 shadow_roots.append(self.call_arena, inner) catch |err| {
@@ -3372,7 +3380,9 @@ fn collectShadowReady(self: *Frame, shadow_roots: *std.ArrayList(*ShadowRoot), o
         var tw = TreeWalker.FullExcludeSelf.Elements.init(shadow_roots.items[i].asNode(), .{});
         while (tw.next()) |el| {
             // Not its scripts: those aren't run from here
-            if (el.is(IFrame) != null or el.is(Element.Html.Style) != null or el.is(Element.Html.Link) != null) {
+            if (el.is(IFrame) != null or el.is(Element.Html.Style) != null or el.is(Element.Html.Link) != null or
+                (el.is(Element.Html.Image) != null and el.as(Element.Html.Image)._lazy_deferred))
+            {
                 try out.append(self.call_arena, el.asNode());
             }
             if (el.hostedShadowRoot(self)) |shadow| {
@@ -3919,8 +3929,9 @@ pub fn nodeIsReadySubtree(self: *Frame, node: *Node) !void {
 fn hasReadyWork(node: *Node) bool {
     const el = node.is(Element) orelse return false;
     return switch (el.getTag()) {
-        // base: its Build.connected
+        // base: its Build.connected; img: deferred loading=lazy registration
         .script, .iframe, .meta, .link, .style, .base => true,
+        .img => if (el.is(Element.Html.Image)) |img| img._lazy_deferred else false,
         else => false,
     };
 }

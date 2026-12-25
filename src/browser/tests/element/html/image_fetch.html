@@ -344,3 +344,201 @@
     testing.expectEqual("error", from_source);
   });
 </script>
+
+<script id="img-loading-lazy-defers-and-loads-on-scroll-and-visible" type=module>
+  const state = await testing.async();
+
+  // Hidden (display: none) lazy image must defer until shown
+  const hidden = document.createElement("img");
+  hidden.loading = "lazy";
+  hidden.style.display = "none";
+  let hiddenLoaded = 0;
+  hidden.addEventListener("load", () => { hiddenLoaded += 1; });
+  hidden.src = "/images/small.png?lazy-hidden";
+  document.body.appendChild(hidden);
+
+  // Off-screen (> viewport + 1250px) lazy image must defer until scrolled into range
+  const spacer = document.createElement("div");
+  spacer.style.height = "4000px";
+  document.body.appendChild(spacer);
+  const below = document.createElement("img");
+  below.loading = "lazy";
+  let belowLoaded = 0;
+  below.addEventListener("load", () => { belowLoaded += 1; });
+  below.src = "/images/small.png?lazy-below";
+  document.body.appendChild(below);
+
+  await new Promise(r => setTimeout(r, 60));
+  const hiddenBeforeShow = hiddenLoaded;
+  const belowBeforeScroll = belowLoaded;
+
+  // Reveal hidden image -> triggers lazy load
+  const hiddenPromise = new Promise(r => hidden.addEventListener("load", r, { once: true }));
+  hidden.style.display = "block";
+  await hiddenPromise;
+
+  // Scroll near off-screen image -> triggers lazy load
+  const belowPromise = new Promise(r => below.addEventListener("load", r, { once: true }));
+  window.scrollTo(0, 3500);
+  await belowPromise;
+
+  // Duplicate same-URL setAttribute("src", ...) must NOT trigger duplicate load
+  let dupLoads = 0;
+  const dup = document.createElement("img");
+  dup.addEventListener("load", () => { dupLoads += 1; });
+  dup.src = "/images/small.png?dup-guard";
+  await new Promise(r => dup.addEventListener("load", r, { once: true }));
+  dup.setAttribute("src", "/images/small.png?dup-guard");
+  await new Promise(r => setTimeout(r, 50));
+
+  // Shadow DOM lazy image must also be tracked and load once revealed (no TreeWalker blind spot)
+  const shadowHost = document.createElement("div");
+  const shadow = shadowHost.attachShadow({ mode: "open" });
+  const shadowImg = document.createElement("img");
+  shadowImg.loading = "lazy";
+  shadowImg.style.display = "none";
+  let shadowLoaded = 0;
+  shadowImg.addEventListener("load", () => { shadowLoaded += 1; });
+  shadowImg.src = "/images/small.png?lazy-shadow";
+  shadow.appendChild(shadowImg);
+  document.body.appendChild(shadowHost);
+  await new Promise(r => setTimeout(r, 40));
+  const shadowBeforeShow = shadowLoaded;
+  const shadowPromise = new Promise(r => shadowImg.addEventListener("load", r, { once: true }));
+  shadowImg.style.display = "block";
+  await shadowPromise;
+
+  // Detached / removed lazy image stays deferred without leaking or breaking later checks
+  let detachedLoaded = 0;
+  let removedLoaded = 0;
+  const detached = new Image();
+  detached.loading = "lazy";
+  detached.addEventListener("load", () => { detachedLoaded += 1; });
+  detached.src = "/images/small.png?lazy-detached";
+  const removedImg = document.createElement("img");
+  removedImg.loading = "lazy";
+  removedImg.style.display = "none";
+  removedImg.addEventListener("load", () => { removedLoaded += 1; });
+  removedImg.src = "/images/small.png?lazy-removed";
+  document.body.appendChild(removedImg);
+  removedImg.remove();
+
+  // Non-HTML namespace <img> element must not crash hasReadyWork()
+  const svgImg = document.createElementNS("http://www.w3.org/2000/svg", "img");
+  document.body.appendChild(svgImg);
+  svgImg.remove();
+
+  // Dynamic loading="eager" immediately resumes a deferred lazy image
+  const eagerImg = document.createElement("img");
+  eagerImg.loading = "lazy";
+  eagerImg.style.display = "none";
+  let eagerLoaded = 0;
+  eagerImg.addEventListener("load", () => { eagerLoaded += 1; });
+  eagerImg.src = "/images/small.png?lazy-to-eager";
+  document.body.appendChild(eagerImg);
+  await new Promise(r => setTimeout(r, 40));
+  const eagerBefore = eagerLoaded;
+  const eagerPromise = new Promise(r => eagerImg.addEventListener("load", r, { once: true }));
+  eagerImg.loading = "eager";
+  await eagerPromise;
+
+  // Stylesheet rule change revealing a hidden lazy image triggers load via change.rulesChanged
+  const ruleImg = document.createElement("img");
+  ruleImg.loading = "lazy";
+  ruleImg.className = "lazy-rule-hide";
+  let ruleLoaded = 0;
+  ruleImg.addEventListener("load", () => { ruleLoaded += 1; });
+  const ruleStyle = document.createElement("style");
+  ruleStyle.textContent = ".lazy-rule-hide { display: none; }";
+  document.head.appendChild(ruleStyle);
+  ruleImg.src = "/images/small.png?lazy-rule";
+  document.body.appendChild(ruleImg);
+  await new Promise(r => setTimeout(r, 40));
+  const ruleBefore = ruleLoaded;
+  const rulePromise = new Promise(r => ruleImg.addEventListener("load", r, { once: true }));
+  ruleStyle.textContent = ".lazy-rule-hide { display: block; }";
+  await rulePromise;
+
+  // Broken (404) image re-assigned the same src MUST refetch (not skipped by dup guard)
+  let brokenErrors = 0;
+  const brokenImg = document.createElement("img");
+  brokenImg.addEventListener("error", () => { brokenErrors += 1; });
+  const err1 = new Promise(r => brokenImg.addEventListener("error", r, { once: true }));
+  brokenImg.src = "/images/404.png";
+  await err1;
+  const err2 = new Promise(r => brokenImg.addEventListener("error", r, { once: true }));
+  brokenImg.setAttribute("src", "/images/404.png");
+  await err2;
+
+  // Same-URL setAttribute("src", ...) on a deferred lazy image that is now visible must resume load
+  const sameSrcReveal = document.createElement("img");
+  sameSrcReveal.loading = "lazy";
+  sameSrcReveal.style.display = "none";
+  let sameSrcLoaded = 0;
+  sameSrcReveal.addEventListener("load", () => { sameSrcLoaded += 1; });
+  sameSrcReveal.src = "/images/small.png?lazy-same-src";
+  document.body.appendChild(sameSrcReveal);
+  await new Promise(r => setTimeout(r, 40));
+  const sameSrcBefore = sameSrcLoaded;
+  const sameSrcPromise = new Promise(r => sameSrcReveal.addEventListener("load", r, { once: true }));
+  sameSrcReveal.style.display = "block";
+  sameSrcReveal.setAttribute("src", "/images/small.png?lazy-same-src");
+  await sameSrcPromise;
+
+  // Deferred off-screen lazy image inside an iframe does NOT block the iframe's window.load
+  // and uses the iframe's own viewport height (innerHeight = 100, margin = 1250 -> threshold 1350px;
+  // 1500px would be in-range for the top-level 1080px viewport, proving iframe viewport is used).
+  const ifr = document.createElement("iframe");
+  ifr.style.cssText = "width: 300px; height: 100px; border: 0";
+  const ifrLoaded = new Promise(resolve => {
+    ifr.addEventListener("load", () => {
+      const img = ifr.contentDocument.getElementById("ifr-lazy");
+      resolve({ complete: img.complete, naturalWidth: img.naturalWidth, img });
+    }, { once: true });
+  });
+  ifr.srcdoc = '<!DOCTYPE html><body style="margin:0"><div style="height:1500px"></div><img id="ifr-lazy" loading="lazy" src="/images/small.png?ifr-lazy"></body>';
+  document.body.appendChild(ifr);
+  const ifrAtLoad = await ifrLoaded;
+  const ifrImgPromise = new Promise(r => ifrAtLoad.img.addEventListener("load", r, { once: true }));
+  ifr.contentWindow.scrollTo(0, 400);
+  await ifrImgPromise;
+  const ifrAfterScrollWidth = ifrAtLoad.img.naturalWidth;
+
+  window.scrollTo(0, 0);
+  hidden.remove();
+  spacer.remove();
+  below.remove();
+  dup.remove();
+  shadowHost.remove();
+  eagerImg.remove();
+  ruleImg.remove();
+  ruleStyle.remove();
+  brokenImg.remove();
+  sameSrcReveal.remove();
+  ifr.remove();
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual(0, hiddenBeforeShow);
+    testing.expectEqual(0, belowBeforeScroll);
+    testing.expectEqual(1, hiddenLoaded);
+    testing.expectEqual(1, belowLoaded);
+    testing.expectEqual(1, dupLoads);
+    testing.expectEqual(0, shadowBeforeShow);
+    testing.expectEqual(1, shadowLoaded);
+    testing.expectEqual(0, eagerBefore);
+    testing.expectEqual(1, eagerLoaded);
+    testing.expectEqual(0, ruleBefore);
+    testing.expectEqual(1, ruleLoaded);
+    testing.expectEqual(2, brokenErrors);
+    testing.expectEqual(0, sameSrcBefore);
+    testing.expectEqual(1, sameSrcLoaded);
+    testing.expectEqual(false, ifrAtLoad.complete);
+    testing.expectEqual(0, ifrAtLoad.naturalWidth);
+    testing.expectEqual(true, ifrAfterScrollWidth > 0);
+    testing.expectEqual(0, detachedLoaded);
+    testing.expectEqual(0, removedLoaded);
+    testing.expectEqual(false, detached.complete);
+    testing.expectEqual(false, removedImg.complete);
+  });
+</script>
