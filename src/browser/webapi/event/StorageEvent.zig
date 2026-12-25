@@ -43,6 +43,7 @@ const StorageEventOptions = struct {
     key: ?[]const u8 = null,
     newValue: ?[]const u8 = null,
     oldValue: ?[]const u8 = null,
+    storageArea: ?*Storage = null,
     url: []const u8 = "",
 };
 
@@ -73,6 +74,7 @@ fn initWithTrusted(arena: *lp.Arena, typ: String, _opts: ?Options, trusted: bool
             ._old_value = if (opts.oldValue) |v| try arena.dupe(u8, v) else null,
             ._new_value = if (opts.newValue) |v| try arena.dupe(u8, v) else null,
             ._url = try arena.dupe(u8, opts.url),
+            ._storage_area = opts.storageArea,
         },
     );
 
@@ -117,6 +119,7 @@ fn initStorageEvent(
     old_value: ?[]const u8,
     new_value: ?[]const u8,
     url: ?[]const u8,
+    storage_area: ?*Storage,
 ) !void {
     const event = self._proto;
     if (event._event_phase != .none) {
@@ -132,6 +135,7 @@ fn initStorageEvent(
     self._old_value = if (old_value) |v| try arena.dupe(u8, v) else null;
     self._new_value = if (new_value) |v| try arena.dupe(u8, v) else null;
     self._url = if (url) |u| try arena.dupe(u8, u) else "";
+    self._storage_area = storage_area;
 }
 
 pub const JsApi = struct {

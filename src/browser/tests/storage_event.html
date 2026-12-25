@@ -181,3 +181,35 @@ document.domain = document.domain;\
   await state.done(() => {});
 }
 </script>
+
+<script id="storage_event_constructor_and_init">
+{
+  const e1 = new StorageEvent('storage', {
+    key: 'k1',
+    oldValue: 'old',
+    newValue: 'new',
+    url: 'https://example.com/a',
+    storageArea: localStorage,
+  });
+  testing.expectEqual('k1', e1.key);
+  testing.expectEqual('old', e1.oldValue);
+  testing.expectEqual('new', e1.newValue);
+  testing.expectEqual('https://example.com/a', e1.url);
+  testing.expectEqual(localStorage, e1.storageArea);
+
+  const e2 = new StorageEvent('storage');
+  testing.expectEqual(null, e2.storageArea);
+
+  const e3 = document.createEvent('StorageEvent');
+  e3.initStorageEvent('storage', false, false, 'k2', 'o2', 'n2', 'https://example.com/b', sessionStorage);
+  testing.expectEqual('k2', e3.key);
+  testing.expectEqual('o2', e3.oldValue);
+  testing.expectEqual('n2', e3.newValue);
+  testing.expectEqual('https://example.com/b', e3.url);
+  testing.expectEqual(sessionStorage, e3.storageArea);
+
+  const e4 = document.createEvent('StorageEvent');
+  e4.initStorageEvent('storage', false, false, 'k3', null, 'n3', '');
+  testing.expectEqual(null, e4.storageArea);
+}
+</script>
