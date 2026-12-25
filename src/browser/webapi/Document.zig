@@ -1532,8 +1532,7 @@ const HitLevel = struct {
             };
             if (line_mode == null and facts.line == .float) {
                 x += layout.floatLeft(element, parent, owner);
-            }
-            if (line_mode) |mode| {
+            } else if (line_mode) |mode| {
                 if (level.cursor == null) {
                     level.cursor = .init(parent.asNode(), mode, frame);
                 }
@@ -1544,6 +1543,17 @@ const HitLevel = struct {
                     // the line again for this one
                     var cursor: Element.LineCursor = .init(parent.asNode(), mode, frame);
                     x += cursor.offsetOf(element.asNode(), owner);
+                }
+            } else if (facts.contents == false and facts.position != .absolute and facts.position != .fixed) {
+                // Mirror Element.horizontalPositionIn: apply flex-direction: column cross-axis alignment
+                // (align-items / align-self: center | end | RTL) so hit-testing matches getBoundingClientRect().
+                if (owner._style_manager.flexColumnCrossShift(element)) |cross| {
+                    const avail = layout.innerWidth(cross.column, owner);
+                    const item_outer = layout.boxWidth(element, owner) + layout.inlineMargins(element, owner);
+                    const free = avail - item_outer;
+                    if (cross.safe == false or free > 0) {
+                        x += free * cross.factor;
+                    }
                 }
             }
             break :blk x + parent_x;

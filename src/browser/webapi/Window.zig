@@ -813,6 +813,13 @@ pub fn fireOnlineChange(frame: *Frame, offline: bool) !void {
     return fireSimpleEvent(frame, if (offline) "offline" else "online", "online change");
 }
 
+// Fires `resize` at the frame's window when the layout viewport dimensions change
+// (e.g. via CDP Emulation.setDeviceMetricsOverride), matching Chromium Blink's
+// LocalDOMWindow resize dispatch.
+pub fn fireResize(frame: *Frame) !void {
+    return fireSimpleEvent(frame, "resize", "viewport resize");
+}
+
 fn fireSimpleEvent(frame: *Frame, name: []const u8, comptime context: []const u8) !void {
     if (frame.window._closed) {
         return;

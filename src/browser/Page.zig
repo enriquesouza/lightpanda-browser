@@ -160,8 +160,8 @@ pub fn getViewport(self: *const Page) Viewport {
     return self.session.getViewport();
 }
 
-pub fn viewportChanged(self: *Page) void {
-    self.frame.viewportChanged();
+pub fn viewportChanged(self: *Page, size_changed: bool) void {
+    self.frame.viewportChanged(size_changed);
 }
 
 // Initialize a Page and its root Frame, in `group_` (when a popup is joining

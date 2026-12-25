@@ -232,8 +232,11 @@ pub fn getViewport(self: *const Session) Viewport {
 }
 
 pub fn setViewportOverride(self: *Session, viewport: ?Viewport) void {
+    const prev = self.getViewport();
     self.viewport_override = viewport;
-    for (self.pages.items) |page| page.viewportChanged();
+    const next = self.getViewport();
+    const size_changed = prev.width != next.width or prev.height != next.height;
+    for (self.pages.items) |page| page.viewportChanged(size_changed);
 }
 
 // The client is borrowed and must outlive the session. Install it before

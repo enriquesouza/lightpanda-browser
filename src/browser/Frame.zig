@@ -602,7 +602,7 @@ pub fn resetLocalArena(self: *Frame) void {
     self.main_js.env.resetLocalArena();
 }
 
-pub fn viewportChanged(self: *Frame) void {
+pub fn viewportChanged(self: *Frame, size_changed: bool) void {
     self._style_manager.viewportChanged();
     observers.intersectionViewportMoved(self);
     // A box sized by the viewport resizes with it
@@ -611,9 +611,14 @@ pub fn viewportChanged(self: *Frame) void {
     while (i < self._media_query_lists.items.len) : (i += 1) {
         self._media_query_lists.items[i].viewportChanged();
     }
+    if (size_changed) {
+        Window.fireResize(self) catch |err| {
+            log.debug(.browser, "window resize", .{ .err = err });
+        };
+    }
     i = 0;
     while (i < self.child_frames.items.len) : (i += 1) {
-        self.child_frames.items[i].viewportChanged();
+        self.child_frames.items[i].viewportChanged(size_changed);
     }
 }
 

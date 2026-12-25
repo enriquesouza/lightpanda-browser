@@ -212,9 +212,12 @@ pub fn clearClipboard(self: *Browser) void {
 // The viewport every consumer should read: the runtime override if set,
 // otherwise the compile-time default.
 pub fn setViewportOverride(self: *Browser, viewport: ?Viewport) void {
+    const prev = self.getViewport();
     self.viewport_override = viewport;
+    const next = self.getViewport();
+    const size_changed = prev.width != next.width or prev.height != next.height;
     const session = &(self.session orelse return);
-    for (session.pages.items) |page| page.viewportChanged();
+    for (session.pages.items) |page| page.viewportChanged(size_changed);
 }
 
 pub fn getViewport(self: *const Browser) Viewport {
