@@ -2263,6 +2263,13 @@ pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) 
                     var cursor: LineCursor = .init(parent, mode, frame);
                     step_dx += cursor.offsetOf(current, owner);
                 }
+            } else if (owner._style_manager.flexColumnCrossShift(el)) |cross| {
+                const avail = layout.innerWidth(cross.column, owner);
+                const item_outer = layout.boxWidth(el, owner) + layout.inlineMargins(el, owner);
+                const free = avail - item_outer;
+                if (cross.safe == false or free > 0) {
+                    step_dx += free * cross.factor;
+                }
             }
             if (is_sticky) {
                 if (parent.is(Element)) |parent_el| {
@@ -2485,17 +2492,29 @@ pub const LineCursor = struct {
         }
         if (self.mode == .row) {
             self.addTextItem();
+            const row = if (self.text) |t| style_manager.boxElement(t.parent) orelse t.parent else null;
+            const is_rtl = if (row) |r| style_manager.isRtl(r) and style_manager.isFlexContainer(r) else false;
             // The node goes a gap after the item before it
-            const x = if (self.items > 0) self.x + self.gap.? else self.x;
-            const placed = space orelse return x;
-            var autos = self.autos;
-            if (placed.auto != 0) {
-                if (node.is(Element)) |el| {
-                    const left = style_manager.margin(el, .left) == .auto and style_manager.takesMargins(el);
-                    autos += @floatFromInt(@intFromBool(left));
+            const base_x = if (self.items > 0) self.x + self.gap.? else self.x;
+            const ltr_x = if (space) |placed| blk: {
+                var autos = self.autos;
+                if (placed.auto != 0) {
+                    if (node.is(Element)) |el| {
+                        const is_start_auto = if (is_rtl) style_manager.margin(el, .right) == .auto else style_manager.margin(el, .left) == .auto;
+                        const start_auto = is_start_auto and style_manager.takesMargins(el);
+                        autos += @floatFromInt(@intFromBool(start_auto));
+                    }
                 }
+                break :blk base_x + placed.lead + placed.between * self.items + placed.auto * autos;
+            } else base_x;
+            if (is_rtl) {
+                const outer_w: f64 = if (node.is(Element)) |el|
+                    (if (style_manager.widthSizing(el) == .contents) layout.contentsItemWidth(el, owner) else layout.boxWidth(el, owner) + layout.inlineMargins(el, owner))
+                else
+                    0;
+                return layout.innerWidth(row.?, owner) - ltr_x - outer_w;
             }
-            return x + placed.lead + placed.between * self.items + placed.auto * autos;
+            return ltr_x;
         }
         const cur_x = self.x + if (self.text) |*t| t.widthBefore() else 0;
         if (cur_x > 0) {
@@ -2597,16 +2616,27 @@ pub const LineCursor = struct {
             }
         }
         self.addTextItem();
-        const x = if (self.items > 0) self.x + self.gap.? else self.x;
-        const placed = space orelse return x;
-        var autos = self.autos;
-        if (placed.auto != 0) {
-            if (target.is(Element)) |el| {
-                const left = style_manager.margin(el, .left) == .auto and style_manager.takesMargins(el);
-                autos += @floatFromInt(@intFromBool(left));
+        const is_rtl = style_manager.isRtl(parent) and style_manager.isFlexContainer(parent);
+        const base_x = if (self.items > 0) self.x + self.gap.? else self.x;
+        const ltr_x = if (space) |placed| blk: {
+            var autos = self.autos;
+            if (placed.auto != 0) {
+                if (target.is(Element)) |el| {
+                    const is_start_auto = if (is_rtl) style_manager.margin(el, .right) == .auto else style_manager.margin(el, .left) == .auto;
+                    const start_auto = is_start_auto and style_manager.takesMargins(el);
+                    autos += @floatFromInt(@intFromBool(start_auto));
+                }
             }
+            break :blk base_x + placed.lead + placed.between * self.items + placed.auto * autos;
+        } else base_x;
+        if (is_rtl) {
+            const outer_w: f64 = if (target.is(Element)) |el|
+                (if (style_manager.widthSizing(el) == .contents) layout.contentsItemWidth(el, owner) else layout.boxWidth(el, owner) + layout.inlineMargins(el, owner))
+            else
+                0;
+            return layout.innerWidth(parent, owner) - ltr_x - outer_w;
         }
-        return x + placed.lead + placed.between * self.items + placed.auto * autos;
+        return ltr_x;
     }
 
     // A row's next item, a gap after the one before it

@@ -321,3 +321,51 @@
   wrap.remove();
 }
 </script>
+
+<script id="rtlFlexAndLogical">
+{
+  // dir="rtl" flex row + logical padding-inline-start matches Chromium
+  const rtl = document.createElement('div');
+  rtl.setAttribute('dir', 'rtl');
+  rtl.style.cssText = 'display: flex; width: 400px; gap: 10px; padding-inline-start: 20px; box-sizing: border-box';
+  rtl.innerHTML = '<div id="r1" style="width: 100px; height: 20px"></div><div id="r2" style="width: 80px; height: 20px"></div>';
+  document.body.appendChild(rtl);
+  const cs = getComputedStyle(rtl);
+  testing.expectEqual('rtl', cs.direction);
+  testing.expectEqual('0px', cs.paddingLeft);
+  testing.expectEqual('20px', cs.paddingRight);
+  const rtlRect = rtl.getBoundingClientRect();
+  const r1 = $('#r1').getBoundingClientRect();
+  const r2 = $('#r2').getBoundingClientRect();
+  testing.expectEqual(280, r1.left - rtlRect.left);
+  testing.expectEqual(190, r2.left - rtlRect.left);
+
+  // Inherited direction: rtl on flex column cross axis aligns start to right
+  const rtlBlock = document.createElement('div');
+  rtlBlock.setAttribute('dir', 'rtl');
+  const col = document.createElement('div');
+  col.style.cssText = 'display: flex; flex-direction: column; width: 300px';
+  col.innerHTML = '<div id="rc1" style="width: 100px; height: 20px"></div><div id="rc2" style="width: 100px; height: 20px; align-self: flex-end"></div>';
+  rtlBlock.appendChild(col);
+  document.body.appendChild(rtlBlock);
+  testing.expectEqual('rtl', getComputedStyle(col).direction);
+  const colRect = col.getBoundingClientRect();
+  testing.expectEqual(200, $('#rc1').getBoundingClientRect().left - colRect.left);
+  testing.expectEqual(0, $('#rc2').getBoundingClientRect().left - colRect.left);
+
+  // Wrapping RTL flex row places items right-to-left on each line
+  const wr = document.createElement('div');
+  wr.setAttribute('dir', 'rtl');
+  wr.style.cssText = 'display: flex; flex-wrap: wrap; width: 200px; gap: 10px';
+  wr.innerHTML = '<div id="rw1" style="width: 120px; height: 20px"></div><div id="rw2" style="width: 120px; height: 20px"></div>';
+  document.body.appendChild(wr);
+  const wrRect = wr.getBoundingClientRect();
+  testing.expectEqual(80, $('#rw1').getBoundingClientRect().left - wrRect.left);
+  testing.expectEqual(80, $('#rw2').getBoundingClientRect().left - wrRect.left);
+  testing.expectEqual(30, $('#rw2').getBoundingClientRect().top - $('#rw1').getBoundingClientRect().top);
+
+  rtl.remove();
+  rtlBlock.remove();
+  wr.remove();
+}
+</script>

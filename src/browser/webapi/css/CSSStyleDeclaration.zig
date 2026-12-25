@@ -375,6 +375,7 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
             },
             // Inherited: the nearest declaration up the tree wins.
             .@"text-transform" => return style_manager.textTransform(element).keyword(),
+            .direction => return if (style_manager.isRtl(element)) "rtl" else "ltr",
             .position => return style_manager.position(element).keyword(),
             else => {},
         }
@@ -431,6 +432,25 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
                 // Margins are stored as f32: printed at that precision,
                 // 21.44 reads as 21.44
                 return frame.local_arena.print("{d}px", .{@as(f32, @floatCast(used))}) catch "0px";
+            }
+        },
+        .@"padding-top", .@"padding-right", .@"padding-bottom", .@"padding-left" => {
+            if (element.hasLayoutBox(frame) and !style_manager.hasDisplayContents(element) and !style_manager.isPlainInline(element)) {
+                const is_inner_svg = element._type == .svg and (if (element.asNode().parentElement()) |p| p._type == .svg else false);
+                if (!is_inner_svg) {
+                    const pad = switch (id) {
+                        .@"padding-top" => style_manager.paddingSide(element, .top),
+                        .@"padding-right" => style_manager.paddingSide(element, .right),
+                        .@"padding-bottom" => style_manager.paddingSide(element, .bottom),
+                        .@"padding-left" => style_manager.paddingSide(element, .left),
+                        else => unreachable,
+                    };
+                    const px = @max(0, if (pad.fraction != 0) pad.of(layout.containingBlockWidth(element, owner)) else pad.px);
+                    var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+                    lengths.writeNumber(&buf.writer, px) catch return "0px";
+                    buf.writer.writeAll("px") catch return "0px";
+                    return buf.written();
+                }
             }
         },
         .top => if (computedInset(.vertical, .start, element, style_manager, owner, frame)) |value| return value,

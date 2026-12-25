@@ -1164,7 +1164,7 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
 const always_read = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
     .{"class"}, .{"id"},      .{"style"}, .{"hidden"}, .{"type"},
     .{"open"},  .{"popover"}, .{"width"}, .{"height"}, .{"font-size"},
-    .{"clear"},
+    .{"clear"}, .{"dir"},
     .{"size"}, .{"cols"}, .{"rows"}, // all 3 are used for a control's natural size
     .{"multiple"}, // a select's: a menu list or a list box (inMenuList)
     .{"viewBox"}, // an outer <svg>'s natural ratio
@@ -5352,17 +5352,23 @@ pub fn boxEdges(self: *StyleManager, el: *Element, comptime axis: Element.Axis) 
 /// sits inside its border box. A percentage is of the containing block's
 /// width, on both axes.
 pub fn paddingStart(self: *StyleManager, el: *Element, comptime axis: Element.Axis) Percent {
+    return self.paddingSide(el, switch (axis) {
+        .width => .left,
+        .height => .top,
+    });
+}
+
+/// el's padding on `side` (resolved from physical and logical declarations).
+pub fn paddingSide(self: *StyleManager, el: *Element, comptime side: Side) Percent {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{ .fraction = 0 };
-    const field = switch (axis) {
-        .width => "padding_left",
-        .height => "padding_top",
+    const field = "padding_" ++ @tagName(side);
+    const id: properties.Id = switch (side) {
+        .top => .@"padding-top",
+        .right => .@"padding-right",
+        .bottom => .@"padding-bottom",
+        .left => .@"padding-left",
     };
-    const id: properties.Id = switch (axis) {
-        .width => .@"padding-left",
-        .height => .@"padding-top",
-    };
-    // One value: a position walk reads this for every box it passes
     const start = self.geometry.ownProp(self.arena.allocator(), el, field, self.frame);
     if (start.isNone()) {
         return .{ .fraction = 0 };
@@ -5372,6 +5378,15 @@ pub fn paddingStart(self: *StyleManager, el: *Element, comptime axis: Element.Ax
     }
     if (start.unit == .expr) {
         if (self.evalMathLinear(el, id)) |p| {
+            return if (p.fraction != 0) p else .{ .fraction = 0, .px = @max(0, p.px) };
+        }
+        const logical_id: properties.Id = switch (side) {
+            .top => .@"padding-block-start",
+            .bottom => .@"padding-block-end",
+            .left => if (self.visibilityProps(el).rtl) .@"padding-inline-end" else .@"padding-inline-start",
+            .right => if (self.visibilityProps(el).rtl) .@"padding-inline-start" else .@"padding-inline-end",
+        };
+        if (self.evalMathLinear(el, logical_id)) |p| {
             return if (p.fraction != 0) p else .{ .fraction = 0, .px = @max(0, p.px) };
         }
         return .{ .fraction = 0 };
@@ -5995,6 +6010,59 @@ pub fn placesGrid(self: *StyleManager, node: *Node) bool {
     const parent = node.flatTreeParentElement(self.frame) orelse return false;
     const grid = self.boxElement(parent) orelse return false;
     return self.visibilityProps(grid).display == .grid and self.isPlacedIn(node, self.gridProps(grid));
+}
+
+/// Whether `el`'s computed `direction` is `rtl` (from CSS `direction` or HTML `dir`).
+pub fn isRtl(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.visibilityProps(el).rtl;
+}
+
+/// Whether `el` is a CSS flex container (`display: flex` or `inline-flex`).
+pub fn isFlexContainer(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.visibilityProps(el).display == .flex;
+}
+
+/// Horizontal cross-axis shift of a `flex-direction: column` item (factor of
+/// free width, 0 when aligned to the physical left or when auto margins take
+/// the free space). Accounts for RTL flipping `start`/`end`.
+pub const ColumnCrossShift = struct {
+    column: *Element,
+    factor: f64,
+    safe: bool,
+};
+
+pub fn flexColumnCrossShift(self: *StyleManager, el: *Element) ?ColumnCrossShift {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const own = self.visibilityProps(el);
+    if (own.item_of != .other or own.position.outOfFlow() or boxGenerated(el, own) == false) {
+        return null;
+    }
+    const column = self.boxParent(el) orelse return null;
+    const col_props = self.visibilityProps(column);
+    if (col_props.display != .flex or col_props.flex_column == false) {
+        return null;
+    }
+    const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
+    if (left.unit == .auto or right.unit == .auto) {
+        return null;
+    }
+    const alignment = if (own.align_self == .auto) col_props.align_items else own.align_self;
+    const is_rtl = col_props.rtl;
+    const factor: f64 = switch (alignment) {
+        .auto, .stretch, .start => if (is_rtl) 1 else return null,
+        .center, .safe_center => 0.5,
+        .end, .safe_end => if (is_rtl) return null else 1,
+    };
+    return .{
+        .column = column,
+        .factor = factor,
+        .safe = alignment == .safe_center or alignment == .safe_end,
+    };
 }
 
 /// Whether `el` is a CSS grid container (`display: grid` or `inline-grid`).
@@ -10056,7 +10124,7 @@ pub const Calc = struct {
 const Visibility = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float", "content-visibility" };
+        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "direction", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float", "content-visibility" };
 
         const reaches = [_]Reach.Field{
             .{ .field = "visibility_hidden", .reach = .none, .properties = &.{"visibility"} },
@@ -10075,6 +10143,7 @@ const Visibility = struct {
         visibility_hidden: ??bool = null,
         opacity_zero: ?bool = null,
         pointer_events_none: ??bool = null,
+        rtl: ??bool = null,
         position: ?Position = null,
         float: ?Float = null,
         // TODO (maybe): model 'auto' (we treat it as visible).
@@ -10127,6 +10196,9 @@ const Visibility = struct {
                         "bounding-box",
                     });
                 },
+                .direction => {
+                    self.rtl = parseInheritedFlag(value, &.{"rtl"}, &.{ "ltr", "initial" });
+                },
                 .position => {
                     self.position = Position.parse(value);
                 },
@@ -10174,6 +10246,7 @@ const Visibility = struct {
         visibility_hidden: ?bool = null,
         opacity_zero: bool = false,
         pointer_events_none: ?bool = null,
+        rtl: ?bool = null,
         // see Node.isOutsideFlatTree. Hidden like display:none
         outside_flat_tree: bool = false,
         // Not rendered whatever an author rule sets its display to: <noscript>
@@ -10232,7 +10305,8 @@ const Visibility = struct {
         // A <br> that breaks its line (see FlowRole.line_break): not in a
         // flex or grid container, whose items are blockified
         line_break: bool = false,
-        _: u25 = 0,
+        rtl: bool = false, // inherited (CSS direction / HTML dir)
+        _: u24 = 0,
 
         fn resolve(own: Cascaded, parent: Computed) Computed {
             const inherits = own.keyword == .inherit;
@@ -10252,6 +10326,7 @@ const Visibility = struct {
                 .align_self = own.align_self,
                 .visibility_hidden = own.visibility_hidden orelse parent.visibility_hidden,
                 .pointer_events_none = own.pointer_events_none orelse parent.pointer_events_none,
+                .rtl = own.rtl orelse parent.rtl,
                 .in_display_none = kind == .none or own.outside_flat_tree or parent.in_display_none,
                 .in_opacity_zero = own.opacity_zero or parent.in_opacity_zero,
                 .position = own.position,
@@ -10307,6 +10382,16 @@ const Visibility = struct {
     pub fn finish(p: *Cascaded, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
         p.outside_flat_tree = el.asNode().isOutsideFlatTree();
         p.never_rendered = neverRendered(el);
+        // HTML presentational hint: dir="rtl" / dir="ltr" (author `direction` wins)
+        if (priorities.get(.rtl) == 0) {
+            if (el.getAttributeInterned("dir")) |dir_attr| {
+                if (std.ascii.eqlIgnoreCase(dir_attr, "rtl")) {
+                    p.rtl = true;
+                } else if (std.ascii.eqlIgnoreCase(dir_attr, "ltr")) {
+                    p.rtl = false;
+                }
+            }
+        }
         // [hidden=until-found i]:not(embed) { content-visibility: hidden }
         if (priorities.get(.content_hidden) == 0 and el.isHiddenUntilFound()) {
             p.content_hidden = true;
@@ -10442,16 +10527,22 @@ const Geometry = struct {
         max_height: ?Length = null,
         margin_left: ?Length = null,
         margin_right: ?Length = null,
+        margin_inline_start: ?Length = null,
+        margin_inline_end: ?Length = null,
         margin_top: ?Length = null,
         margin_bottom: ?Length = null,
         left: ?Length = null,
         right: ?Length = null,
+        inset_inline_start: ?Length = null,
+        inset_inline_end: ?Length = null,
         top: ?Length = null,
         bottom: ?Length = null,
         padding_top: ?Length = null,
         padding_right: ?Length = null,
         padding_bottom: ?Length = null,
         padding_left: ?Length = null,
+        padding_inline_start: ?Length = null,
+        padding_inline_end: ?Length = null,
         aspect_ratio: ?Ratio = null,
         aspect_ratio_auto: ?bool = null,
         clear_left: ?bool = null,
@@ -10498,8 +10589,8 @@ const Geometry = struct {
                 },
                 .@"margin-inline" => {
                     const sides = inlineSides(value, Length.parseMargin) orelse return;
-                    self.margin_left = sides.left;
-                    self.margin_right = sides.right;
+                    self.margin_inline_start = sides.left;
+                    self.margin_inline_end = sides.right;
                 },
                 .inset => {
                     const sides = boxSides(value, Length.parseEdge) orelse return;
@@ -10521,20 +10612,32 @@ const Geometry = struct {
                 },
                 .@"inset-inline" => {
                     const sides = inlineSides(value, Length.parseEdge) orelse return;
-                    self.left = sides.left;
-                    self.right = sides.right;
+                    self.inset_inline_start = sides.left;
+                    self.inset_inline_end = sides.right;
                 },
-                .left, .@"inset-inline-start" => {
+                .left => {
                     self.left = Length.parseEdge(value);
                 },
-                .right, .@"inset-inline-end" => {
+                .right => {
                     self.right = Length.parseEdge(value);
                 },
-                .@"margin-left", .@"margin-inline-start" => {
+                .@"inset-inline-start" => {
+                    self.inset_inline_start = Length.parseEdge(value);
+                },
+                .@"inset-inline-end" => {
+                    self.inset_inline_end = Length.parseEdge(value);
+                },
+                .@"margin-left" => {
                     self.margin_left = Length.parseMargin(value);
                 },
-                .@"margin-right", .@"margin-inline-end" => {
+                .@"margin-right" => {
                     self.margin_right = Length.parseMargin(value);
+                },
+                .@"margin-inline-start" => {
+                    self.margin_inline_start = Length.parseMargin(value);
+                },
+                .@"margin-inline-end" => {
+                    self.margin_inline_end = Length.parseMargin(value);
                 },
                 .@"margin-top", .@"margin-block-start" => {
                     self.margin_top = Length.parseMargin(value);
@@ -10585,8 +10688,8 @@ const Geometry = struct {
                 },
                 .@"padding-inline" => {
                     const sides = inlineSides(value, Length.parseEdge) orelse return;
-                    self.padding_left = sides.left;
-                    self.padding_right = sides.right;
+                    self.padding_inline_start = sides.left;
+                    self.padding_inline_end = sides.right;
                 },
                 .@"padding-block" => {
                     const sides = inlineSides(value, Length.parseEdge) orelse return;
@@ -10596,14 +10699,20 @@ const Geometry = struct {
                 .@"padding-top", .@"padding-block-start" => {
                     self.padding_top = Length.parseEdge(value);
                 },
-                .@"padding-right", .@"padding-inline-end" => {
+                .@"padding-right" => {
                     self.padding_right = Length.parseEdge(value);
                 },
                 .@"padding-bottom", .@"padding-block-end" => {
                     self.padding_bottom = Length.parseEdge(value);
                 },
-                .@"padding-left", .@"padding-inline-start" => {
+                .@"padding-left" => {
                     self.padding_left = Length.parseEdge(value);
+                },
+                .@"padding-inline-start" => {
+                    self.padding_inline_start = Length.parseEdge(value);
+                },
+                .@"padding-inline-end" => {
+                    self.padding_inline_end = Length.parseEdge(value);
                 },
                 .@"box-sizing" => {
                     const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
@@ -10816,15 +10925,43 @@ const Geometry = struct {
     // attributes: author-level hints. Any declaration beats both, `height:
     // auto` included.
     pub fn finish(p: *Computed, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
+        const rtl = frame._style_manager.isRtl(el);
+        const m_start_p = priorities.get(.margin_inline_start);
+        const m_end_p = priorities.get(.margin_inline_end);
+        const i_start_p = priorities.get(.inset_inline_start);
+        const i_end_p = priorities.get(.inset_inline_end);
+        const p_start_p = priorities.get(.padding_inline_start);
+        const p_end_p = priorities.get(.padding_inline_end);
+        const eff_m_left_p = if (rtl) @max(priorities.get(.margin_left), m_end_p) else @max(priorities.get(.margin_left), m_start_p);
+        const eff_m_right_p = if (rtl) @max(priorities.get(.margin_right), m_start_p) else @max(priorities.get(.margin_right), m_end_p);
+        const eff_p_left_p = if (rtl) @max(priorities.get(.padding_left), p_end_p) else @max(priorities.get(.padding_left), p_start_p);
+        const eff_p_right_p = if (rtl) @max(priorities.get(.padding_right), p_start_p) else @max(priorities.get(.padding_right), p_end_p);
+        if (rtl) {
+            if (m_start_p > priorities.get(.margin_right)) p.margin_right = p.margin_inline_start;
+            if (m_end_p > priorities.get(.margin_left)) p.margin_left = p.margin_inline_end;
+            if (i_start_p > priorities.get(.right)) p.right = p.inset_inline_start;
+            if (i_end_p > priorities.get(.left)) p.left = p.inset_inline_end;
+            if (p_start_p > priorities.get(.padding_right)) p.padding_right = p.padding_inline_start;
+            if (p_end_p > priorities.get(.padding_left)) p.padding_left = p.padding_inline_end;
+        } else {
+            if (m_start_p > priorities.get(.margin_left)) p.margin_left = p.margin_inline_start;
+            if (m_end_p > priorities.get(.margin_right)) p.margin_right = p.margin_inline_end;
+            if (i_start_p > priorities.get(.left)) p.left = p.inset_inline_start;
+            if (i_end_p > priorities.get(.right)) p.right = p.inset_inline_end;
+            if (p_start_p > priorities.get(.padding_left)) p.padding_left = p.padding_inline_start;
+            if (p_end_p > priorities.get(.padding_right)) p.padding_right = p.padding_inline_end;
+        }
         if (p.min_height.percentage() != null or p.max_height.percentage() != null or p.min_height.unit == .expr or p.max_height.unit == .expr) {
             frame._style_manager.has_percent_height_limit = true;
         }
         if (uaEdges(el, frame)) |ua| {
+            const margin_prios = [4]u64{ priorities.get(.margin_top), eff_m_right_p, priorities.get(.margin_bottom), eff_m_left_p };
+            const padding_prios = [4]u64{ priorities.get(.padding_top), eff_p_right_p, priorities.get(.padding_bottom), eff_p_left_p };
             inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| {
-                if (priorities.get(@field(Field, "margin_" ++ side)) == 0) {
+                if (margin_prios[i] == 0) {
                     @field(p, "margin_" ++ side) = ua.margin[i];
                 }
-                if (priorities.get(@field(Field, "padding_" ++ side)) == 0) {
+                if (padding_prios[i] == 0) {
                     @field(p, "padding_" ++ side) = ua.padding[i];
                 }
             }
@@ -10988,7 +11125,7 @@ const Geometry = struct {
 
     // One field, not two bools: every matching rule pays for each field
     const BoxSizing = enum(u2) { content_box, border_box, inherit };
-    const Computed = packed struct(u761) {
+    const Computed = packed struct(u977) {
         overflow_x_scrolls: bool = false,
         overflow_x_clips: bool = false,
         overflow_y_clips: bool = false,
@@ -11015,6 +11152,8 @@ const Geometry = struct {
         // layout are 0
         margin_left: Length = .{ .unit = .px },
         margin_right: Length = .{ .unit = .px },
+        margin_inline_start: Length = .{},
+        margin_inline_end: Length = .{},
         // auto is 0, except between a positioned box's insets (see
         // layout.Anchor)
         margin_top: Length = .{ .unit = .px },
@@ -11022,6 +11161,8 @@ const Geometry = struct {
         // Positioned boxes only; auto, and values that need layout, are auto
         left: Length = .{},
         right: Length = .{},
+        inset_inline_start: Length = .{},
+        inset_inline_end: Length = .{},
         top: Length = .{},
         bottom: Length = .{},
         // Values that need layout are 0, and so is a negative one once
@@ -11030,6 +11171,8 @@ const Geometry = struct {
         padding_right: Length = .{},
         padding_bottom: Length = .{},
         padding_left: Length = .{},
+        padding_inline_start: Length = .{},
+        padding_inline_end: Length = .{},
         // aspect-ratio. Without `auto`, it's of the box box-sizing names,
         // with it of the content box.
         aspect_ratio: Ratio = .{},
@@ -13119,12 +13262,29 @@ fn Slots(comptime Declared: type) type {
         // longhands: the sides a four-side shorthand was written after
         // (`margin-left: 5px; margin: 0`) would win over it.
         fn dropSides(self: *Self, id: properties.Id, important: bool) void {
-            const shorthand = properties.boxShorthand(id) orelse return;
-            for (shorthand.sides) |side| {
-                const slot = slot_of[@backingInt(side)];
-                if (slot != untracked and self.set.isSet(slot) and (important or self.slots[slot].important == false)) {
-                    self.set.unset(slot);
+            if (properties.boxShorthand(id)) |shorthand| {
+                for (shorthand.sides) |side| {
+                    self.dropSlot(side, important);
                 }
+            }
+            const extra: []const properties.Id = switch (id) {
+                .padding => &.{ .@"padding-inline", .@"padding-inline-start", .@"padding-inline-end", .@"padding-block", .@"padding-block-start", .@"padding-block-end" },
+                .@"padding-inline" => &.{ .@"padding-inline-start", .@"padding-inline-end" },
+                .margin => &.{ .@"margin-inline", .@"margin-inline-start", .@"margin-inline-end", .@"margin-block", .@"margin-block-start", .@"margin-block-end" },
+                .@"margin-inline" => &.{ .@"margin-inline-start", .@"margin-inline-end" },
+                .inset => &.{ .@"inset-inline", .@"inset-inline-start", .@"inset-inline-end", .@"inset-block", .@"inset-block-start", .@"inset-block-end" },
+                .@"inset-inline" => &.{ .@"inset-inline-start", .@"inset-inline-end" },
+                else => &.{},
+            };
+            for (extra) |side| {
+                self.dropSlot(side, important);
+            }
+        }
+
+        fn dropSlot(self: *Self, side: properties.Id, important: bool) void {
+            const slot = slot_of[@backingInt(side)];
+            if (slot != untracked and self.set.isSet(slot) and (important or self.slots[slot].important == false)) {
+                self.set.unset(slot);
             }
         }
 

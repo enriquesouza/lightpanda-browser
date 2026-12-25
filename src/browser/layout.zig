@@ -1435,19 +1435,28 @@ pub fn wrappedLeft(el: *Element, row: *Element, owner: *Frame) ?f64 {
     }
     const line = item.line;
     const free = @max(0, item.available - line.width);
-    if (line.autos > 0) {
-        const left_auto: f64 = @floatFromInt(@intFromBool(style_manager.margin(el, .left) == .auto));
-        return s.left + free * (s.autos_before + left_auto) / line.autos;
-    }
-    const row_style = style_manager.flexRow(row) orelse return s.left;
-    return s.left + switch (row_style.justify) {
-        .start, .stretch => @as(f64, 0),
-        .center => free / 2,
-        .end => free,
-        .space_between => if (line.count > 1) free * s.index / (line.count - 1) else 0,
-        .space_evenly => free * (s.index + 1) / (line.count + 1),
-        .space_around => free * (s.index + 0.5) / line.count,
+    const is_rtl = style_manager.isRtl(row);
+    const ltr_x = blk: {
+        if (line.autos > 0) {
+            const is_start_auto = if (is_rtl) style_manager.margin(el, .right) == .auto else style_manager.margin(el, .left) == .auto;
+            const start_auto: f64 = @floatFromInt(@intFromBool(is_start_auto));
+            break :blk s.left + free * (s.autos_before + start_auto) / line.autos;
+        }
+        const row_style = style_manager.flexRow(row) orelse break :blk s.left;
+        break :blk s.left + switch (row_style.justify) {
+            .start, .stretch => @as(f64, 0),
+            .center => free / 2,
+            .end => free,
+            .space_between => if (line.count > 1) free * s.index / (line.count - 1) else 0,
+            .space_evenly => free * (s.index + 1) / (line.count + 1),
+            .space_around => free * (s.index + 0.5) / line.count,
+        };
     };
+    if (is_rtl) {
+        const outer_w = boxWidth(el, owner) + inlineMargins(el, owner);
+        return item.available - ltr_x - outer_w;
+    }
+    return ltr_x;
 }
 
 // The next child of a flex row that is one of its items: rendered and in flow.
@@ -2369,6 +2378,13 @@ fn originStep(el: *Element, self: *Element, owner: *Frame, frame: *Frame) Origin
         } else {
             var cursor: Element.LineCursor = .init(parent.asNode(), mode, frame);
             delta.x += cursor.offsetOf(el.asNode(), owner);
+        }
+    } else if (style_manager.flexColumnCrossShift(el)) |cross| {
+        const avail = innerWidth(cross.column, owner);
+        const item_outer = boxWidth(el, owner) + inlineMargins(el, owner);
+        const free = avail - item_outer;
+        if (cross.safe == false or free > 0) {
+            delta.x += free * cross.factor;
         }
     }
     return .{ .delta = .{ .origin = delta, .moved = moved }, .up = parent };
