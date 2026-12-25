@@ -207,3 +207,36 @@
   });
 }
 </script>
+
+<script id="uniform_array_bounds">
+{
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl2');
+  const vs = gl.createShader(gl.VERTEX_SHADER);
+  gl.shaderSource(vs, `#version 300 es
+    uniform float uScalar;
+    uniform vec4[2] uArr;
+    uniform vec4[3] uMat[2];
+    void main() { gl_Position = uArr[0] + uMat[0][0] * uScalar; }
+  `);
+  gl.compileShader(vs);
+  const fs = gl.createShader(gl.FRAGMENT_SHADER);
+  gl.shaderSource(fs, '#version 300 es\nprecision mediump float;\nout vec4 c;\nvoid main(){ c = vec4(1.0); }');
+  gl.compileShader(fs);
+  const prog = gl.createProgram();
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+
+  testing.expectTrue(gl.getUniformLocation(prog, 'uScalar') !== null);
+  testing.expectEqual(null, gl.getUniformLocation(prog, 'uScalar[0]'));
+  testing.expectTrue(gl.getUniformLocation(prog, 'uArr') !== null);
+  testing.expectTrue(gl.getUniformLocation(prog, 'uArr[0]') !== null);
+  testing.expectTrue(gl.getUniformLocation(prog, 'uArr[1]') !== null);
+  testing.expectEqual(null, gl.getUniformLocation(prog, 'uArr[2]'));
+  testing.expectEqual(null, gl.getUniformLocation(prog, 'uArr[0][0]'));
+  testing.expectTrue(gl.getUniformLocation(prog, 'uMat[1][2]') !== null);
+  testing.expectEqual(null, gl.getUniformLocation(prog, 'uMat[2][0]'));
+  testing.expectEqual(null, gl.getUniformLocation(prog, 'uMat[0][3]'));
+}
+</script>

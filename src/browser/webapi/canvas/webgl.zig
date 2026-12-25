@@ -60,10 +60,18 @@ pub const WebGLShader = struct {
     };
 };
 
+pub const UniformDecl = struct {
+    name: []const u8,
+    /// Array dimensions from outermost to innermost (empty for non-arrays).
+    /// `null` means the bracket length expression could not be statically
+    /// evaluated as a positive integer (e.g. a `const int` variable).
+    dims: []const ?u32 = &.{},
+};
+
 pub const WebGLProgram = struct {
     _shaders: [2]?*WebGLShader = .{ null, null },
     _linked: bool = false,
-    _uniforms: []const []const u8 = &.{},
+    _uniforms: []const UniformDecl = &.{},
 
     pub const JsApi = struct {
         pub const bridge = js.Bridge(WebGLProgram);
@@ -528,10 +536,18 @@ pub fn Methods(comptime Self: type, comptime version: Version) type {
             if (p_val.hasPrivateFlag("webgl_deleted")) return null;
             const program = try p_val.toZig(*WebGLProgram);
             if (!program._linked) return null;
-            const base = parseUniformLookupBase(name) orelse return null;
-            if (std.mem.startsWith(u8, base, "gl_")) return null;
+            const lookup = parseUniformLookup(name) orelse return null;
+            if (std.mem.startsWith(u8, lookup.base, "gl_")) return null;
             for (program._uniforms) |u| {
-                if (std.mem.eql(u8, u, base)) return .fresh;
+                if (std.mem.eql(u8, u.name, lookup.base)) {
+                    if (lookup.indices_len > u.dims.len) return null;
+                    for (lookup.indices[0..lookup.indices_len], u.dims[0..lookup.indices_len]) |idx, maybe_len| {
+                        if (maybe_len) |len| {
+                            if (idx >= len) return null;
+                        }
+                    }
+                    return .fresh;
+                }
             }
             return null;
         }
@@ -612,14 +628,21 @@ fn isIdentChar(c: u8) bool {
     return isIdentStart(c) or (c >= '0' and c <= '9');
 }
 
+const UniformLookup = struct {
+    base: []const u8,
+    indices: [8]u32 = undefined,
+    indices_len: usize = 0,
+};
+
 /// Validates a getUniformLocation(program, name) query string and returns its
-/// root uniform identifier (e.g. "u_arr[0].x" -> "u_arr"). Returns null on
-/// empty or syntactically invalid names.
-fn parseUniformLookupBase(name: []const u8) ?[]const u8 {
+/// root uniform identifier plus any leading `[idx]` subscripts before `.field`
+/// (e.g. "u_arr[1].x" -> base="u_arr", indices=[1]; "u_struct.arr[2]" -> base="u_struct", indices=[]).
+fn parseUniformLookup(name: []const u8) ?UniformLookup {
     if (name.len == 0 or !isIdentStart(name[0])) return null;
     var i: usize = 1;
     while (i < name.len and isIdentChar(name[i])) : (i += 1) {}
-    const base = name[0..i];
+    var result: UniformLookup = .{ .base = name[0..i] };
+    var seen_field = false;
 
     while (i < name.len) {
         if (name[i] == '[') {
@@ -627,8 +650,15 @@ fn parseUniformLookupBase(name: []const u8) ?[]const u8 {
             const digits_start = i;
             while (i < name.len and name[i] >= '0' and name[i] <= '9') : (i += 1) {}
             if (i == digits_start or i >= name.len or name[i] != ']') return null;
+            if (!seen_field) {
+                const idx = std.fmt.parseInt(u32, name[digits_start..i], 10) catch return null;
+                if (result.indices_len >= result.indices.len) return null;
+                result.indices[result.indices_len] = idx;
+                result.indices_len += 1;
+            }
             i += 1;
         } else if (name[i] == '.') {
+            seen_field = true;
             i += 1;
             if (i >= name.len or !isIdentStart(name[i])) return null;
             i += 1;
@@ -637,7 +667,7 @@ fn parseUniformLookupBase(name: []const u8) ?[]const u8 {
             return null;
         }
     }
-    return base;
+    return result;
 }
 
 /// Strips backslash line continuations and GLSL comments (`//` and `/* */`),
@@ -1178,7 +1208,35 @@ fn isUniformQualifier(ident: []const u8) bool {
     return qualifiers.has(ident);
 }
 
-fn scanUniformDecls(allocator: std.mem.Allocator, preprocessed: []const u8, names: *std.ArrayList([]const u8)) !void {
+fn readBracketDim(scanner: *GlslScanner) ?u32 {
+    const start = scanner.pos;
+    scanner.skipBalanced('[', ']');
+    const end = if (scanner.pos > start and scanner.src[scanner.pos - 1] == ']')
+        scanner.pos - 1
+    else
+        scanner.pos;
+    const expr = std.mem.trim(u8, scanner.src[start..end], " \t\r\n");
+    if (expr.len == 0) return null;
+    // Reject expressions referencing identifiers (e.g. `const int N = 4;`)
+    // since their value isn't tracked here — returning null marks the bound
+    // as dynamically unknown rather than mis-evaluating an identifier to 0.
+    var i: usize = 0;
+    while (i < expr.len) : (i += 1) {
+        if (isIdentStart(expr[i])) {
+            // Allow hex prefix 0x / integer suffix u/U/l/L only when preceded by a digit
+            if (i > 0 and (expr[i - 1] >= '0' and expr[i - 1] <= '9')) continue;
+            return null;
+        }
+    }
+    const empty_macros: MacroMap = .empty;
+    var budget: PpBudget = .{};
+    var parser: PpExprParser = .{ .src = expr, .macros = &empty_macros, .budget = &budget };
+    const val = parser.eval();
+    if (budget.exhausted or val <= 0 or val > std.math.maxInt(u32)) return null;
+    return @intCast(val);
+}
+
+fn scanUniformDecls(allocator: std.mem.Allocator, preprocessed: []const u8, decls: *std.ArrayList(UniformDecl)) !void {
     var scanner: GlslScanner = .{ .src = preprocessed };
     var brace_depth: u32 = 0;
     var paren_depth: u32 = 0;
@@ -1244,18 +1302,36 @@ fn scanUniformDecls(allocator: std.mem.Allocator, preprocessed: []const u8, name
 
         // GLSL ES 3.00 allows array dimensions on the type specifier:
         // `uniform vec4[2] u_arr;` or `uniform vec4[2][3] u_mat;`
+        var type_dims: std.ArrayList(?u32) = .empty;
         while (scanner.peek()) |p| {
             if (p.kind == .punct and p.text[0] == '[') {
                 _ = scanner.next();
-                scanner.skipBalanced('[', ']');
+                try type_dims.append(allocator, readBracketDim(&scanner));
             } else break;
         }
 
         // Parse comma-separated declarators up to ';'
         while (scanner.next()) |d| {
             if (d.kind == .punct and d.text[0] == ';') break;
-            if (d.kind == .ident) try names.append(allocator, d.text);
-            // Skip array dimensions `[...]` and initializers `= ...` until ',' or ';'
+            if (d.kind == .ident) {
+                var decl_dims: std.ArrayList(?u32) = .empty;
+                while (scanner.peek()) |p| {
+                    if (p.kind == .punct and p.text[0] == '[') {
+                        _ = scanner.next();
+                        try decl_dims.append(allocator, readBracketDim(&scanner));
+                    } else break;
+                }
+                // Per GLSL ES 3.00 §4.1.9, `vec4[3] a[2]` has outer dim 2, inner dim 3.
+                const total_dims = decl_dims.items.len + type_dims.items.len;
+                const combined: []const ?u32 = if (total_dims == 0) &.{} else blk: {
+                    const slice = try allocator.alloc(?u32, total_dims);
+                    @memcpy(slice[0..decl_dims.items.len], decl_dims.items);
+                    @memcpy(slice[decl_dims.items.len..], type_dims.items);
+                    break :blk slice;
+                };
+                try decls.append(allocator, .{ .name = d.text, .dims = combined });
+            }
+            // Skip any remaining array dimensions or initializers `= ...` until ',' or ';'
             var nested: u32 = 0;
             var ended_stmt = false;
             while (scanner.next()) |t| {
@@ -1281,25 +1357,29 @@ fn extractProgramUniforms(
     scratch: std.mem.Allocator,
     persist: std.mem.Allocator,
     shaders: *const [2]?*WebGLShader,
-) ![]const []const u8 {
-    var names: std.ArrayList([]const u8) = .empty;
+) ![]const UniformDecl {
+    var decls: std.ArrayList(UniformDecl) = .empty;
     for (shaders.*) |maybe_shader| {
         const shader = maybe_shader orelse continue;
         if (shader._source.len == 0) continue;
         const preprocessed = try preprocessGlsl(scratch, shader._source);
-        try scanUniformDecls(scratch, preprocessed, &names);
+        try scanUniformDecls(scratch, preprocessed, &decls);
     }
 
-    // Both shaders can declare the same ones
-    std.mem.sort([]const u8, names.items, {}, struct {
-        fn isBefore(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.lessThan(u8, a, b);
+    // Both shaders can declare the same uniform.
+    std.mem.sort(UniformDecl, decls.items, {}, struct {
+        fn isBefore(_: void, a: UniformDecl, b: UniformDecl) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
         }
     }.isBefore);
-    var out: std.ArrayList([]const u8) = .empty;
-    for (names.items) |name| {
-        if (out.items.len == 0 or !std.mem.eql(u8, name, out.items[out.items.len - 1])) {
-            try out.append(persist, try persist.dupe(u8, name));
+    var out: std.ArrayList(UniformDecl) = .empty;
+    for (decls.items) |decl| {
+        if (out.items.len == 0 or !std.mem.eql(u8, decl.name, out.items[out.items.len - 1].name)) {
+            const dims: []const ?u32 = if (decl.dims.len == 0) &.{} else try persist.dupe(?u32, decl.dims);
+            try out.append(persist, .{
+                .name = try persist.dupe(u8, decl.name),
+                .dims = dims,
+            });
         }
     }
     return out.items;
@@ -1361,9 +1441,9 @@ test "WebApi: WebGL GLSL uniform extraction matches Chromium/ANGLE active-unifor
     const uniforms = try extractProgramUniforms(alloc, alloc, &shaders);
 
     const has = struct {
-        fn check(list: []const []const u8, name: []const u8) bool {
+        fn check(list: []const UniformDecl, name: []const u8) bool {
             for (list) |item| {
-                if (std.mem.eql(u8, item, name)) return true;
+                if (std.mem.eql(u8, item.name, name)) return true;
             }
             return false;
         }
@@ -1388,12 +1468,17 @@ test "WebApi: WebGL GLSL uniform extraction matches Chromium/ANGLE active-unifor
     try std.testing.expect(!has(uniforms, "view"));
 
     // Uniform lookup syntax parsing
-    try std.testing.expectEqualStrings("u_arr", parseUniformLookupBase("u_arr[0]").?);
-    try std.testing.expectEqualStrings("u_light", parseUniformLookupBase("u_light.pos").?);
-    try std.testing.expectEqualStrings("u_lights", parseUniformLookupBase("u_lights[2].pos").?);
-    try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase(""));
-    try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_arr[]"));
-    try std.testing.expectEqual(@as(?[]const u8, null), parseUniformLookupBase("u_foo "));
+    try std.testing.expectEqualStrings("u_arr", parseUniformLookup("u_arr[0]").?.base);
+    try std.testing.expectEqual(@as(usize, 1), parseUniformLookup("u_arr[0]").?.indices_len);
+    try std.testing.expectEqual(@as(u32, 0), parseUniformLookup("u_arr[0]").?.indices[0]);
+    try std.testing.expectEqualStrings("u_light", parseUniformLookup("u_light.pos").?.base);
+    try std.testing.expectEqual(@as(usize, 0), parseUniformLookup("u_light.pos").?.indices_len);
+    try std.testing.expectEqualStrings("u_lights", parseUniformLookup("u_lights[2].pos").?.base);
+    try std.testing.expectEqual(@as(usize, 1), parseUniformLookup("u_lights[2].pos").?.indices_len);
+    try std.testing.expectEqual(@as(u32, 2), parseUniformLookup("u_lights[2].pos").?.indices[0]);
+    try std.testing.expectEqual(@as(?UniformLookup, null), parseUniformLookup(""));
+    try std.testing.expectEqual(@as(?UniformLookup, null), parseUniformLookup("u_arr[]"));
+    try std.testing.expectEqual(@as(?UniformLookup, null), parseUniformLookup("u_foo "));
 }
 
 test "WebApi: WebGL GLSL ES 3.00 array-on-type, macros, __VERSION__, and shifts" {
@@ -1423,8 +1508,8 @@ test "WebApi: WebGL GLSL ES 3.00 array-on-type, macros, __VERSION__, and shifts"
     };
     const uniforms = try extractProgramUniforms(allocator, allocator, &.{ &vs, null });
     const has = struct {
-        fn has(list: []const []const u8, target: []const u8) bool {
-            for (list) |item| if (std.mem.eql(u8, item, target)) return true;
+        fn has(list: []const UniformDecl, target: []const u8) bool {
+            for (list) |item| if (std.mem.eql(u8, item.name, target)) return true;
             return false;
         }
     }.has;
@@ -1434,6 +1519,23 @@ test "WebApi: WebGL GLSL ES 3.00 array-on-type, macros, __VERSION__, and shifts"
     try std.testing.expect(has(uniforms, "u_from_macro"));
     try std.testing.expect(has(uniforms, "u_shift_ok"));
     try std.testing.expect(!has(uniforms, "u_shift_bad"));
+
+    // Verify GLSL ES 3.00 §4.1.9 combined dims (decl_dims ++ type_dims)
+    var vs2: WebGLShader = .{
+        ._shader_type = 0x8B31,
+        ._source =
+        \\#version 300 es
+        \\uniform vec4[3] u_mat[2];
+        \\uniform float u_scalar;
+        \\void main() {}
+        ,
+    };
+    const u_mat = try extractProgramUniforms(allocator, allocator, &.{ &vs2, null });
+    try std.testing.expectEqual(@as(usize, 2), u_mat.len);
+    try std.testing.expectEqualStrings("u_mat", u_mat[0].name);
+    try std.testing.expectEqualSlices(?u32, &.{ 2, 3 }, u_mat[0].dims);
+    try std.testing.expectEqualStrings("u_scalar", u_mat[1].name);
+    try std.testing.expectEqual(@as(usize, 0), u_mat[1].dims.len);
 }
 
 test "WebApi: WebGL GLSL conditions of a hostile shader are bounded" {
@@ -1504,8 +1606,8 @@ test "WebApi: WebGL names each uniform once" {
     var fs: WebGLShader = .{ ._shader_type = 0x8B30, ._source = "uniform float ab; uniform float b;" };
     const uniforms = try extractProgramUniforms(arena.allocator(), arena.allocator(), &.{ &vs, &fs });
     try testing.expectEqual(3, uniforms.len);
-    for ([_][]const u8{ "a", "ab", "b" }, uniforms) |expected, name| {
-        try testing.expectEqual(expected, name);
+    for ([_][]const u8{ "a", "ab", "b" }, uniforms) |expected, decl| {
+        try testing.expectEqual(expected, decl.name);
     }
 }
 
