@@ -4308,3 +4308,115 @@ test "cdp.page: closing another tab does not interrupt an open dialog on this ta
     };
     try testing.expectEqual(true, isDialogTargetInterrupt(tab1, &dispose_same));
 }
+
+test "cdp.frame: HTTP 204 and 205 navigation aborts and preserves active document" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const cdp_inst = ctx.cdp();
+    _ = try cdp_inst.createBrowserContext();
+    const bc = cdp_inst.browser_context.?;
+    bc.id = "BID-204";
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-204", &bc.cdp.link);
+    const target = try testing.firstTarget(bc);
+    target.target_id = "TID-204-000000".*;
+
+    {
+        const page = try bc.session.createPage();
+        try page.navigate("http://127.0.0.1:9582/referer_link.html", .{});
+        try testing.waitForPage(bc);
+    }
+
+    // Mutate live DOM state so we can prove 204/205 preserves the exact live document.
+    {
+        const f = target.mainFrame() orelse unreachable;
+        var ls: js.Local.Scope = undefined;
+        f.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("window.__kept = 42; document.body.dataset.live = 'yes';", null);
+    }
+
+    for ([_][]const u8{ "/download_tool/no_content", "/status/205" }) |url| {
+        {
+            const f = target.mainFrame() orelse unreachable;
+            var ls: js.Local.Scope = undefined;
+            f.js.localScope(&ls);
+            defer ls.deinit();
+            const expr = try std.fmt.allocPrint(testing.arena_allocator, "location.href = '{s}'", .{url});
+            _ = try ls.local.exec(expr, null);
+        }
+        try testing.waitForPage(bc);
+
+        const f = target.mainFrame() orelse unreachable;
+        try std.testing.expectEqualStrings("http://127.0.0.1:9582/referer_link.html", f.url);
+        var ls: js.Local.Scope = undefined;
+        f.js.localScope(&ls);
+        defer ls.deinit();
+        const ok = try ls.local.exec("window.__kept === 42 && document.body.dataset.live === 'yes'", null);
+        try testing.expect(ok.toBool());
+    }
+}
+
+test "cdp.frame: target=_blank and window.open Referer, noreferrer, and referrerpolicy" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const cdp_inst = ctx.cdp();
+    _ = try cdp_inst.createBrowserContext();
+    const bc = cdp_inst.browser_context.?;
+    bc.id = "BID-POPREF";
+    _ = try (try bc.createTarget()).attachPrimarySession("SID-POPREF", &bc.cdp.link);
+    const target = try testing.firstTarget(bc);
+    target.target_id = "TID-POPREF-000".*;
+
+    {
+        const page = try bc.session.createPage();
+        try page.navigate("http://127.0.0.1:9582/referer_link.html", .{});
+        try testing.waitForPage(bc);
+    }
+
+    const cases = [_]struct {
+        js_code: []const u8,
+        expected: []const u8,
+    }{
+        .{
+            .js_code = "(() => { const a = document.createElement('a'); a.href = '/echo_referer'; a.target = '_blank'; document.body.append(a); a.click(); })()",
+            .expected = "referer=http://127.0.0.1:9582/referer_link.html",
+        },
+        .{
+            .js_code = "(() => { const a = document.createElement('a'); a.href = '/echo_referer'; a.target = '_blank'; a.rel = 'noreferrer opener'; document.body.append(a); a.click(); })()",
+            .expected = "referer=NONE",
+        },
+        .{
+            .js_code = "(() => { const a = document.createElement('a'); a.href = '/echo_referer'; a.target = '_blank'; a.setAttribute('referrerpolicy', 'origin'); document.body.append(a); a.click(); })()",
+            .expected = "referer=http://127.0.0.1:9582/",
+        },
+        .{
+            .js_code = "window.open('/echo_referer', '_blank')",
+            .expected = "referer=http://127.0.0.1:9582/referer_link.html",
+        },
+        .{
+            .js_code = "window.open('/echo_referer', '_blank', 'noreferrer')",
+            .expected = "referer=NONE",
+        },
+    };
+
+    for (cases) |c| {
+        const prev_count = bc.session.pages.items.len;
+        {
+            const f = target.mainFrame() orelse unreachable;
+            var ls: js.Local.Scope = undefined;
+            f.js.localScope(&ls);
+            defer ls.deinit();
+            _ = try ls.local.exec(c.js_code, null);
+        }
+        try testing.waitForPage(bc);
+        try testing.expect(bc.session.pages.items.len > prev_count);
+        const popup = &bc.session.pages.items[bc.session.pages.items.len - 1].frame;
+        var ls: js.Local.Scope = undefined;
+        popup.js.localScope(&ls);
+        defer ls.deinit();
+        const body = try (try ls.local.exec("document.body.innerText", null)).toStringSliceWithAlloc(testing.arena_allocator);
+        try testing.expect(std.mem.indexOf(u8, body, c.expected) != null);
+    }
+}

@@ -34,6 +34,8 @@ const SharedWorkerGlobalScope = @import("webapi/SharedWorkerGlobalScope.zig");
 const ServiceWorkerGlobalScope = @import("webapi/ServiceWorkerGlobalScope.zig");
 
 const URL = @import("URL.zig");
+const referrer = @import("referrer.zig");
+const Cookie = @import("webapi/storage/Cookie.zig");
 const Page = @import("Page.zig");
 const Frame = @import("Frame.zig");
 const Factory = @import("Factory.zig");
@@ -546,6 +548,9 @@ pub const OpenPopupOpts = struct {
     url: [:0]const u8,
     name: []const u8,
     opener: ?*Window, // null: noopener, the popup gets a PageGroup of its own.
+    referer: ?[]const u8 = null,
+    referrer_policy: ?referrer.Policy = null,
+    initiator_url: ?Cookie.SiteForCookies = null,
     initiator_origin: ?[]const u8, // The origin of the frame that opens it.
 };
 
@@ -586,7 +591,13 @@ pub fn openPopup(self: *Session, opener: *Frame, opts: OpenPopupOpts) !*Frame {
     page.popup_owner = owner.frame._frame_id;
     self.notification.dispatch(.popup_opened, &.{ .popup = popup, .opener = opener });
 
-    popup.navigate(opts.url, .{ .reason = .script, .initiator_origin = opts.initiator_origin }) catch |err| {
+    popup.navigate(opts.url, .{
+        .reason = .script,
+        .referer = opts.referer,
+        .referrer_policy = opts.referrer_policy,
+        .initiator_url = opts.initiator_url,
+        .initiator_origin = opts.initiator_origin,
+    }) catch |err| {
         log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
         return err;
     };
