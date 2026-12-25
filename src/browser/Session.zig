@@ -589,18 +589,26 @@ pub fn openPopup(self: *Session, opener: *Frame, opts: OpenPopupOpts) !*Frame {
     // the tools count them: a popup that never opened mustn't be one
     errdefer _ = owner.popups.pop();
     page.popup_owner = owner.frame._frame_id;
-    self.notification.dispatch(.popup_opened, &.{ .popup = popup, .opener = opener });
-
-    popup.navigate(opts.url, .{
-        .reason = .script,
-        .referer = opts.referer,
-        .referrer_policy = opts.referrer_policy,
-        .initiator_url = opts.initiator_url,
-        .initiator_origin = opts.initiator_origin,
-    }) catch |err| {
-        log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
-        return err;
+    var popup_event: Notification.PopupOpened = .{
+        .popup = popup,
+        .opener = opener,
+        .nav_url = opts.url,
+        .nav_opts = .{
+            .reason = .script,
+            .referer = opts.referer,
+            .referrer_policy = opts.referrer_policy,
+            .initiator_url = opts.initiator_url,
+            .initiator_origin = opts.initiator_origin,
+        },
     };
+    self.notification.dispatch(.popup_opened, &popup_event);
+
+    if (!popup_event.defer_navigation) {
+        popup.navigate(opts.url, popup_event.nav_opts) catch |err| {
+            log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
+            return err;
+        };
+    }
     return popup;
 }
 

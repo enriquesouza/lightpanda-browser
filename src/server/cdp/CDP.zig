@@ -72,6 +72,10 @@ guests: std.ArrayList(*Link) = .empty,
 // when true, any target creation must be attached.
 target_auto_attach: bool = false,
 
+// Target.setAutoAttach(waitForDebuggerOnStart): pause new popup navigations
+// until Runtime.runIfWaitingForDebugger arrives on the attached session.
+target_wait_for_debugger: bool = false,
+
 // Target.setDiscoverTargets: when true, page target changes are reported
 // via Target.targetInfoChanged.
 target_discover: bool = false,
@@ -1011,7 +1015,7 @@ pub const BrowserContext = struct {
         }
     }
 
-    fn onPopupOpened(ctx: *anyopaque, event: *const Notification.PopupOpened) !void {
+    fn onPopupOpened(ctx: *anyopaque, event: *Notification.PopupOpened) !void {
         const self: *BrowserContext = @ptrCast(@alignCast(ctx));
         const target = self.findTargetByRootFrameId(event.popup._frame_id) orelse return;
         const toFrameId = @import("id.zig").toFrameId;
@@ -1020,7 +1024,7 @@ pub const BrowserContext = struct {
             target.opener_id = opener.target_id;
         }
         target.opener_frame_id = toFrameId(event.opener._frame_id);
-        return @import("domains/target.zig").popupOpened(target);
+        return @import("domains/target.zig").popupOpened(target, event);
     }
 
     // A new top-level Page, or the replacement of one after a root
