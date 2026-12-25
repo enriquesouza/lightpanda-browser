@@ -607,6 +607,10 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
 }
 
 pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNavigate) !void {
+    if (target.frame_id == event.frame_id) {
+        target.pending_popup_nav = null;
+    }
+
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
     if (target.session_id == null) {
@@ -4010,4 +4014,126 @@ fn expectDialogEvents(ctx: *testing.TestContext, frame_id: []const u8, message: 
     try testing.expectEqualSlices(u8, frame_id, params.get("frameId").?.string);
     try testing.expectEqual(result, params.get("result").?.bool);
     try testing.expectEqualSlices(u8, user_input, params.get("userInput").?.string);
+}
+
+test "cdp.frame: target=_blank and window.open Referer, noreferrer, and referrerpolicy" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-POPREF", .session_id = "SID-POPREF", .target_id = "TID-POPREF-000".*, .url = "hi.html" });
+    const target = try testing.firstTarget(bc);
+
+    const cases = [_]struct {
+        js_code: []const u8,
+        expected: []const u8,
+        expect_opener: ?bool = null,
+    }{
+        .{
+            .js_code = "(() => { const a = document.createElement('a'); a.href = '/echo_referer'; a.target = '_blank'; document.body.append(a); a.click(); })()",
+            .expected = "referer=http://127.0.0.1:9582/src/browser/tests/hi.html",
+            .expect_opener = false,
+        },
+        .{
+            .js_code = "(() => { const a = document.createElement('a'); a.href = '/echo_referer'; a.target = '_blank'; a.rel = 'noreferrer opener'; document.body.append(a); a.click(); })()",
+            .expected = "referer=NONE",
+            .expect_opener = false,
+        },
+        .{
+            .js_code = "(() => { const a = document.createElement('a'); a.href = '/echo_referer'; a.target = '_blank'; a.setAttribute('referrerpolicy', 'origin'); document.body.append(a); a.click(); })()",
+            .expected = "referer=http://127.0.0.1:9582/",
+            .expect_opener = false,
+        },
+        .{
+            .js_code = "window.open('/echo_referer', '_blank')",
+            .expected = "referer=http://127.0.0.1:9582/src/browser/tests/hi.html",
+            .expect_opener = true,
+        },
+        .{
+            .js_code = "window.open('/echo_referer', '_blank', 'noreferrer')",
+            .expected = "referer=NONE",
+            .expect_opener = false,
+        },
+    };
+
+    for (cases) |c| {
+        const prev_count = bc.session.pages.items.len;
+        {
+            const f = target.mainFrame() orelse return error.TestUnexpectedResult;
+            var ls: js.Local.Scope = undefined;
+            f.js.localScope(&ls);
+            defer ls.deinit();
+            _ = try ls.local.exec(c.js_code, null);
+        }
+        try testing.expect(bc.session.pages.items.len > prev_count);
+        const popup = &bc.session.pages.items[bc.session.pages.items.len - 1].frame;
+        var runner = bc.session.runner(.{});
+        try runner.waitForFrame(popup._frame_id, 2000, .{ .until = .done });
+        var ls: js.Local.Scope = undefined;
+        popup.js.localScope(&ls);
+        defer ls.deinit();
+        const body = try (try ls.local.exec("document.body.innerText", null)).toStringSliceWithAlloc(testing.arena_allocator);
+        try testing.expect(std.mem.indexOf(u8, body, c.expected) != null);
+        if (c.expect_opener) |want_opener| {
+            const has_opener = try (try ls.local.exec("window.opener !== null", null)).toZig(bool);
+            try testing.expectEqual(want_opener, has_opener);
+        }
+    }
+
+    // Named popup reuse with noreferrer must omit Referer (exercises Window.zig named-reuse + Frame.scheduleNavigationWithArena).
+    {
+        const f = target.mainFrame() orelse return error.TestUnexpectedResult;
+        var ls: js.Local.Scope = undefined;
+        f.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("window.open('/src/browser/tests/hi.html', 'reuse_ref')", null);
+    }
+    const reused_id = bc.session.pages.items[bc.session.pages.items.len - 1].frame._frame_id;
+    {
+        var runner = bc.session.runner(.{});
+        try runner.waitForFrame(reused_id, 2000, .{ .until = .done });
+    }
+    {
+        const f = target.mainFrame() orelse return error.TestUnexpectedResult;
+        var ls: js.Local.Scope = undefined;
+        f.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("window.open('/echo_referer', 'reuse_ref', 'noreferrer')", null);
+    }
+    {
+        try testing.expectEqual(true, try bc.session.processQueuedNavigation());
+        var runner = bc.session.runner(.{});
+        try runner.waitForFrame(reused_id, 2000, .{ .until = .done });
+        const reused = &(bc.session.livePage(reused_id) orelse return error.TestUnexpectedResult).frame;
+        try testing.expect(std.mem.endsWith(u8, reused.url, "/echo_referer"));
+        var ls: js.Local.Scope = undefined;
+        reused.js.localScope(&ls);
+        defer ls.deinit();
+        const body = try (try ls.local.exec("document.body.innerText", null)).toStringSliceWithAlloc(testing.arena_allocator);
+        try testing.expect(std.mem.indexOf(u8, body, "referer=NONE") != null);
+
+        // Navigate back to hi.html first, then test _self with noreferrer on the same frame.
+        _ = try ls.local.exec("window.open('/src/browser/tests/hi.html', '_self')", null);
+    }
+    {
+        try testing.expectEqual(true, try bc.session.processQueuedNavigation());
+        var runner = bc.session.runner(.{});
+        try runner.waitForFrame(reused_id, 2000, .{ .until = .done });
+        const reused = &(bc.session.livePage(reused_id) orelse return error.TestUnexpectedResult).frame;
+        var ls: js.Local.Scope = undefined;
+        reused.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec("window.open('/echo_referer', '_self', 'noreferrer')", null);
+    }
+    {
+        try testing.expectEqual(true, try bc.session.processQueuedNavigation());
+        var runner = bc.session.runner(.{});
+        try runner.waitForFrame(reused_id, 2000, .{ .until = .done });
+        const reused = &(bc.session.livePage(reused_id) orelse return error.TestUnexpectedResult).frame;
+        try testing.expect(std.mem.endsWith(u8, reused.url, "/echo_referer"));
+        var ls: js.Local.Scope = undefined;
+        reused.js.localScope(&ls);
+        defer ls.deinit();
+        const body = try (try ls.local.exec("document.body.innerText", null)).toStringSliceWithAlloc(testing.arena_allocator);
+        try testing.expect(std.mem.indexOf(u8, body, "referer=NONE") != null);
+    }
 }

@@ -103,6 +103,11 @@ const ScriptOnNewDocument = struct {
     world_name: ?[]const u8,
 };
 
+pub const PendingPopupNav = struct {
+    url: [:0]const u8,
+    opts: Frame.NavigateOpts,
+};
+
 bc: *BrowserContext,
 cdp: *CDP,
 session: *Session,
@@ -141,6 +146,10 @@ frame_arena: std.heap.ArenaAllocator,
 // Set by close(): closeTarget frees it once close returns, so the page's
 // frame_remove mustn't (see BrowserContext.onFrameRemove).
 closing: bool = false,
+
+// Deferred popup navigation stashed when Target.setAutoAttach was enabled
+// with waitForDebuggerOnStart=true; started on Runtime.runIfWaitingForDebugger.
+pending_popup_nav: ?PendingPopupNav = null,
 
 // A cancelled text-less keyDown drops the char message that follows it
 // (chromedp's keyDown/char/keyUp split), as Chrome does.
@@ -268,6 +277,43 @@ fn deinitIsolatedWorlds(self: *Target) void {
     self.isolated_worlds.clearRetainingCapacity();
 }
 
+// Deep-copies deferred popup navigation parameters into `self.arena` for
+// `waitForDebuggerOnStart` deferral. Keep in sync with all slice/pointer
+// fields of `Frame.NavigateOpts`.
+pub fn stashPendingPopupNav(self: *Target, url: [:0]const u8, opts: Frame.NavigateOpts) !void {
+    const alloc = self.arena.allocator();
+    var copied_opts = opts;
+    copied_opts.source_element = null;
+    copied_opts.form_data = null;
+    if (opts.body) |b| {
+        copied_opts.body = try alloc.dupe(u8, b);
+    }
+    if (opts.header) |h| {
+        copied_opts.header = try alloc.dupeSentinel(u8, h, 0);
+    }
+    if (opts.referer) |r| {
+        copied_opts.referer = try alloc.dupe(u8, r);
+    }
+    if (opts.initiator_origin) |o| {
+        copied_opts.initiator_origin = try alloc.dupe(u8, o);
+    }
+    if (opts.initiator_url) |iu| {
+        copied_opts.initiator_url = switch (iu) {
+            .none => .none,
+            .url => |u| .{ .url = try alloc.dupeSentinel(u8, u, 0) },
+        };
+    }
+    copied_opts.kind = switch (opts.kind) {
+        .push => |s| .{ .push = if (s) |v| try alloc.dupe(u8, v) else null },
+        .replace => |s| .{ .replace = if (s) |v| try alloc.dupe(u8, v) else null },
+        .traverse, .reload => opts.kind,
+    };
+    self.pending_popup_nav = .{
+        .url = try alloc.dupeSentinel(u8, url, 0),
+        .opts = copied_opts,
+    };
+}
+
 // Closes the page. Called by BrowserContext.closeTarget, which then frees
 // the target; shared by Target.closeTarget, Page.close and
 // Target.disposeBrowserContext.
@@ -277,6 +323,7 @@ fn deinitIsolatedWorlds(self: *Target) void {
 // either way, and nothing may be left pointing to it.
 pub fn close(self: *Target) !void {
     self.closing = true;
+    self.pending_popup_nav = null;
     defer {
         if (self.pageHandle()) |handle| {
             handle.close();

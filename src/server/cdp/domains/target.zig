@@ -96,13 +96,28 @@ fn targetInfo(target: *const CDP.Target) ?TargetInfo {
 }
 
 /// A popup a page opened. Drivers find the opener's page from openerId.
-pub fn popupOpened(target: *CDP.Target) !void {
+pub fn popupOpened(target: *CDP.Target, event: *const @import("../../../Notification.zig").PopupOpened) !void {
     const cdp = target.cdp;
     if (cdp.target_discover) {
         try cdp.sendEvent("Target.targetCreated", .{ .targetInfo = targetInfo(target).? }, .{});
     }
     if (cdp.target_auto_attach) {
-        try doAttachtoTarget(cdp, target, &cdp.link);
+        var wait = cdp.target_wait_for_debugger and
+            !URL.isAboutBlank(event.nav_url) and
+            !std.mem.eql(u8, event.nav_url, "about:srcdoc");
+        if (wait) {
+            target.stashPendingPopupNav(event.nav_url, event.nav_opts) catch |err| {
+                lp.log.debug(.frame, "stashPendingPopupNav failed", .{ .err = err });
+                wait = false;
+            };
+        }
+        errdefer if (wait) {
+            target.pending_popup_nav = null;
+        };
+        try doAttachtoTargetWithWait(cdp, target, &cdp.link, wait);
+        if (wait) {
+            event.defer_navigation.* = true;
+        }
     }
 }
 
@@ -330,6 +345,7 @@ fn attachToTarget(cmd: *CDP.Command) !void {
     try cmd.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = session.id,
         .targetInfo = targetInfo(target).?,
+        .waitingForDebugger = target.pending_popup_nav != null,
     }, .{ .session_id = parent_id, .link = cmd.link });
 
     return cmd.sendResult(.{ .sessionId = session.id }, .{});
@@ -565,6 +581,7 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
 
     // set a flag to send Target.attachedToTarget events
     cmd.cdp.target_auto_attach = params.autoAttach;
+    cmd.cdp.target_wait_for_debugger = params.autoAttach and params.waitForDebuggerOnStart;
 
     if (cmd.cdp.target_auto_attach == false) {
         // detach from all currently attached targets.
@@ -631,6 +648,10 @@ fn setAutoAttach(cmd: *CDP.Command) !void {
 
 // Attaches `link`, the connection that asked or the one auto-attaching.
 fn doAttachtoTarget(cdp: *CDP, target: *CDP.Target, link: *Link) !void {
+    return doAttachtoTargetWithWait(cdp, target, link, false);
+}
+
+fn doAttachtoTargetWithWait(cdp: *CDP, target: *CDP.Target, link: *Link, waiting_for_debugger: bool) !void {
     const parent_id = target.session_id;
 
     if (target.session_id == null) {
@@ -642,6 +663,7 @@ fn doAttachtoTarget(cdp: *CDP, target: *CDP.Target, link: *Link) !void {
     try cdp.sendEvent("Target.attachedToTarget", AttachToTarget{
         .sessionId = target.session_id.?,
         .targetInfo = targetInfo(target).?,
+        .waitingForDebugger = waiting_for_debugger or target.pending_popup_nav != null,
     }, .{ .session_id = parent_id, .link = link });
 }
 
@@ -1941,4 +1963,161 @@ test "cdp.target: Page.close on the STARTUP session closes the placeholder" {
 
     try ctx.processMessage(.{ .id = 3, .method = "Page.close", .sessionId = "STARTUP" });
     try ctx.expectSentError(-31999, "TargetNotLoaded", .{ .id = 3 });
+}
+
+test "cdp.target: waitForDebuggerOnStart defers popup navigate until runIfWaitingForDebugger" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-WFD", .url = "hi.html" });
+    const opener_target = try testing.firstTarget(bc);
+    opener_target.target_id = "TID-WFD-000000".*;
+
+    // Enable auto-attach with waitForDebuggerOnStart=true at browser level.
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "Target.setAutoAttach",
+        .params = .{ .autoAttach = true, .waitForDebuggerOnStart = true, .flatten = true },
+    });
+    try testing.expectEqual(true, ctx.cdp().target_wait_for_debugger);
+
+    // Open a same-origin popup from the opener frame; navigation must pause before
+    // fetching /echo_referer AND the returned Window must stay same-origin (not cross-origin).
+    {
+        const f = opener_target.mainFrame().?;
+        var scope: js.Local.Scope = undefined;
+        f.js.localScope(&scope);
+        defer scope.deinit();
+        const same_origin_ok = try (try scope.local.exec(
+            \\(() => {
+            \\  const w = window.open('/echo_referer', '_blank');
+            \\  return w !== null && w.location.href === 'about:blank' && w.document !== null;
+            \\})()
+        , null)).toZig(bool);
+        try testing.expectEqual(true, same_origin_ok);
+    }
+
+    try testing.expectEqual(@as(usize, 2), bc.targets.items.len);
+    const popup_target = bc.targets.items[1];
+    try testing.expect(popup_target.pending_popup_nav != null);
+    const popup_sid = popup_target.session_id orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("about:blank", popup_target.mainFrame().?.url);
+
+    // Ensure popup.origin is owned by popup.page_arena (survives opener call_arena reset).
+    opener_target.mainFrame().?._call_arena.reset(0);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9582", popup_target.mainFrame().?.origin orelse "");
+
+    // Verify Target.attachedToTarget reported waitingForDebugger: true.
+    try ctx.expectSentEvent("Target.attachedToTarget", .{
+        .sessionId = popup_sid,
+        .waitingForDebugger = true,
+    }, .{});
+
+    // Now resume with Runtime.runIfWaitingForDebugger -> popup navigates with Referer preserved!
+    try ctx.processMessage(.{
+        .id = 2,
+        .method = "Runtime.runIfWaitingForDebugger",
+        .sessionId = popup_sid,
+    });
+    try testing.expect(popup_target.pending_popup_nav == null);
+
+    // Double-resume must be an idempotent no-op.
+    try ctx.processMessage(.{
+        .id = 3,
+        .method = "Runtime.runIfWaitingForDebugger",
+        .sessionId = popup_sid,
+    });
+
+    {
+        const popup_frame = popup_target.mainFrame().?;
+        var runner = bc.session.runner(.{});
+        try runner.waitForFrame(popup_frame._frame_id, 2000, .{ .until = .done });
+        var scope: js.Local.Scope = undefined;
+        popup_frame.js.localScope(&scope);
+        defer scope.deinit();
+        const body = try (try scope.local.exec("document.body.innerText", null)).toStringSliceWithAlloc(testing.arena_allocator);
+        try testing.expect(std.mem.indexOf(u8, body, "referer=http://127.0.0.1:9582/src/browser/tests/hi.html") != null);
+    }
+
+    // about:blank popup is NOT deferred so injectBlank runs and synchronous document.write survives.
+    {
+        const f = opener_target.mainFrame().?;
+        var scope: js.Local.Scope = undefined;
+        f.js.localScope(&scope);
+        defer scope.deinit();
+        const blank_ok = try (try scope.local.exec(
+            \\(() => {
+            \\  const w = window.open('', '_blank');
+            \\  if (!w || !w.document || !w.document.body) return false;
+            \\  w.document.write('<p id="kept">ok</p>');
+            \\  w.document.close();
+            \\  return w.document.getElementById('kept')?.textContent === 'ok';
+            \\})()
+        , null)).toZig(bool);
+        try testing.expectEqual(true, blank_ok);
+    }
+    try testing.expectEqual(@as(usize, 3), bc.targets.items.len);
+    const blank_target = bc.targets.items[2];
+    try testing.expect(blank_target.pending_popup_nav == null);
+    try ctx.processMessage(.{
+        .id = 4,
+        .method = "Runtime.runIfWaitingForDebugger",
+        .sessionId = blank_target.session_id.?,
+    });
+    try ctx.processMessage(.{
+        .id = 5,
+        .method = "Target.closeTarget",
+        .params = .{ .targetId = blank_target.target_id.? },
+    });
+    try testing.expectEqual(@as(usize, 2), bc.targets.items.len);
+
+    // Intervening Page.navigate supersedes pending_popup_nav so runIfWaitingForDebugger never crashes.
+    {
+        const f = opener_target.mainFrame().?;
+        var scope: js.Local.Scope = undefined;
+        f.js.localScope(&scope);
+        defer scope.deinit();
+        _ = try scope.local.exec("window.open('/echo_referer', 'superseded_win')", null);
+    }
+    try testing.expectEqual(@as(usize, 3), bc.targets.items.len);
+    const sup_target = bc.targets.items[2];
+    try testing.expect(sup_target.pending_popup_nav != null);
+    const sup_sid = sup_target.session_id.?;
+    try ctx.processMessage(.{
+        .id = 6,
+        .method = "Page.navigate",
+        .sessionId = sup_sid,
+        .params = .{ .url = "http://127.0.0.1:9582/src/browser/tests/hi.html" },
+    });
+    try testing.expect(sup_target.pending_popup_nav == null);
+    try ctx.processMessage(.{
+        .id = 7,
+        .method = "Runtime.runIfWaitingForDebugger",
+        .sessionId = sup_sid,
+    });
+    try ctx.processMessage(.{
+        .id = 8,
+        .method = "Target.closeTarget",
+        .params = .{ .targetId = sup_target.target_id.? },
+    });
+    try testing.expectEqual(@as(usize, 2), bc.targets.items.len);
+
+    // Closing a pending HTTP popup before resume clears pending_popup_nav with zero leaks.
+    {
+        const f = opener_target.mainFrame().?;
+        var scope: js.Local.Scope = undefined;
+        f.js.localScope(&scope);
+        defer scope.deinit();
+        _ = try scope.local.exec("window.open('/echo_referer', '_blank')", null);
+    }
+    try testing.expectEqual(@as(usize, 3), bc.targets.items.len);
+    const pending_target = bc.targets.items[2];
+    try testing.expect(pending_target.pending_popup_nav != null);
+    const pending_tid = pending_target.target_id orelse return error.TestUnexpectedResult;
+    try ctx.processMessage(.{
+        .id = 9,
+        .method = "Target.closeTarget",
+        .params = .{ .targetId = pending_tid },
+    });
+    try testing.expectEqual(@as(usize, 2), bc.targets.items.len);
 }

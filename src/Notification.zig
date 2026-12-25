@@ -155,6 +155,12 @@ pub const PopupOpened = struct {
     popup: *Frame,
     // The frame whose script opened it, also for a noopener popup.
     opener: *Frame,
+    // Navigation parameters for the popup. A CDP listener with
+    // waitForDebuggerOnStart sets `defer_navigation.* = true` and runs
+    // popup.navigate() once Runtime.runIfWaitingForDebugger arrives.
+    nav_url: [:0]const u8 = "about:blank",
+    nav_opts: Frame.NavigateOpts = .{},
+    defer_navigation: *bool,
 };
 
 pub const FrameRemove = struct {

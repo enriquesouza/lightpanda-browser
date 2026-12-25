@@ -34,6 +34,8 @@ const SharedWorkerGlobalScope = @import("webapi/SharedWorkerGlobalScope.zig");
 const ServiceWorkerGlobalScope = @import("webapi/ServiceWorkerGlobalScope.zig");
 
 const URL = @import("URL.zig");
+const referrer = @import("referrer.zig");
+const Cookie = @import("webapi/storage/Cookie.zig");
 const Page = @import("Page.zig");
 const Frame = @import("Frame.zig");
 const Factory = @import("Factory.zig");
@@ -471,6 +473,9 @@ pub const OpenPopupOpts = struct {
     url: [:0]const u8,
     name: []const u8,
     opener: ?*Window, // null: noopener, the popup gets a PageGroup of its own.
+    referer: ?[]const u8 = null,
+    referrer_policy: ?referrer.Policy = null,
+    initiator_url: ?Cookie.SiteForCookies = null,
     initiator_origin: ?[]const u8, // The origin of the frame that opens it.
 };
 
@@ -502,12 +507,57 @@ pub fn openPopup(self: *Session, opener: *Frame, opts: OpenPopupOpts) !*Frame {
     // the tools count them: a popup that never opened mustn't be one
     errdefer _ = owner.popups.pop();
     page.popup_owner = owner.frame._frame_id;
-    self.notification.dispatch(.popup_opened, &.{ .popup = popup, .opener = opener });
-
-    popup.navigate(opts.url, .{ .reason = .script, .initiator_origin = opts.initiator_origin }) catch |err| {
-        log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
-        return err;
+    var defer_navigation = false;
+    const nav_opts: Frame.NavigateOpts = .{
+        .reason = .script,
+        .referer = opts.referer,
+        .referrer_policy = opts.referrer_policy,
+        .initiator_url = opts.initiator_url,
+        .initiator_origin = opts.initiator_origin,
     };
+    const popup_event: Notification.PopupOpened = .{
+        .popup = popup,
+        .opener = opener,
+        .nav_url = opts.url,
+        .nav_opts = nav_opts,
+        .defer_navigation = &defer_navigation,
+    };
+    self.notification.dispatch(.popup_opened, &popup_event);
+
+    if (!defer_navigation) {
+        popup.navigate(opts.url, nav_opts) catch |err| {
+            log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
+            return err;
+        };
+    } else {
+        // Navigation is paused until Runtime.runIfWaitingForDebugger, but
+        // Frame.openPopup immediately calls `popup.js.setOrigin(popup.origin)`
+        // to decide same-origin vs cross-origin Window wrapping. Seed
+        // `popup.origin` here to match what `popup.navigate()` will assign.
+        if (URL.isAboutBlank(opts.url) or std.mem.eql(u8, "about:srcdoc", opts.url)) {
+            if (opts.opener != null) {
+                popup.origin = if (opener.origin) |o| try popup.page_arena.dupe(u8, o) else null;
+                popup.inherited_base_url = try popup.page_arena.dupeSentinel(u8, opener.base(), 0);
+                popup.referrer_policy = opener.referrer_policy;
+            } else {
+                popup.origin = null;
+            }
+        } else if (std.mem.startsWith(u8, opts.url, "blob:")) {
+            popup.origin = if (try URL.getOrigin(opener.call_arena, opts.url[5.. :0])) |o|
+                try popup.page_arena.dupe(u8, o)
+            else
+                null;
+        } else {
+            const origin_url = if (URL.isCompleteHTTPUrl(opts.url))
+                opts.url
+            else
+                try std.mem.concatWithSentinel(opener.call_arena, u8, &.{ "http://", opts.url }, 0);
+            popup.origin = if (try URL.getOrigin(opener.call_arena, origin_url)) |o|
+                try popup.page_arena.dupe(u8, o)
+            else
+                null;
+        }
+    }
     return popup;
 }
 
