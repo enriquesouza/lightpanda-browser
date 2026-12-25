@@ -36,6 +36,11 @@ _stmt_add_index: ?Sqlite.Statement = null,
 _stmt_del_index_for_key: ?Sqlite.Statement = null,
 _stmt_savepoint: ?Sqlite.Statement = null,
 _stmt_release_savepoint: ?Sqlite.Statement = null,
+// Cached prepared cursor queries keyed by boolean flag bitmask (prepared
+// lazily on first use, finalized in close()). Avoids per-step SQL formatting,
+// sqlite3_prepare_v2, and sqlite3_finalize during long cursor scans.
+_stmt_cursor: [32]?Sqlite.Statement = @splat(null),
+_stmt_index_cursor: [64]?Sqlite.Statement = @splat(null),
 
 // A single sqlite connection backs every database of an origin, so only one
 // transaction (or open/delete) may hold it in a `begin`/`commit` bracket at a
@@ -194,6 +199,18 @@ pub fn close(self: *Engine) void {
         if (@field(self, field)) |stmt| {
             stmt.deinit();
             @field(self, field) = null;
+        }
+    }
+    for (&self._stmt_cursor) |*slot| {
+        if (slot.*) |stmt| {
+            stmt.deinit();
+            slot.* = null;
+        }
+    }
+    for (&self._stmt_index_cursor) |*slot| {
+        if (slot.*) |stmt| {
+            stmt.deinit();
+            slot.* = null;
         }
     }
     self.conn.close();
@@ -647,15 +664,26 @@ pub fn indexGetAllRows(self: *const Engine, object_store_id: i64, index_id: i64,
     return self.conn.rows(sql, .{ object_store_id, index_id, b.lower, b.upper, limit });
 }
 
-const IndexCursorRecord = struct {
-    key: []u8,
-    primary_key: []u8,
-    value: ?[]u8,
+pub const CursorPrefetchEntry = struct {
+    key_start: usize,
+    key_len: usize,
+    pk_start: usize,
+    pk_len: usize,
+    val_start: usize,
+    val_len: usize,
+    has_value: bool,
 };
 
-pub fn indexCursorSeek(
-    self: *const Engine,
-    arena: Allocator,
+pub const CursorBatchResult = struct {
+    count: usize,
+    capped_by_bytes: bool,
+};
+
+pub fn indexCursorSeekBatch(
+    self: *Engine,
+    alloc: Allocator,
+    entries: *std.ArrayList(CursorPrefetchEntry),
+    data: *std.ArrayList(u8),
     object_store_id: i64,
     index_id: i64,
     b: Bounds,
@@ -665,45 +693,98 @@ pub fn indexCursorSeek(
     from_pk: []const u8,
     pk_inclusive: bool,
     with_value: bool,
+    limit: u32,
     offset: u32,
-) !?IndexCursorRecord {
+    max_bytes: usize,
+) !CursorBatchResult {
+    const entries_len = entries.items.len;
+    const data_len = data.items.len;
+    errdefer {
+        entries.shrinkRetainingCapacity(entries_len);
+        data.shrinkRetainingCapacity(data_len);
+    }
+
     const ops = rangeOps(b);
-    const order = if (reverse) "desc" else "asc";
-    // Position past the current (key, primary_key): a strictly-greater key, or an
-    // equal key with a greater (or, for continuePrimaryKey, >=) primary key.
-    const key_op = if (reverse) "< " else "> ";
-    const pk_op = if (reverse) (if (pk_inclusive) "<= " else "< ") else (if (pk_inclusive) ">= " else "> ");
+    const lower_open = std.mem.eql(u8, ops.lo, "> ");
+    const upper_open = std.mem.eql(u8, ops.hi, "< ");
+    const slot_idx: usize =
+        (@as(usize, @intFromBool(with_value)) << 0) |
+        (@as(usize, @intFromBool(reverse)) << 1) |
+        (@as(usize, @intFromBool(unique)) << 2) |
+        (@as(usize, @intFromBool(lower_open)) << 3) |
+        (@as(usize, @intFromBool(upper_open)) << 4) |
+        (@as(usize, @intFromBool(pk_inclusive)) << 5);
 
-    var buf: [768]u8 = undefined;
-    const sql = try std.mem.print(
-        &buf,
-        \\ select ir.key, {s}{s} from idb_index_records ir {s}
-        \\ where ir.index_id = ?2 and ir.key {s} ?3 and ir.key {s} ?4 and (ir.key {s}?5 or (ir.key = ?5 and ir.primary_key {s}?6))
-        \\ {s} order by ir.key {s}, ir.primary_key {s}
-        \\ limit 1 offset ?7
-    ,
-        .{
-            if (unique) "min(ir.primary_key)" else "ir.primary_key",
-            if (with_value) ", r.value" else "",
-            if (with_value) "join idb_records r on r.object_store_id = ?1 and r.key = ir.primary_key" else "",
-            ops.lo,
-            ops.hi,
-            key_op,
-            pk_op,
-            if (unique) "group by ir.key" else "",
-            order,
-            if (unique) "asc" else order,
-        },
-    );
-
-    var row = (try self.conn.row(sql, .{ object_store_id, index_id, b.lower, b.upper, from_key, from_pk, @as(i64, offset) })) orelse return null;
-    defer row.deinit();
-
-    return .{
-        .key = try arena.dupe(u8, row.get([]const u8, 0)),
-        .primary_key = try arena.dupe(u8, row.get([]const u8, 1)),
-        .value = if (with_value) try arena.dupe(u8, row.get([]const u8, 2)) else null,
+    const stmt = self._stmt_index_cursor[slot_idx] orelse blk: {
+        const order = if (reverse) "desc" else "asc";
+        const key_op = if (reverse) "< " else "> ";
+        const pk_op = if (reverse) (if (pk_inclusive) "<= " else "< ") else (if (pk_inclusive) ">= " else "> ");
+        var buf: [768]u8 = undefined;
+        const sql = try std.mem.print(
+            &buf,
+            \\ select ir.key, {s}{s} from idb_index_records ir {s}
+            \\ where ir.index_id = ?2 and ir.key {s} ?3 and ir.key {s} ?4 and (ir.key {s}?5 or (ir.key = ?5 and ir.primary_key {s}?6))
+            \\ {s} order by ir.key {s}, ir.primary_key {s}
+            \\ limit ?7 offset ?8
+        ,
+            .{
+                if (unique) "min(ir.primary_key)" else "ir.primary_key",
+                if (with_value) ", r.value" else "",
+                if (with_value) "join idb_records r on r.object_store_id = ?1 and r.key = ir.primary_key" else "",
+                ops.lo,
+                ops.hi,
+                key_op,
+                pk_op,
+                if (unique) "group by ir.key" else "",
+                order,
+                if (unique) "asc" else order,
+            },
+        );
+        const prepared = try self.conn.prepare(sql);
+        self._stmt_index_cursor[slot_idx] = prepared;
+        break :blk prepared;
     };
+    defer {
+        stmt.reset() catch {};
+        stmt.clearBindings() catch {};
+    }
+
+    try stmt.bind(.{ object_store_id, index_id, b.lower, b.upper, from_key, from_pk, @as(i64, limit), @as(i64, offset) });
+
+    var count: usize = 0;
+    while (try stmt.step()) {
+        const k = stmt.get([]const u8, 0);
+        const key_start = data.items.len;
+        try data.appendSlice(alloc, k);
+
+        const pk = stmt.get([]const u8, 1);
+        const pk_start = data.items.len;
+        try data.appendSlice(alloc, pk);
+
+        var val_start: usize = 0;
+        var val_len: usize = 0;
+        if (with_value) {
+            const v = stmt.get([]const u8, 2);
+            val_start = data.items.len;
+            val_len = v.len;
+            try data.appendSlice(alloc, v);
+        }
+
+        try entries.append(alloc, .{
+            .key_start = key_start,
+            .key_len = k.len,
+            .pk_start = pk_start,
+            .pk_len = pk.len,
+            .val_start = val_start,
+            .val_len = val_len,
+            .has_value = with_value,
+        });
+        count += 1;
+        if (count < limit and data.items.len - data_len >= max_bytes) {
+            return .{ .count = count, .capped_by_bytes = true };
+        }
+    }
+    return .{ .count = count, .capped_by_bytes = false };
 }
 
 pub const Bounds = struct {
@@ -829,47 +910,92 @@ fn getAllRange(self: *const Engine, arena: Allocator, object_store_id: i64, b: B
     return list.items;
 }
 
-const CursorRecord = struct {
-    key: []u8,
-    // null for a key-only cursor (the value column isn't selected or duped).
-    value: ?[]u8,
-};
-
-// Seek a single record for a cursor: within `b`, in `reverse` order or not,
-// positioned by `from_op ?4` (e.g. "> " last_key) and skipping `offset` matches
-// (for advance). `from_key` of the min/max sentinel makes the position clause a
-// no-op for the first step. `with_value` is false for openKeyCursor, which skips
-// the (potentially large) value column entirely.
-pub fn cursorSeek(
-    self: *const Engine,
-    arena: Allocator,
+// Seek up to `limit` records for a store cursor using a cached prepared
+// statement, appending rows directly into `entries`/`data` (never aliasing
+// caller's `from_key` buffer while SQLite is stepping).
+pub fn cursorSeekBatch(
+    self: *Engine,
+    alloc: Allocator,
+    entries: *std.ArrayList(CursorPrefetchEntry),
+    data: *std.ArrayList(u8),
     object_store_id: i64,
     b: Bounds,
     reverse: bool,
-    from_op: []const u8,
+    from_inclusive: bool,
     from_key: []const u8,
+    limit: u32,
     offset: u32,
     with_value: bool,
-) !?CursorRecord {
-    // A point range stores its operators empty; a cursor still wants a closed
-    // range over the single key.
+    max_bytes: usize,
+) !CursorBatchResult {
+    const entries_len = entries.items.len;
+    const data_len = data.items.len;
+    errdefer {
+        entries.shrinkRetainingCapacity(entries_len);
+        data.shrinkRetainingCapacity(data_len);
+    }
+
     const lower_op = if (b.is_point) ">= " else b.lower_op;
     const upper_op = if (b.is_point) "<= " else b.upper_op;
-    const order = if (reverse) "desc" else "asc";
+    const lower_open = std.mem.eql(u8, lower_op, "> ");
+    const upper_open = std.mem.eql(u8, upper_op, "< ");
+    const slot_idx: usize =
+        (@as(usize, @intFromBool(with_value)) << 0) |
+        (@as(usize, @intFromBool(reverse)) << 1) |
+        (@as(usize, @intFromBool(lower_open)) << 2) |
+        (@as(usize, @intFromBool(upper_open)) << 3) |
+        (@as(usize, @intFromBool(from_inclusive)) << 4);
 
-    var buf: [320]u8 = undefined;
-    const sql = try std.mem.print(
-        &buf,
-        "{s} from idb_records where object_store_id = ?1 and key {s} ?2 and key {s} ?3 and key {s} ?4 order by key {s} limit 1 offset ?5",
-        .{ if (with_value) "select key, value" else "select key", lower_op, upper_op, from_op, order },
-    );
-
-    var row = (try self.conn.row(sql, .{ object_store_id, b.lower, b.upper, from_key, @as(i64, offset) })) orelse return null;
-    defer row.deinit();
-    return .{
-        .key = try arena.dupe(u8, row.get([]const u8, 0)),
-        .value = if (with_value) try arena.dupe(u8, row.get([]const u8, 1)) else null,
+    const stmt = self._stmt_cursor[slot_idx] orelse blk: {
+        const order = if (reverse) "desc" else "asc";
+        const from_op = if (reverse) (if (from_inclusive) "<= " else "< ") else (if (from_inclusive) ">= " else "> ");
+        var buf: [320]u8 = undefined;
+        const sql = try std.mem.print(
+            &buf,
+            "{s} from idb_records where object_store_id = ?1 and key {s} ?2 and key {s} ?3 and key {s} ?4 order by key {s} limit ?5 offset ?6",
+            .{ if (with_value) "select key, value" else "select key", lower_op, upper_op, from_op, order },
+        );
+        const prepared = try self.conn.prepare(sql);
+        self._stmt_cursor[slot_idx] = prepared;
+        break :blk prepared;
     };
+    defer {
+        stmt.reset() catch {};
+        stmt.clearBindings() catch {};
+    }
+
+    try stmt.bind(.{ object_store_id, b.lower, b.upper, from_key, @as(i64, limit), @as(i64, offset) });
+
+    var count: usize = 0;
+    while (try stmt.step()) {
+        const k = stmt.get([]const u8, 0);
+        const key_start = data.items.len;
+        try data.appendSlice(alloc, k);
+
+        var val_start: usize = 0;
+        var val_len: usize = 0;
+        if (with_value) {
+            const v = stmt.get([]const u8, 1);
+            val_start = data.items.len;
+            val_len = v.len;
+            try data.appendSlice(alloc, v);
+        }
+
+        try entries.append(alloc, .{
+            .key_start = key_start,
+            .key_len = k.len,
+            .pk_start = key_start,
+            .pk_len = k.len,
+            .val_start = val_start,
+            .val_len = val_len,
+            .has_value = with_value,
+        });
+        count += 1;
+        if (count < limit and data.items.len - data_len >= max_bytes) {
+            return .{ .count = count, .capped_by_bytes = true };
+        }
+    }
+    return .{ .count = count, .capped_by_bytes = false };
 }
 
 const testing = @import("../../../../testing.zig");
@@ -1096,4 +1222,136 @@ fn boundsFor(lower: ?[]const u8, lower_open: bool, upper: ?[]const u8, upper_ope
         .lower_op = if (lower_open) "> " else ">= ",
         .upper_op = if (upper_open) "< " else "<= ",
     };
+}
+
+test "IDB - Engine: cursorSeekBatch and indexCursorSeekBatch prefetch, byte cap, and unique bounds" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var engine = try Engine.open(":memory:");
+    defer engine.close();
+
+    const db_id = try engine.upsertDatabase("batch_app", 1);
+    const store_id = try engine.createObjectStore(arena, db_id, "s", null, false);
+    const index_id = try engine.createIndexRow(arena, store_id, "by_grp", .{ .string = "g" }, false, false);
+
+    // Seed 150 records (75 distinct index keys, 2 duplicates each) to cross 64-row batches.
+    for (0..150) |i| {
+        const pk = try Key.number(@floatFromInt(i)).encode(arena);
+        var val_buf: [64]u8 = undefined;
+        const val = try std.mem.print(&val_buf, "payload-{d:0>4}-padding-0123456789abcdef", .{i});
+        try engine.add(store_id, pk, val);
+        const ik = try Key.number(@floatFromInt(i / 2)).encode(arena);
+        try engine.addIndexRecord(index_id, ik, pk, false);
+    }
+
+    var entries: std.ArrayList(CursorPrefetchEntry) = .empty;
+    defer entries.deinit(testing.allocator);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(testing.allocator);
+
+    // 1. Forward store cursor across >64 rows with small byte cap (forces capped_by_bytes = true).
+    const full_bounds = boundsFor(null, false, null, false);
+    var total: usize = 0;
+    var saw_capped = false;
+    var last_key_buf: [64]u8 = undefined;
+    var last_key: []const u8 = Engine.Bounds.min_sentinel;
+    var first_call = true;
+    while (true) {
+        entries.clearRetainingCapacity();
+        data.clearRetainingCapacity();
+        const batch = try engine.cursorSeekBatch(
+            testing.allocator,
+            &entries,
+            &data,
+            store_id,
+            full_bounds,
+            false,
+            first_call,
+            last_key,
+            64,
+            0,
+            true,
+            512,
+        );
+        first_call = false;
+        if (batch.capped_by_bytes) saw_capped = true;
+        try testing.expectEqual(batch.count, entries.items.len);
+        if (batch.count == 0) break;
+        for (entries.items) |e| {
+            try testing.expect(e.has_value);
+            const v = data.items[e.val_start .. e.val_start + e.val_len];
+            try testing.expect(std.mem.startsWith(u8, v, "payload-"));
+            total += 1;
+        }
+        const tail = entries.items[entries.items.len - 1];
+        const k = data.items[tail.key_start .. tail.key_start + tail.key_len];
+        @memcpy(last_key_buf[0..k.len], k);
+        last_key = last_key_buf[0..k.len];
+        if (!batch.capped_by_bytes and batch.count < 64) break;
+    }
+    try testing.expectEqual(@as(usize, 150), total);
+    try testing.expectEqual(true, saw_capped);
+
+    // 2. Reverse + open bounds + key-only store cursor exercises distinct statement cache slot.
+    entries.clearRetainingCapacity();
+    data.clearRetainingCapacity();
+    const k10 = try Key.number(10).encode(arena);
+    const k20 = try Key.number(20).encode(arena);
+    const rev_batch = try engine.cursorSeekBatch(
+        testing.allocator,
+        &entries,
+        &data,
+        store_id,
+        boundsFor(k10, true, k20, true),
+        true,
+        true,
+        Engine.Bounds.max_sentinel,
+        64,
+        0,
+        false,
+        128 * 1024,
+    );
+    try testing.expectEqual(@as(usize, 9), rev_batch.count);
+    try testing.expectEqual(false, rev_batch.capped_by_bytes);
+    try testing.expectEqual(false, entries.items[0].has_value);
+
+    // 3. Unique index cursor across >64 distinct keys (75 total) in both forward and reverse.
+    for ([_]bool{ false, true }) |rev| {
+        var unique_total: usize = 0;
+        var fk_buf: [64]u8 = undefined;
+        var fk: []const u8 = if (rev) Engine.Bounds.max_sentinel else Engine.Bounds.min_sentinel;
+        var fpk: []const u8 = if (rev) Engine.Bounds.max_sentinel else Engine.Bounds.min_sentinel;
+        while (true) {
+            entries.clearRetainingCapacity();
+            data.clearRetainingCapacity();
+            const batch = try engine.indexCursorSeekBatch(
+                testing.allocator,
+                &entries,
+                &data,
+                store_id,
+                index_id,
+                full_bounds,
+                rev,
+                true,
+                fk,
+                fpk,
+                false,
+                true,
+                64,
+                0,
+                128 * 1024,
+            );
+            if (batch.count == 0) break;
+            unique_total += batch.count;
+            const tail = entries.items[entries.items.len - 1];
+            const k = data.items[tail.key_start .. tail.key_start + tail.key_len];
+            @memcpy(fk_buf[0..k.len], k);
+            fk = fk_buf[0..k.len];
+            fpk = if (rev) Engine.Bounds.min_sentinel else Engine.Bounds.max_sentinel;
+            if (!batch.capped_by_bytes and batch.count < 64) break;
+        }
+        try testing.expectEqual(@as(usize, 75), unique_total);
+    }
 }
