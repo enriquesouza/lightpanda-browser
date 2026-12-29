@@ -382,13 +382,14 @@
   window.scrollTo(0, 3500);
   await belowPromise;
 
-  // Duplicate same-URL setAttribute("src", ...) must NOT trigger duplicate load
+  // The same src again fires load again, once it's loaded
   let dupLoads = 0;
   const dup = document.createElement("img");
   dup.addEventListener("load", () => { dupLoads += 1; });
   dup.src = "/images/small.png?dup-guard";
   await new Promise(r => dup.addEventListener("load", r, { once: true }));
   dup.setAttribute("src", "/images/small.png?dup-guard");
+  const dupComplete = dup.complete;
   await new Promise(r => setTimeout(r, 50));
 
   window.scrollTo(0, 0);
@@ -403,6 +404,79 @@
     testing.expectEqual(0, belowBeforeScroll);
     testing.expectEqual(1, hiddenLoaded);
     testing.expectEqual(1, belowLoaded);
-    testing.expectEqual(1, dupLoads);
+    testing.expectEqual(2, dupLoads);
+    testing.expectEqual(true, dupComplete);
+  });
+</script>
+
+<style>
+  #lazy_tab_panel { display: none }
+  #lazy_tab:checked ~ #lazy_tab_panel { display: block }
+</style>
+<div id=lazy_tabs>
+  <input type=radio name=lazy_tab id=lazy_tab_other checked>
+  <input type=radio name=lazy_tab id=lazy_tab>
+  <div id=lazy_tab_panel><img loading=lazy src="/images/small.png?lazy-tab"></div>
+</div>
+<script id="img-loading-lazy-shadow-tab-and-adopted" type=module>
+  const state = await testing.async();
+  const loaded = (img) => new Promise((resolve) => {
+    img.addEventListener("load", () => resolve("load"), { once: true });
+    setTimeout(() => resolve("never"), 1000);
+  });
+  const lazy = (name) => {
+    const img = document.createElement("img");
+    img.loading = "lazy";
+    img.src = "/images/small.png?lazy-" + name;
+    return img;
+  };
+
+  // In a shadow tree, both inserted and written as HTML
+  const host = document.createElement("div");
+  document.body.prepend(host);
+  const root = host.attachShadow({ mode: "open" });
+  const inserted = lazy("shadow");
+  root.append(inserted);
+  const holder = document.createElement("p");
+  root.append(holder);
+  holder.innerHTML = '<img loading=lazy src="/images/small.png?lazy-shadow-html">';
+  const shadow = await Promise.all([loaded(inserted), loaded(holder.firstChild)]);
+
+  // Shown by the state of a radio button, without a change to the tree
+  const tabImage = document.querySelector("#lazy_tab_panel img");
+  await new Promise(r => setTimeout(r, 60));
+  const tabBefore = tabImage.complete;
+  document.getElementById("lazy_tab").click();
+  const tab = await loaded(tabImage);
+
+  // Made in a frame, used in its parent after the frame is gone
+  const frame = document.createElement("iframe");
+  document.body.prepend(frame);
+  const foreign = frame.contentDocument.createElement("img");
+  foreign.loading = "lazy";
+  foreign.src = "/images/small.png?lazy-adopted";
+  document.body.prepend(foreign);
+  frame.remove();
+  const adopted = await loaded(foreign);
+
+  // Not lazy anymore: it doesn't have to be in the document
+  const eager = lazy("eager");
+  await new Promise(r => setTimeout(r, 30));
+  const eagerBefore = eager.complete;
+  eager.loading = "eager";
+  const eagerLoad = await loaded(eager);
+
+  host.remove();
+  foreign.remove();
+  document.getElementById("lazy_tabs").remove();
+
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual("load,load", shadow.join());
+    testing.expectEqual(false, tabBefore);
+    testing.expectEqual("load", tab);
+    testing.expectEqual("load", adopted);
+    testing.expectEqual(false, eagerBefore);
+    testing.expectEqual("load", eagerLoad);
   });
 </script>

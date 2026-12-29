@@ -452,6 +452,7 @@ fn styleChanged(frame: *Frame, cause: Cause) void {
         }
     }
     frame.page_group.style_version += 1;
+    Element.Html.Image.scheduleLazyCheck(frame);
 }
 
 const testing = @import("../../testing.zig");

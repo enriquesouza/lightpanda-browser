@@ -318,8 +318,7 @@ workers: std.ArrayList(*Worker) = .empty,
 // synchronous scripts and all iframes to be loaded. Scripts are handled by the
 // ScriptManager, so all scripts just count as 1 pending load.
 _pending_loads: u32,
-_deferred_lazy_images: u32 = 0,
-_lazy_check_scheduled: bool = false,
+_lazy_images: Element.Html.Image.LazyImages = .{},
 
 _parent_notified: bool = false,
 
@@ -606,6 +605,7 @@ pub fn viewportChanged(self: *Frame, size_changed: bool) void {
     observers.intersectionViewportMoved(self);
     // A box sized by the viewport resizes with it
     observers.scheduleResizeChecks(self);
+    Element.Html.Image.scheduleLazyCheck(self);
     var i: usize = 0;
     while (i < self._media_query_lists.items.len) : (i += 1) {
         self._media_query_lists.items[i].viewportChanged();
