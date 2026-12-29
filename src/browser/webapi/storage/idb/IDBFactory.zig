@@ -311,10 +311,6 @@ const OpenContext = struct {
 
         const txn = try IDBTransaction.initVersionChange(db, exec);
         txn_owns_begin = true;
-        errdefer if (txn._begun) {
-            engine.rollback();
-            txn._begun = false;
-        };
         txn._old_version = existing orelse 0;
         txn.acquireRef();
 
@@ -327,9 +323,14 @@ const OpenContext = struct {
             // The wiring below outlives this call on the drain path; on an
             // error it must be severed here, with our pin.
             errdefer {
+                if (txn._begun) {
+                    engine.rollback();
+                    txn._begun = false;
+                }
                 self._upgrade = null;
                 self.request._txn = .none;
                 db._txn = null;
+                // Often the last one: it frees `txn`
                 txn.releaseRef(exec.page.group);
             }
             self.request._txn = .{ .borrowed = txn };

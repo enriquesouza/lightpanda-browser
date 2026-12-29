@@ -75,20 +75,33 @@ _key_buf: std.ArrayList(u8) = .empty,
 _pk_buf: std.ArrayList(u8) = .empty,
 _val_buf: std.ArrayList(u8) = .empty,
 
-// Blink-style read-ahead batch buffer (LIMIT 64) for non-versionchange cursors.
-// Invalidated immediately whenever `_txn._write_seq` advances.
-_prefetch_entries: std.ArrayList(Engine.CursorPrefetchEntry) = .empty,
-_prefetch_data: std.ArrayList(u8) = .empty,
-_prefetch_idx: usize = 0,
-_prefetch_exhausted: bool = false,
+// Records read ahead, as Blink does for a cursor that keeps moving by plain
+// continue() (never in a versionchange transaction). Stale once
+// `_txn._write_seq` advances.
+_prefetch: ?Prefetch = null,
 _prefetch_write_seq: u64 = 0,
+// Plain continue() calls in a row, without a write in between.
+_plain_continues: u32 = 0,
 
 // Staged position for versionchange transactions (where seeks execute
 // synchronously in submit() to stay ordered with createIndex/put, but JS must
 // not observe the next record until the next success event is delivered).
+// Holds one record at a time, in buffers reused like the ones above.
 _pending: ?Staged = null,
+_pending_buf: std.ArrayList(u8) = .empty,
 
-const PREFETCH_LIMIT: u32 = 64;
+// Many cursors only want the first record or two, or delete as they go: these
+// never read ahead.
+const PREFETCH_AFTER = 3;
+const PREFETCH_MIN = 8;
+const PREFETCH_LIMIT = 64;
+
+const Prefetch = struct {
+    // Its own, so it's given back before the transaction is
+    arena: *lp.Arena,
+    batch: Engine.CursorBatch = .{},
+    next: usize = 0,
+};
 
 const Staged = union(enum) {
     exhausted,
@@ -386,34 +399,68 @@ fn getSource(self: *const IDBCursor) Source {
     return self._source;
 }
 
-// Seek the next record and stage it as the request result. Uses cached
-// prepared statements and Blink-style LIMIT 64 prefetch on non-versionchange
-// transactions, invalidated by `_txn._write_seq` on any store/cursor write.
+// Seek the next record and stage it as the request result.
 fn iterate(self: *IDBCursor, seek: Seek, offset: u32) !void {
-    const is_versionchange = self._txn.getMode() == .versionchange;
-    if (!is_versionchange and seek == .next and offset == 0 and self._prefetch_write_seq == self._txn._write_seq) {
-        if (self._prefetch_idx < self._prefetch_entries.items.len) {
-            try self.consumePrefetchEntry(self._prefetch_idx);
-            self._prefetch_idx += 1;
-            return;
+    const plain = seek == .next and offset == 0;
+    if (plain and self._prefetch_write_seq == self._txn._write_seq) {
+        self._plain_continues +|= 1;
+        if (self._prefetch) |*prefetch| {
+            const records = prefetch.batch.records.items;
+            if (prefetch.next < records.len) {
+                try self.position(records[prefetch.next], prefetch.batch.bytes.items);
+                prefetch.next += 1;
+                return;
+            }
+            if (prefetch.batch.at_end) {
+                return self.exhaust();
+            }
         }
-        if (self._prefetch_exhausted) {
-            self.exhaust();
-            return;
+    } else {
+        self._plain_continues = 0;
+        self.dropPrefetch();
+    }
+    self._prefetch_write_seq = self._txn._write_seq;
+
+    if (self._plain_continues < PREFETCH_AFTER or self._txn.getMode() == .versionchange) {
+        var batch: Engine.CursorBatch = .{};
+        try self.readBatch(self._txn._request_arena.allocator(), &batch, seek, 1, offset);
+        if (batch.records.items.len == 0) {
+            return self.exhaust();
         }
+        return self.position(batch.records.items[0], batch.bytes.items);
     }
 
+    const limit: u32 = if (self._prefetch) |*prefetch|
+        @min(PREFETCH_LIMIT, @as(u32, @intCast(prefetch.batch.records.items.len)) * 2)
+    else
+        PREFETCH_MIN;
+    if (self._prefetch == null) {
+        const exec = self._txn._exec.get() orelse return error.InvalidStateError;
+        self._prefetch = .{ .arena = try exec.getArena("IDBCursor.prefetch") };
+    }
+    const prefetch = &self._prefetch.?;
+    errdefer self.dropPrefetch();
+    prefetch.batch.clear();
+    prefetch.next = 1;
+    try self.readBatch(prefetch.arena.allocator(), &prefetch.batch, seek, limit, 0);
+    if (prefetch.batch.records.items.len == 0) {
+        return self.exhaust();
+    }
+    try self.position(prefetch.batch.records.items[0], prefetch.batch.bytes.items);
+}
+
+/// Gives back what was read ahead: the transaction settled, or the records
+/// can't be used anymore.
+pub fn dropPrefetch(self: *IDBCursor) void {
+    const prefetch = self._prefetch orelse return;
+    self._prefetch = null;
+    prefetch.arena.release();
+}
+
+fn readBatch(self: *IDBCursor, alloc: std.mem.Allocator, batch: *Engine.CursorBatch, seek: Seek, limit: u32, offset: u32) !void {
     const reverse = self._direction.reverse();
     const store_id = self._store._store_id;
-    const alloc = self._txn._arena.allocator();
-    const limit: u32 = if (!is_versionchange and offset == 0) PREFETCH_LIMIT else 1;
-
-    self._prefetch_entries.clearRetainingCapacity();
-    self._prefetch_data.clearRetainingCapacity();
-    self._prefetch_idx = 0;
-    self._prefetch_exhausted = false;
-
-    const count = if (self._index_id) |index_id| blk: {
+    if (self._index_id) |index_id| {
         const unique = self._direction.unique();
         const from_key, const from_pk, const pk_inclusive = switch (seek) {
             .first => .{ startSentinel(reverse), startSentinel(reverse), false },
@@ -423,10 +470,9 @@ fn iterate(self: *IDBCursor, seek: Seek, offset: u32) !void {
             .to => |t| .{ t, startSentinel(reverse), false },
             .to_primary => |tp| .{ tp.key, tp.primary_key, true },
         };
-        break :blk try self._engine.indexCursorSeekBatch(
+        return self._engine.indexCursorSeekBatch(
             alloc,
-            &self._prefetch_entries,
-            &self._prefetch_data,
+            batch,
             store_id,
             index_id,
             self._bounds,
@@ -439,47 +485,26 @@ fn iterate(self: *IDBCursor, seek: Seek, offset: u32) !void {
             limit,
             offset,
         );
-    } else blk: {
-        const from_inclusive, const from_key = switch (seek) {
-            .first => .{ true, startSentinel(reverse) },
-            .next => .{ false, self._key.? },
-            .to => |t| .{ true, t },
-            .to_primary => return error.InvalidAccessError,
-        };
-        break :blk try self._engine.cursorSeekBatch(
-            alloc,
-            &self._prefetch_entries,
-            &self._prefetch_data,
-            store_id,
-            self._bounds,
-            reverse,
-            from_inclusive,
-            from_key,
-            limit,
-            offset,
-            !self._key_only,
-        );
-    };
-
-    self._prefetch_write_seq = self._txn._write_seq;
-    if (count == 0) {
-        self._prefetch_exhausted = !is_versionchange and offset == 0;
-        self.exhaust();
-        return;
     }
 
-    self._prefetch_exhausted = !is_versionchange and offset == 0 and count < limit;
-    try self.consumePrefetchEntry(0);
-    self._prefetch_idx = if (is_versionchange) count else 1;
-}
-
-fn consumePrefetchEntry(self: *IDBCursor, idx: usize) !void {
-    const entry = self._prefetch_entries.items[idx];
-    const data = self._prefetch_data.items;
-    const key = data[entry.key_start .. entry.key_start + entry.key_len];
-    const pk = data[entry.pk_start .. entry.pk_start + entry.pk_len];
-    const val: ?[]const u8 = if (entry.has_value) data[entry.val_start .. entry.val_start + entry.val_len] else null;
-    try self.position(key, pk, val);
+    const from_inclusive, const from_key = switch (seek) {
+        .first => .{ true, startSentinel(reverse) },
+        .next => .{ false, self._key.? },
+        .to => |t| .{ true, t },
+        .to_primary => return error.InvalidAccessError,
+    };
+    return self._engine.cursorSeekBatch(
+        alloc,
+        batch,
+        store_id,
+        self._bounds,
+        reverse,
+        from_inclusive,
+        from_key,
+        limit,
+        offset,
+        !self._key_only,
+    );
 }
 
 // Re-arm the cursor's existing request with its next seek and requeue it. Called by
@@ -489,13 +514,23 @@ fn reiterate(self: *IDBCursor, seek: Seek, offset: u32, exec: *Execution) !void 
     _ = try self._request.submit(.{ .cursor_iterate = .{ .cursor = self, .seek = seek, .offset = offset } }, exec);
 }
 
-fn position(self: *IDBCursor, key: []const u8, primary_key: []const u8, value: ?[]const u8) !void {
+fn position(self: *IDBCursor, record: Engine.CursorBatch.Record, bytes: []const u8) !void {
+    const key = record.key.of(bytes);
+    const primary_key = record.primary_key.of(bytes);
+    const value: ?[]const u8 = if (record.value) |v| v.of(bytes) else null;
     if (self._txn.getMode() == .versionchange) {
-        const alloc = self._txn._arena.allocator();
+        const buf = &self._pending_buf;
+        const value_len = if (value) |v| v.len else 0;
+        buf.clearRetainingCapacity();
+        try buf.ensureTotalCapacity(self._txn._arena.allocator(), key.len + primary_key.len + value_len);
+        buf.appendSliceAssumeCapacity(key);
+        buf.appendSliceAssumeCapacity(primary_key);
+        buf.appendSliceAssumeCapacity(value orelse "");
+        const rest = buf.items[key.len..];
         self._pending = .{ .record = .{
-            .key = try alloc.dupe(u8, key),
-            .primary_key = try alloc.dupe(u8, primary_key),
-            .value = if (value) |v| try alloc.dupe(u8, v) else null,
+            .key = buf.items[0..key.len],
+            .primary_key = rest[0..primary_key.len],
+            .value = if (value == null) null else rest[primary_key.len..],
         } };
         self._request.setValueGlobal(self._js);
         return;
@@ -526,6 +561,7 @@ fn applyPosition(self: *IDBCursor, key: []const u8, primary_key: []const u8, val
 }
 
 fn exhaust(self: *IDBCursor) void {
+    self.dropPrefetch();
     if (self._txn.getMode() == .versionchange) {
         self._pending = .exhausted;
         self._request.setNull();

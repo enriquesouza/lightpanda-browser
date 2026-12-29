@@ -211,12 +211,23 @@ pub fn deinit(self: *IDBTransaction, group: *PageGroup) void {
     for (self._clones.items) |*slot| {
         slot.release();
     }
+    self.dropPrefetches();
     for (self._requests.items) |request| {
         group.removeTarget(request.asEventTarget());
     }
     group.removeTarget(self.asEventTarget());
     self._request_arena.release();
     self._arena.release();
+}
+
+// v8 can keep a finished transaction for long: its cursors' records can't wait
+// for it.
+fn dropPrefetches(self: *IDBTransaction) void {
+    for (self._requests.items) |request| {
+        if (request._cursor) |cursor| {
+            cursor.dropPrefetch();
+        }
+    }
 }
 
 pub fn acquireRef(self: *IDBTransaction) void {
@@ -630,6 +641,7 @@ fn getError(self: *const IDBTransaction) ?DOMException {
 
 fn fire(self: *IDBTransaction, exec: *Execution, typ: lp.String) void {
     self._settled = true;
+    self.dropPrefetches();
     const event = Event.initTrusted(typ, null, exec.page) catch |err| {
         log.debug(.storage, "idb transaction event", .{ .err = err });
         return;

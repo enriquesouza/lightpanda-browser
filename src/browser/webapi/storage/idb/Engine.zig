@@ -696,21 +696,49 @@ pub fn indexGetAllRows(self: *const Engine, object_store_id: i64, index_id: i64,
     return self.conn.rows(sql, .{ object_store_id, index_id, b.lower, b.upper, limit });
 }
 
-pub const CursorPrefetchEntry = struct {
-    key_start: usize,
-    key_len: usize,
-    pk_start: usize,
-    pk_len: usize,
-    val_start: usize,
-    val_len: usize,
-    has_value: bool,
+// Records read by a cursor, in its direction.
+pub const CursorBatch = struct {
+    // The records' keys and values, one after the other
+    bytes: std.ArrayList(u8) = .empty,
+    records: std.ArrayList(Record) = .empty,
+    // There's no record after these
+    at_end: bool = false,
+
+    // A batch ends early once it holds this much
+    const MAX_BYTES = 256 * 1024;
+
+    pub const Span = struct {
+        start: usize,
+        len: usize,
+
+        pub fn of(self: Span, bytes: []const u8) []const u8 {
+            return bytes[self.start..][0..self.len];
+        }
+    };
+
+    pub const Record = struct {
+        key: Span,
+        primary_key: Span,
+        value: ?Span,
+    };
+
+    pub fn clear(self: *CursorBatch) void {
+        self.bytes.clearRetainingCapacity();
+        self.records.clearRetainingCapacity();
+        self.at_end = false;
+    }
+
+    fn appendBytes(self: *CursorBatch, alloc: Allocator, value: []const u8) !Span {
+        const start = self.bytes.items.len;
+        try self.bytes.appendSlice(alloc, value);
+        return .{ .start = start, .len = value.len };
+    }
 };
 
 pub fn indexCursorSeekBatch(
     self: *Engine,
     alloc: Allocator,
-    entries: *std.ArrayList(CursorPrefetchEntry),
-    data: *std.ArrayList(u8),
+    batch: *CursorBatch,
     object_store_id: i64,
     index_id: i64,
     b: Bounds,
@@ -722,7 +750,7 @@ pub fn indexCursorSeekBatch(
     with_value: bool,
     limit: u32,
     offset: u32,
-) !usize {
+) !void {
     const ops = rangeOps(b);
     const lower_open = std.mem.eql(u8, ops.lo, "> ");
     const upper_open = std.mem.eql(u8, ops.hi, "< ");
@@ -770,37 +798,17 @@ pub fn indexCursorSeekBatch(
 
     try stmt.bind(.{ object_store_id, index_id, b.lower, b.upper, from_key, from_pk, @as(i64, limit), @as(i64, offset) });
 
-    var count: usize = 0;
-    while (try stmt.step()) {
-        const k = stmt.get([]const u8, 0);
-        const key_start = data.items.len;
-        try data.appendSlice(alloc, k);
-
-        const pk = stmt.get([]const u8, 1);
-        const pk_start = data.items.len;
-        try data.appendSlice(alloc, pk);
-
-        var val_start: usize = 0;
-        var val_len: usize = 0;
-        if (with_value) {
-            const v = stmt.get([]const u8, 2);
-            val_start = data.items.len;
-            val_len = v.len;
-            try data.appendSlice(alloc, v);
+    while (batch.records.items.len < limit and batch.bytes.items.len < CursorBatch.MAX_BYTES) {
+        if (try stmt.step() == false) {
+            batch.at_end = true;
+            return;
         }
-
-        try entries.append(alloc, .{
-            .key_start = key_start,
-            .key_len = k.len,
-            .pk_start = pk_start,
-            .pk_len = pk.len,
-            .val_start = val_start,
-            .val_len = val_len,
-            .has_value = with_value,
+        try batch.records.append(alloc, .{
+            .key = try batch.appendBytes(alloc, stmt.get([]const u8, 0)),
+            .primary_key = try batch.appendBytes(alloc, stmt.get([]const u8, 1)),
+            .value = if (with_value) try batch.appendBytes(alloc, stmt.get([]const u8, 2)) else null,
         });
-        count += 1;
     }
-    return count;
 }
 
 pub const Bounds = struct {
@@ -927,13 +935,12 @@ fn getAllRange(self: *const Engine, arena: Allocator, object_store_id: i64, b: B
 }
 
 // Seek up to `limit` records for a store cursor using a cached prepared
-// statement, appending rows directly into `entries`/`data` (never aliasing
-// caller's `from_key` buffer while SQLite is stepping).
+// statement, appending them to `batch` (never aliasing caller's `from_key`
+// buffer while SQLite is stepping).
 pub fn cursorSeekBatch(
     self: *Engine,
     alloc: Allocator,
-    entries: *std.ArrayList(CursorPrefetchEntry),
-    data: *std.ArrayList(u8),
+    batch: *CursorBatch,
     object_store_id: i64,
     b: Bounds,
     reverse: bool,
@@ -942,7 +949,7 @@ pub fn cursorSeekBatch(
     limit: u32,
     offset: u32,
     with_value: bool,
-) !usize {
+) !void {
     const lower_op = if (b.is_point) ">= " else b.lower_op;
     const upper_op = if (b.is_point) "<= " else b.upper_op;
     const lower_open = std.mem.eql(u8, lower_op, "> ");
@@ -974,33 +981,18 @@ pub fn cursorSeekBatch(
 
     try stmt.bind(.{ object_store_id, b.lower, b.upper, from_key, @as(i64, limit), @as(i64, offset) });
 
-    var count: usize = 0;
-    while (try stmt.step()) {
-        const k = stmt.get([]const u8, 0);
-        const key_start = data.items.len;
-        try data.appendSlice(alloc, k);
-
-        var val_start: usize = 0;
-        var val_len: usize = 0;
-        if (with_value) {
-            const v = stmt.get([]const u8, 1);
-            val_start = data.items.len;
-            val_len = v.len;
-            try data.appendSlice(alloc, v);
+    while (batch.records.items.len < limit and batch.bytes.items.len < CursorBatch.MAX_BYTES) {
+        if (try stmt.step() == false) {
+            batch.at_end = true;
+            return;
         }
-
-        try entries.append(alloc, .{
-            .key_start = key_start,
-            .key_len = k.len,
-            .pk_start = key_start,
-            .pk_len = k.len,
-            .val_start = val_start,
-            .val_len = val_len,
-            .has_value = with_value,
+        const key = try batch.appendBytes(alloc, stmt.get([]const u8, 0));
+        try batch.records.append(alloc, .{
+            .key = key,
+            .primary_key = key,
+            .value = if (with_value) try batch.appendBytes(alloc, stmt.get([]const u8, 1)) else null,
         });
-        count += 1;
     }
-    return count;
 }
 
 const testing = @import("../../../../testing.zig");

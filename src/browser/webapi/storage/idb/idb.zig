@@ -138,6 +138,66 @@ test "WebApi: IndexedDB pending request keeps its JS object alive" {
     try testing.expectEqual("delete,open,put", try fired.toStringSlice());
 }
 
+test "WebApi: IndexedDB cursors read ahead only when they go on" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    try frame.navigate("http://localhost:9582/", .{});
+    try testing.waitForFrame();
+
+    {
+        var ls: js.Local.Scope = undefined;
+        frame.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.exec(
+            \\{
+            \\  const req = indexedDB.open('read_ahead', 1);
+            \\  req.onupgradeneeded = () => {
+            \\    const s = req.result.createObjectStore('s');
+            \\    for (let i = 0; i < 100; i++) s.put('x'.repeat(20000), i);
+            \\  };
+            \\  const walk = (name, mode, step) => {
+            \\    const txn = globalThis[name] = req.result.transaction('s', mode);
+            \\    const keys = globalThis[name + 'Keys'] = [];
+            \\    txn.objectStore('s').openCursor().onsuccess = (e) => {
+            \\      const cursor = e.target.result;
+            \\      if (!cursor) return;
+            \\      if (cursor.value.length !== 20000) throw new Error('value');
+            \\      keys.push(cursor.key);
+            \\      step(cursor, keys);
+            \\    };
+            \\  };
+            \\  req.onsuccess = () => {
+            \\    walk('first', 'readonly', () => {});
+            \\    walk('all', 'readonly', (c) => c.continue());
+            \\    walk('half', 'readwrite', (c, keys) => { if (keys.length % 10 === 0) c.delete(); c.continue(); });
+            \\    walk('left', 'readonly', (c) => c.continue());
+            \\  };
+            \\}
+        , null);
+    }
+    try testing.waitForFrame();
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    const counts = try ls.local.exec(
+        \\[firstKeys, allKeys, halfKeys, leftKeys].map((k) => k.length + (k.every((v, i) => !i || v > k[i - 1]) ? '' : '!')).join()
+    , null);
+    try testing.expectEqual("1,100,100,90", try counts.toStringSlice());
+
+    // One record's worth, not 64
+    const first = try (try ls.local.exec("first", null)).toZig(*IDBTransaction);
+    try testing.expect(first._arena.bytes < 60_000);
+    const all = try (try ls.local.exec("all", null)).toZig(*IDBTransaction);
+    try testing.expect(all._arena.bytes < 100_000);
+    for (all._requests.items) |request| {
+        const cursor = request._cursor orelse continue;
+        try testing.expect(cursor._plain_continues >= 99);
+        try testing.expect(cursor._prefetch == null);
+    }
+}
+
 test "WebApi: IndexedDB a request reuses the memory of the one before it" {
     const frame = try testing.createFrame();
     defer testing.test_session.closeAllPages();
