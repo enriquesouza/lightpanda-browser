@@ -62,3 +62,73 @@
     testing.expectEqual('group1', details.getAttribute('name'))
   }
 </script>
+
+<details id="parsed" open><summary>x</summary>y</details>
+<details id="attribute" ontoggle="this.dataset.seen = event.newState"><summary>x</summary>y</details>
+
+<script id="toggle_event" type=module>
+  {
+    // Fired later, from a task: once for all the changes before it
+    const watch = (details) => {
+      const seen = []
+      details.addEventListener('toggle', (e) => seen.push(`${e.oldState}>${e.newState}`))
+      return seen
+    }
+    const state = await testing.async()
+    const task = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+    const closed = document.createElement('details')
+    const seen = watch(closed)
+    let event = null
+    closed.addEventListener('toggle', (e) => event = e, { once: true })
+
+    closed.open = true
+    const right_away = seen.length
+    await task()
+    const opened = seen.splice(0).join()
+
+    closed.open = true
+    closed.setAttribute('open', 'again')
+    await task()
+    const same = seen.splice(0).join()
+
+    closed.open = false
+    closed.open = true
+    await task()
+    const back = seen.splice(0).join()
+
+    closed.open = false
+    closed.open = true
+    closed.removeAttribute('open')
+    await task()
+    const last = seen.splice(0).join()
+
+    const handled = $('#attribute')
+    handled.querySelector('summary').click()
+    await task()
+
+    const box = document.createElement('div')
+    box.innerHTML = '<details open><summary>x</summary></details>'
+    const parsed = watch(box.firstChild)
+    const copy = box.firstChild.cloneNode(true)
+    const copied = watch(copy)
+    await task()
+
+    state.resolve()
+    await state.done(() => {
+      testing.expectEqual(0, right_away)
+      testing.expectEqual('closed>open', opened)
+      testing.expectEqual(true, event instanceof ToggleEvent)
+      testing.expectEqual(true, event.isTrusted)
+      testing.expectEqual(false, event.bubbles)
+      testing.expectEqual(false, event.cancelable)
+      testing.expectEqual(closed, event.target)
+      testing.expectEqual('', same)
+      testing.expectEqual('open>open', back)
+      testing.expectEqual('open>closed', last)
+      testing.expectEqual('open', handled.dataset.seen)
+      testing.expectEqual('closed>open', parsed.join())
+      testing.expectEqual('closed>open', copied.join())
+    })
+  }
+</script>
