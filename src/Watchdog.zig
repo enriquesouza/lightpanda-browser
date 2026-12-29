@@ -137,6 +137,7 @@ fn scan(self: *Watchdog, now: u64) void {
         const last = heartbeat.last_activity.load(.acquire);
         if (last == 0) {
             // disarmed: no page work can be running
+            entry.fired = false;
             continue;
         }
 
@@ -146,7 +147,8 @@ fn scan(self: *Watchdog, now: u64) void {
             continue;
         }
 
-        if (entry.fired == false) {
+        // Once the worker has gone on (Env.cancelTerminate), this is another stall
+        if (entry.fired == false or entry.env.terminatePending() == false) {
             entry.fired = true;
             entry.native_reported = false;
             log.debug(.watchdog, "watchdog stall", .{ .stalled_ms = stalled_ms });
@@ -268,6 +270,31 @@ test "Watchdog: a stall that never returns to JavaScript is reported once" {
     heartbeat.last_activity.store(now + 7_000, .release);
     watchdog.scan(now + 8_000);
     try testing.expectEqual(false, entry.fired);
+}
+
+test "Watchdog: a worker that recovered is stopped again" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const env = frame.js.env;
+    defer env.cancelTerminate();
+
+    var watchdog = Watchdog.init(30_000);
+    var heartbeat: Heartbeat = .{};
+    var entry: Entry = .{ .env = env, .heartbeat = &heartbeat };
+    watchdog.register(&entry);
+    defer watchdog.unregister(&entry);
+
+    const now = lp.datetime.milliTimestamp(.boot);
+    heartbeat.last_activity.store(now - 31_000, .release);
+    watchdog.scan(now);
+    try testing.expectEqual(true, env.terminatePending());
+
+    // The next script hangs before any scan has seen the worker alive
+    heartbeat.last_activity.store(now + 100, .release);
+    env.cancelTerminate();
+    watchdog.scan(now + 31_000);
+    try testing.expectEqual(true, env.terminatePending());
 }
 
 test "Watchdog: no native report once the script report has been logged" {

@@ -184,6 +184,8 @@ pub fn clearTerminated(entry: *lp.ToolSession) Termination {
     const env = &entry.browser.env;
     if (env.heapLimitReached()) return .heap_limit;
     if (!env.terminatePending()) return .none;
+    // The stall is over: the next script has the whole timeout to itself
+    entry.session.http_client.watchdogHeartbeat().touch();
     env.cancelTerminate();
     return .watchdog;
 }
@@ -197,7 +199,9 @@ pub fn idle(self: *Self) u31 {
     entry.enterIsolate();
     defer entry.exitIsolate();
     defer _ = clearTerminated(entry);
-    return entry.session.idleSlice();
+    const next_ms = entry.session.idleSlice();
+    // No script runs again in this session: what's due stays due
+    return if (entry.browser.env.heapLimitReached()) @max(next_ms, 250) else next_ms;
 }
 
 /// False if the session had no page.
