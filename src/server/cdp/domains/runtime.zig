@@ -70,14 +70,7 @@ pub fn processMessage(cmd: *CDP.Command) !void {
 fn runIfWaitingForDebugger(cmd: *CDP.Command) !void {
     try cmd.sendResult(null, .{});
     const target = cmd.target() catch return;
-    if (target.pending_popup_nav) |pending| {
-        target.pending_popup_nav = null;
-        if (target.mainFrame()) |popup| {
-            popup.navigate(pending.url, pending.opts) catch |err| {
-                lp.log.debug(.frame, "deferred popup nav failed", .{ .url = pending.url, .err = err });
-            };
-        }
-    }
+    target.session.releasePopup(target.frame_id orelse return);
 }
 
 fn enable(cmd: *CDP.Command) !void {

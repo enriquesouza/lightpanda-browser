@@ -98,11 +98,8 @@ pub fn popupOpened(target: *CDP.Target, event: *@import("../../../Notification.z
     }
     if (cdp.target_auto_attach) {
         const wait = cdp.target_wait_for_debugger;
-        if (wait) {
-            try target.stashPendingPopupNav(event.nav_url, event.nav_opts);
-            event.defer_navigation = true;
-        }
         try doAttachtoTargetWithWait(cdp, target, &cdp.link, wait);
+        event.hold = wait;
     }
 }
 
@@ -2165,6 +2162,61 @@ test "cdp.target: Page.close on the STARTUP session closes the placeholder" {
     try ctx.expectSentError(-31999, "TargetNotLoaded", .{ .id = 3 });
 }
 
+test "cdp.target: a held popup is its opener's to use until runIfWaitingForDebugger" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-HELD", .url = "referer_link.html" });
+    const opener = try testing.firstTarget(bc);
+    opener.target_id = "TID-HELD-00000".*;
+    try ctx.processMessage(.{
+        .id = 1,
+        .method = "Target.setAutoAttach",
+        .params = .{ .autoAttach = true, .waitForDebuggerOnStart = true, .flatten = true },
+    });
+
+    const cases = [_]struct { script: []const u8, path: []const u8, runs: []const u8 }{
+        // A payment window: opened empty in the click, sent somewhere later
+        .{ .script = "w = window.open(''); w.document.write('<p>wait</p>'); w.location = '/echo_referer?1'", .path = "/echo_referer?1", .runs = "1" },
+        .{ .script = "w = window.open('/echo_referer?2'); w.kept = 1; w.location = '/echo_referer?3'", .path = "/echo_referer?3", .runs = "11" },
+        .{ .script = "w = window.open('/echo_referer?4'); w.kept = 1", .path = "/echo_referer?4", .runs = "11" },
+        .{ .script = "w = window.open('/echo_referer?5', '_blank', 'noopener')", .path = "/echo_referer?5", .runs = "1" },
+    };
+    for (cases, 2..) |case, i| {
+        {
+            var scope: js.Local.Scope = undefined;
+            opener.mainFrame().?.js.localScope(&scope);
+            defer scope.deinit();
+            _ = try scope.local.exec(case.script, null);
+        }
+        try testing.expectEqual(i, bc.targets.items.len);
+        const popup = bc.targets.items[i - 1];
+        const session_id = popup.session_id.?;
+
+        // What the scripts asked for doesn't start before the client says so
+        while (try popup.session.processQueuedNavigation()) {}
+        try testing.expect(std.mem.endsWith(u8, popup.mainFrame().?.url, case.path) == false);
+
+        try ctx.processMessage(.{
+            .id = 10,
+            .method = "Page.addScriptToEvaluateOnNewDocument",
+            .sessionId = session_id,
+            .params = .{ .source = "window.runs = (window.runs || 0) + 1", .runImmediately = true },
+        });
+        try ctx.processMessage(.{ .id = 11, .method = "Runtime.runIfWaitingForDebugger", .sessionId = session_id });
+
+        var runner = popup.session.runner(.{});
+        try runner.waitForScript(popup.frame_id.?, "location.pathname == '/echo_referer' && document.readyState == 'complete'", 2000);
+        const frame = popup.mainFrame().?;
+        try std.testing.expectEqualStrings(case.path, frame.url[frame.url.len - case.path.len ..]);
+        var scope: js.Local.Scope = undefined;
+        frame.js.localScope(&scope);
+        defer scope.deinit();
+        const runs = try (try scope.local.exec("`${window.runs}${window.kept ?? ''}`", null)).toStringSliceWithAlloc(testing.arena_allocator);
+        try std.testing.expectEqualStrings(case.runs, runs);
+    }
+}
+
 test "cdp.target: waitForDebuggerOnStart defers popup navigate until runIfWaitingForDebugger" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -2192,7 +2244,9 @@ test "cdp.target: waitForDebuggerOnStart defers popup navigate until runIfWaitin
 
     try testing.expectEqual(@as(usize, 2), bc.targets.items.len);
     const popup_target = bc.targets.items[1];
-    try testing.expect(popup_target.pending_popup_nav != null);
+    try testing.expect(popup_target.mainFrame().?.page.held);
+    _ = try popup_target.session.processQueuedNavigation();
+    try testing.expect(popup_target.mainFrame().?._queued_navigation != null);
     const popup_sid = popup_target.session_id orelse unreachable;
     try std.testing.expectEqualStrings("about:blank", popup_target.mainFrame().?.url);
 
@@ -2208,7 +2262,7 @@ test "cdp.target: waitForDebuggerOnStart defers popup navigate until runIfWaitin
         .method = "Runtime.runIfWaitingForDebugger",
         .sessionId = popup_sid,
     });
-    try testing.expect(popup_target.pending_popup_nav == null);
+    try testing.expectEqual(false, popup_target.mainFrame().?.page.held);
     try testing.waitForPage(bc);
 
     {

@@ -211,6 +211,11 @@ fn addScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
     // runImmediately: also evaluate in the current document, in the requested world.
     if (params.runImmediately) {
         if (target.mainFrame()) |frame| {
+            // A held popup's next document is about to load, maybe with the same
+            // Window: once there is enough, as in Chrome.
+            if (frame.page.held and frame._queued_navigation != null) {
+                return sendScriptIdentifier(cmd, script_id);
+            }
             const js_context = if (world_name) |name| blk: {
                 const world = target.findIsolatedWorld(name) orelse break :blk null;
                 break :blk world.contextFor(frame);
@@ -232,6 +237,10 @@ fn addScriptToEvaluateOnNewDocument(cmd: *CDP.Command) !void {
         }
     }
 
+    return sendScriptIdentifier(cmd, script_id);
+}
+
+fn sendScriptIdentifier(cmd: *CDP.Command, script_id: u32) !void {
     var id_buf: [16]u8 = undefined;
     const id_str = std.mem.print(&id_buf, "{d}", .{script_id}) catch "1";
     return cmd.sendResult(.{
@@ -398,6 +407,10 @@ fn navigate(cmd: *CDP.Command) !void {
         return cmd.sendResult(.{ .frameId = &id.toFrameId(frame._frame_id) }, .{});
     }
 
+    // What a held popup was to load
+    if (frame.page.held) {
+        frame.cancelQueuedNavigation();
+    }
     if (canNavigateInPlace(target, frame)) {
         return frame.navigate(encoded_url, opts);
     }

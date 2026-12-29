@@ -592,27 +592,35 @@ pub fn openPopup(self: *Session, opener: *Frame, opts: OpenPopupOpts) !*Frame {
     // the tools count them: a popup that never opened mustn't be one
     errdefer _ = owner.popups.pop();
     page.popup_owner = owner.frame._frame_id;
-    var popup_event: Notification.PopupOpened = .{
-        .popup = popup,
-        .opener = opener,
-        .nav_url = opts.url,
-        .nav_opts = .{
-            .reason = .script,
-            .referer = opts.referer,
-            .referrer_policy = opts.referrer_policy,
-            .initiator_url = opts.initiator_url,
-            .initiator_origin = opts.initiator_origin,
-        },
+    const nav_opts: Frame.NavigateOpts = .{
+        .reason = .script,
+        .referer = opts.referer,
+        .referrer_policy = opts.referrer_policy,
+        .initiator_url = opts.initiator_url,
+        .initiator_origin = opts.initiator_origin,
     };
+    var popup_event: Notification.PopupOpened = .{ .popup = popup, .opener = opener };
     self.notification.dispatch(.popup_opened, &popup_event);
+    page.held = popup_event.hold;
 
-    if (!popup_event.defer_navigation) {
-        popup.navigate(opts.url, popup_event.nav_opts) catch |err| {
-            log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
-            return err;
-        };
+    // about:blank and a blob: load nothing: the opener writes to the first, and
+    // often revokes the second, right away
+    if (page.held and std.mem.startsWith(u8, opts.url, "http")) {
+        try popup.queueFirstNavigation(opts.url, nav_opts);
+        return popup;
     }
+    popup.navigate(opts.url, nav_opts) catch |err| {
+        log.debug(.frame, "popup navigate failure", .{ .url = opts.url, .err = err });
+        return err;
+    };
     return popup;
+}
+
+/// The client is done setting a held popup up: what it navigated to meanwhile
+/// starts at the next processQueuedNavigation.
+pub fn releasePopup(self: *Session, frame_id: u32) void {
+    const page = self.livePage(frame_id) orelse return;
+    page.held = false;
 }
 
 // The Page whose `popups` lists `page`'s windows
@@ -1087,7 +1095,7 @@ pub fn processQueuedNavigation(self: *Session) !bool {
             i = 0;
         }
 
-        if (page.queued_navigation.items.len != 0) {
+        if (page.queued_navigation.items.len != 0 and page.held == false) {
             // i was already incremented (and wrapped) to the "next" page
             self._nav_cursor = i;
             try self.processPageQueuedNavigation(page);
@@ -1112,6 +1120,9 @@ fn processPageQueuedNavigation(self: *Session, page: *Page) !void {
         // is different enough that have two distinct code blocks is, imo,
         // better. Yes, there will be duplication.
         navigations.clearRetainingCapacity();
+        if (page.script_opened and page.frame._load_state == .waiting) {
+            return processFirstNavigation(&page.frame);
+        }
         if (page.group.isShared()) {
             // Navigates in place, like an iframe: see PageGroup.isShared.
             return self.processFrameNavigation(&page.frame, page.frame._queued_navigation.?);
@@ -1180,6 +1191,27 @@ fn processPageQueuedNavigation(self: *Session, page: *Page) !void {
         }
         i += 1;
     }
+}
+
+// The first navigation of a popup that was held. It loads into the document
+// the popup opened with, as when it isn't held: what the opener put on its
+// Window (a load listener, a global) is still there.
+fn processFirstNavigation(frame: *Frame) void {
+    const qn = frame._queued_navigation.?;
+    frame._queued_navigation = null;
+    defer qn.release();
+    if (frame.window._closed) {
+        return;
+    }
+
+    const task_scope = frame.js.attribution.enter(qn.task);
+    defer task_scope.exit();
+
+    // A script's navigation, queued since, aborted this document's load
+    frame.document._load_aborted = false;
+    frame.navigate(qn.url, qn.opts) catch |err| {
+        log.debug(.frame, "popup navigate failure", .{ .url = qn.url, .err = err });
+    };
 }
 
 fn processFrameNavigation(self: *Session, frame: *Frame, qn: *QueuedNavigation) !void {
@@ -1320,7 +1352,7 @@ fn navigateRootInPlace(self: *Session, page: *Page, url_: [:0]const u8, opts_: F
     };
 }
 
-fn dupeNavigation(arena: std.mem.Allocator, url: [:0]const u8, opts: Frame.NavigateOpts) !struct { [:0]const u8, Frame.NavigateOpts } {
+pub fn dupeNavigation(arena: std.mem.Allocator, url: [:0]const u8, opts: Frame.NavigateOpts) !struct { [:0]const u8, Frame.NavigateOpts } {
     var owned = opts;
     if (opts.body) |v| owned.body = try arena.dupe(u8, v);
     if (opts.header) |v| owned.header = try arena.dupeSentinel(u8, v, 0);

@@ -110,6 +110,11 @@ popups: std.ArrayList(u32) = .empty,
 // window.close().
 script_opened: bool = false,
 
+// A popup whose CDP client asked to set it up before it loads anything
+// (waitForDebuggerOnStart). Its navigations, the first one and those of
+// scripts, stay queued until Session.releasePopup.
+held: bool = false,
+
 // For a popup, the root frame id of the Page whose `popups` lists it
 popup_owner: ?u32 = null,
 

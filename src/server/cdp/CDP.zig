@@ -1201,6 +1201,10 @@ pub const BrowserContext = struct {
                 target.session_id = for (self.attached_sessions.values()) |attached| {
                     if (attached.target == target) break attached.id;
                 } else null;
+                // No client is left to do it (Runtime.runIfWaitingForDebugger)
+                if (target.session_id == null) {
+                    if (target.frame_id) |frame_id| target.session.releasePopup(frame_id);
+                }
             }
         }
         if (kv.value.domains.contains(.network)) {

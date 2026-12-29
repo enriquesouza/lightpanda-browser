@@ -1321,6 +1321,29 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
     target.abortedDocumentIsComplete();
 }
 
+// Queues what a held popup (see Page.held) was opened with. Its origin is known
+// already, as in navigate: the opener gets the Window it would have.
+pub fn queueFirstNavigation(self: *Frame, url: [:0]const u8, opts: NavigateOpts) !void {
+    const session = self._session;
+    const arena = try session.getArena("queueFirstNavigation");
+    errdefer arena.release();
+
+    const owned_url, const owned_opts = try Session.dupeNavigation(arena.allocator(), url, opts);
+    const qn = try arena.create(QueuedNavigation);
+    qn.* = .{
+        .url = owned_url,
+        .opts = owned_opts,
+        .arena = arena,
+        .is_about_something = false,
+        // Any other navigation of the popup replaces it
+        .navigation_type = .iframe,
+        .task = self.js.attribution.current(),
+    };
+    self.origin = try URL.getOrigin(self.page_arena, url);
+    try session.scheduleNavigation(self);
+    self._queued_navigation = qn;
+}
+
 // The navigate event of a navigation started by the page: a script, a link or
 // a form. The browser's own (CDP) don't fire it, and the Navigation API's
 // methods fire theirs.
