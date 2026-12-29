@@ -1725,6 +1725,10 @@ const CheckVisibilityOpts = struct {
 pub fn checkVisibility(self: *Element, opts_: ?CheckVisibilityOpts, frame: *Frame) bool {
     const opts = opts_ orelse CheckVisibilityOpts{};
     const owner = self.ownerFrame(frame) orelse return false;
+    if (StyleManager.inMenuList(self)) {
+        // No box while the drop-down is closed, and it never opens here
+        return false;
+    }
     return !owner._style_manager.isHidden(self, .{
         .check_skipped = true,
         .check_opacity = opts.checkOpacity or opts.opacityProperty,
@@ -1848,7 +1852,7 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
             .height => layout.contentHeight(self, owner),
         } else null;
         if (natural) |size| {
-            return .{ .value = size + style_manager.boxEdges(self, axis).padding.px };
+            return .{ .value = size + style_manager.boxEdges(self, axis).paddingOf(0) };
         }
     }
     return .{ .value = 5.0 };
@@ -2103,14 +2107,14 @@ fn scrollExtent(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
 // The offset* values are whole pixels, rounded . Unlike clientHeight,
 // the root's offsetHeight is the document height.
 pub fn getOffsetHeight(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
+    if (!self.hasLayoutBox(frame)) {
         return 0.0;
     }
     return @round(self.boxAxis(frame, .height));
 }
 
 pub fn getOffsetWidth(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
+    if (!self.hasLayoutBox(frame)) {
         return 0.0;
     }
     return @round(self.boxAxis(frame, .width));
@@ -2135,8 +2139,12 @@ fn offsetOrigin(self: *Element, frame: *Frame) layout.Origin {
     if (isRootBody(parent)) {
         return origin;
     }
-    // Without borders, the padding edge is the border box's
-    return origin.minus(parent.documentOrigin(frame));
+    const from_border = origin.minus(parent.documentOrigin(frame));
+    const owner = parent.ownerFrame(frame) orelse return from_border;
+    return from_border.minus(.{
+        .x = owner._style_manager.borderStart(parent, .width),
+        .y = owner._style_manager.borderStart(parent, .height),
+    });
 }
 
 fn isRootBody(self: *const Element) bool {
@@ -2144,7 +2152,7 @@ fn isRootBody(self: *const Element) bool {
 }
 
 pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
-    if (!self.asNode().isConnected() or !self.isVisible(frame)) {
+    if (!self.asNode().isConnected() or !self.hasLayoutBox(frame)) {
         return null;
     }
 
@@ -2319,6 +2327,9 @@ pub const LineCursor = struct {
     // Whether the row's items start from its right edge, read with gap. x is
     // then from there.
     reversed: bool = false,
+    // Whether the last box asked for starts a line, null when nothing was
+    // before it on its line
+    starts_line: ?bool = null,
 
     pub const Mode = enum {
         // a flex row's item, a table cell: beside every sibling before it
@@ -2354,8 +2365,13 @@ pub const LineCursor = struct {
         if (!ordered) {
             if (style_manager.layout_memo.lineResume(parent)) |saved| {
                 if (saved.mode == mode and saved.reaches(node, frame)) {
-                    saved.frame = frame;
-                    return saved.offsetOf(node, owner);
+                    // A copy: a sibling's width can come from its height, whose
+                    // walk saves its own line there
+                    var cursor = saved.*;
+                    cursor.frame = frame;
+                    const x = cursor.offsetOf(node, owner);
+                    style_manager.layout_memo.setLineResume(parent, &cursor);
+                    return x;
                 }
             }
         }
@@ -2365,6 +2381,25 @@ pub const LineCursor = struct {
             style_manager.layout_memo.setLineResume(parent, &cursor);
         }
         return x;
+    }
+
+    /// Whether `el`, an atomic inline box, starts a line of parent's because
+    /// what's before it leaves it no room. Null when nothing is before it.
+    pub fn startsLine(parent: *Node, el: *Element, owner: *Frame) ?bool {
+        const style_manager = &owner._style_manager;
+        const node = el.asNode();
+        var cursor: LineCursor = blk: {
+            if (style_manager.layout_memo.lineResume(parent)) |saved| {
+                if (saved.mode == .line and saved.reaches(node, owner)) {
+                    break :blk saved.*;
+                }
+            }
+            break :blk .init(parent, .line, owner);
+        };
+        cursor.frame = owner;
+        _ = cursor.offsetOf(node, owner);
+        style_manager.layout_memo.setLineResume(parent, &cursor);
+        return cursor.starts_line;
     }
 
     // Whether `node` is among the next few siblings. Bounded, so a read
@@ -2412,17 +2447,7 @@ pub const LineCursor = struct {
         }
         if (self.before_checked == false) {
             self.before_checked = true;
-            if (style_manager.has_pseudo_content) {
-                if (self.text) |t| {
-                    if (style_manager.pseudoBoxSize(t.parent, .before)) |pb| {
-                        if (self.mode == .row) {
-                            self.addItem(pb.width);
-                        } else if (!pb.is_block) {
-                            self.x += pb.width;
-                        }
-                    }
-                }
-            }
+            self.addBefore(owner);
         }
         if (self.mode == .row) {
             if (self.text) |t| {
@@ -2516,6 +2541,7 @@ pub const LineCursor = struct {
             return self.placed(node, self.text.?.parent, space, owner);
         }
         const cur_x = self.x + if (self.text) |*t| t.widthBefore() else 0;
+        self.starts_line = if (cur_x > 0) false else null;
         if (cur_x > 0) {
             if (node.is(Element)) |el| {
                 if (style_manager.isAtomicInline(el)) {
@@ -2530,6 +2556,7 @@ pub const LineCursor = struct {
                     if (avail > 0) {
                         const node_w = layout.boxWidth(el, owner) + layout.inlineMargins(el, owner);
                         if (cur_x + node_w > avail + 1e-6) {
+                            self.starts_line = true;
                             return 0;
                         }
                     }
@@ -2579,6 +2606,9 @@ pub const LineCursor = struct {
         self.autos = 0;
         if (self.text) |*t| {
             _ = t.end();
+            if (t.parent == parent) {
+                self.addBefore(owner);
+            }
         }
         var list: std.ArrayList(OrderedItem) = .empty;
         collectOrderedRowItems(parent.asNode(), style_manager, self.frame, owner.local_arena, &list);
@@ -2616,6 +2646,26 @@ pub const LineCursor = struct {
         }
         self.addTextItem();
         return self.placed(target, parent, space, owner);
+    }
+
+    // The parent's ::before: it comes ahead of its children
+    fn addBefore(self: *LineCursor, owner: *Frame) void {
+        const style_manager = &owner._style_manager;
+        if (style_manager.has_pseudo_content == false) {
+            return;
+        }
+        const t = self.text orelse return;
+        if (self.mode == .row) {
+            if (layout.pseudoItem(t.parent, .before, owner)) |item| {
+                self.addItem(item.width);
+            }
+            return;
+        }
+        const box = style_manager.pseudoBoxSize(t.parent, .before, t.parent) orelse return;
+        switch (box.kind) {
+            .line, .left => self.x += box.width,
+            .block, .right => {},
+        }
     }
 
     // Where a row's item goes: a gap after the items before it, and past the
@@ -2867,16 +2917,19 @@ fn revealInScrollContainers(self: *Element, block: ScrollAlign, inline_align: Sc
         const client_h = container.clientAxis(frame, .height);
         const pad_x = style_manager.scrollPadding(container, .width, client_w);
         const pad_y = style_manager.scrollPadding(container, .height, client_h);
+        // The scrollport is inside the border
+        const port_x = box.x + style_manager.borderStart(container, .width);
+        const port_y = box.y + style_manager.borderStart(container, .height);
         const left = inline_align.delta(
             target.x - mar_x[0],
             self.boxAxis(frame, .width) + mar_x[0] + mar_x[1],
-            box.x + pad_x[0],
+            port_x + pad_x[0],
             @max(0, client_w - pad_x[0] - pad_x[1]),
         );
         const top = block.delta(
             target.y - mar_y[0],
             self.boxAxis(frame, .height) + mar_y[0] + mar_y[1],
-            box.y + pad_y[0],
+            port_y + pad_y[0],
             @max(0, client_h - pad_y[0] - pad_y[1]),
         );
         if (left != 0 or top != 0) {

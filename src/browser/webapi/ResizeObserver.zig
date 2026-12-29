@@ -94,8 +94,9 @@ const Boxes = struct {
         };
         const scale: f64 = frame.page.getViewport().scale;
         return .{
-            .x = layout.contentStart(target, .width, owner),
-            .y = layout.contentStart(target, .height, owner),
+            // From the padding edge
+            .x = layout.contentStart(target, .width, owner) - owner._style_manager.borderStart(target, .width),
+            .y = layout.contentStart(target, .height, owner) - owner._style_manager.borderStart(target, .height),
             .content = content,
             .border = .{
                 .width = target.boxAxis(frame, .width),

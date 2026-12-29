@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/20px monospace; }
+</style>
+
+<body><div id="host" style="width: 1000px"></div>
+
+<script>
+  const one = (selector) => document.querySelector('#host ' + selector);
+  const rect = (el) => el.getBoundingClientRect();
+  const round = (n) => Math.round(n * 10) / 10;
+  // Shows `html` alone at the top of the page and returns what `read` measures
+  const measure = (html, read) => {
+    const host = document.getElementById('host');
+    host.innerHTML = html;
+    const value = read();
+    host.innerHTML = '';
+    return value;
+  };
+</script>
+
+<script id="compressible">
+{
+  // What shrinks doesn't widen a 1fr track
+  testing.expectEqual('150 150', measure(
+    '<div style="display:grid;grid-template-columns:1fr 1fr;width:300px"><div id=a><img style=\'max-width:100%\' width=400 height=30 src="data:image/svg+xml,<svg xmlns=%27http://www.w3.org/2000/svg%27 width=%27400%27 height=%2730%27/>"></div><div id=b>x</div></div>',
+    () => round(rect(one('#a')).width)+' '+round(rect(one('#b')).width)));
+  testing.expectEqual('150 150', measure(
+    '<div style="display:grid;grid-template-columns:1fr 1fr;width:300px"><div id=a><select style="width:100%"><option>palavra palavra palavra palavra palavra palavra palavra palavra palavra </select></div><div id=b>x</div></div>',
+    () => round(rect(one('#a')).width)+' '+round(rect(one('#b')).width)));
+  testing.expectEqual('150 150', measure(
+    '<div style="display:grid;grid-template-columns:1fr 1fr;width:300px"><div id=a><input style="width:100%"></div><div id=b>x</div></div>',
+    () => round(rect(one('#a')).width)+' '+round(rect(one('#b')).width)));
+}
+</script>
+
+<script id="breaks">
+{
+  // A track is no narrower than its widest unbreakable piece
+  testing.expectEqual('150 150', measure(
+    '<div style="display:grid;grid-template-columns:1fr 1fr;width:300px"><div id=a><button style=\'width:70px\'>x</button><button style=\'width:70px\'>x</button><button style=\'width:70px\'>x</button><button style=\'width:70px\'>x</button></div><div id=b>x</div></div>',
+    () => round(rect(one('#a')).width)+' '+round(rect(one('#b')).width)));
+  testing.expectEqual(true, measure(
+    '<div style="display:grid;grid-template-columns:1fr 1fr;width:300px"><div id=a>mmmmmmmmmmmmmmmmmmmmmmmmm</div><div id=b>x</div></div>',
+    () => rect(one('#a')).width>200));
+  testing.expectEqual('150 150', measure(
+    '<div style="display:grid;grid-template-columns:1fr 1fr;width:300px"><div id=a><b>palavra</b> <b>palavra</b> <b>palavra</b> <b>palavra</b> <b>palavra</b> <b>palavra</b> </div><div id=b>x</div></div>',
+    () => round(rect(one('#a')).width)+' '+round(rect(one('#b')).width)));
+}
+</script>
+
+<script id="heightsAbove">
+{
+  // A height that follows its content does through one that comes from above
+  testing.expectEqual('40 80', measure(
+    '<div id=a style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"><div><div style="height:100%;display:flex;flex-direction:column"><div class=t style="flex:1">x</div><div>foot</div></div></div></div>',
+    () => {const a=one('#a');document.querySelectorAll('#host *').forEach(e=>{rect(e);e.offsetHeight});const h=rect(a).height;for(const s of ['y','z'])one('.t').append(document.createElement('br'),s);return h+' '+rect(a).height}));
+  testing.expectEqual('40 80', measure(
+    '<div id=a style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr))"><div><div style="height:100%;display:flex;flex-direction:column"><div class=t style="flex:1">x</div><div>foot</div></div></div></div>',
+    () => {const a=one('#a');document.querySelectorAll('#host *').forEach(e=>{rect(e);e.offsetHeight});const h=rect(a).height;for(const s of ['y','z']){const d=document.createElement('div');d.textContent=s;one('.t').append(d)}return h+' '+rect(a).height}));
+  testing.expectEqual('20 90', measure(
+    '<div id=a style="display:grid;grid-template-columns:1fr 1fr"><div style="display:flex"><div style="flex:1"><div class=t style="height:10px"></div></div></div><div style="height:20px"></div></div>',
+    () => {const a=one('#a');document.querySelectorAll('#host *').forEach(e=>{rect(e);e.offsetHeight});const h=rect(a).height;one('.t').style.height='90px';return h+' '+rect(a).height}));
+  testing.expectEqual('20 90', measure(
+    '<div id=a style="display:grid;grid-template-columns:1fr 1fr"><div id=b style="height:20px">x</div><div style="height:90px"></div></div>',
+    () => {const h=rect(one('#b')).height;one('#b').style.height='';return h+' '+rect(one('#b')).height}));
+  testing.expectEqual('20 90', measure(
+    '<style>.f{height:10px}.g{height:90px}</style><div id=a style="display:grid;grid-template-columns:1fr 1fr"><div><div style="height:100%"><div class="t f"></div></div></div><div style="height:20px"></div></div>',
+    () => {const a=one('#a');document.querySelectorAll('#host *').forEach(e=>{rect(e);e.offsetHeight});const h=rect(a).height;one('.t').className='t g';return h+' '+rect(a).height}));
+}
+</script>
+
+<script id="lineBreaks">
+{
+  // A box that doesn't fit its line is on the next one, across and down
+  testing.expectEqual('a 20 0', measure(
+    '<div style="width:150px;font:16px/20px monospace"><a id=a href=#>um link aqui</a> <button id=b style="width:80px;height:20px;padding:0;border:0;margin:0;vertical-align:top">botao</button></div>',
+    () => {const q=rect(one('#a'));return document.elementFromPoint(q.left+q.width/2,q.top+q.height/2).id+' '+round(rect(one('#b')).top)+' '+round(rect(one('#b')).left)}));
+  testing.expectEqual('120,0 0,20', measure(
+    '<div style="width:200px;font-size:0;line-height:0"><button style="width:60px;height:20px;padding:0;border:0;vertical-align:top">a</button><button style="width:60px;height:20px;padding:0;border:0;vertical-align:top">b</button><button id=b style="width:60px;height:20px;padding:0;border:0;vertical-align:top">c</button></div>',
+    () => {const f=()=>round(rect(one('#b')).left)+','+round(rect(one('#b')).top);const h=f();one('#b').style.width='100px';return h+' '+f()}));
+  testing.expectEqual('0 20', measure(
+    '<div style="width:200px;font:16px/20px monospace">texto <button style="width:90px;height:20px;padding:0;border:0;vertical-align:top">a</button><button id=b style="width:90px;height:20px;padding:0;border:0;vertical-align:top">b</button></div>',
+    () => round(rect(one('#b')).left)+' '+round(rect(one('#b')).top)));
+}
+</script>

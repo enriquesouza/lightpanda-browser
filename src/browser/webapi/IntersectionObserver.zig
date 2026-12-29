@@ -23,6 +23,7 @@ const js = @import("../js/js.zig");
 const Page = @import("../Page.zig");
 const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
+const layout = @import("../layout.zig");
 const Tokenizer = @import("../css/Tokenizer.zig");
 
 const Node = @import("Node.zig");
@@ -346,7 +347,15 @@ fn calculateIntersection(self: *const IntersectionObserver, target: *Element, fr
             if (!root.isVisible(frame)) {
                 return not_computed;
             }
-            const root_rect: Rect = root.boundingClientRectValuesForVisible(frame);
+            var root_rect: Rect = root.boundingClientRectValuesForVisible(frame);
+            const styles = &owner._style_manager;
+            if (styles.isScrollContainer(root)) {
+                // What it shows is inside its border
+                root_rect.x += styles.borderStart(root, .width);
+                root_rect.y += styles.borderStart(root, .height);
+                root_rect.width = @max(0, root_rect.width - styles.boxEdges(root, .width).border);
+                root_rect.height = @max(0, root_rect.height - styles.boxEdges(root, .height).border);
+            }
             break :blk self.applyRootMargin(root_rect);
         }
 
@@ -363,7 +372,11 @@ fn calculateIntersection(self: *const IntersectionObserver, target: *Element, fr
                 visible = null;
             }
             const origin = iframe.clientOrigin(parent);
-            const step: Point = .{ .x = origin.x, .y = origin.y };
+            // Its document starts inside its border and padding
+            const step: Point = .{
+                .x = origin.x + layout.contentStart(iframe, .width, parent),
+                .y = origin.y + layout.contentStart(iframe, .height, parent),
+            };
             if (visible) |rect| {
                 visible = moved(rect, .{ .x = -step.x, .y = -step.y });
             }

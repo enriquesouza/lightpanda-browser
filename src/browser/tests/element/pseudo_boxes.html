@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/20px monospace; }
+</style>
+
+<body><div id="host" style="width: 1000px"></div>
+
+<script>
+  const one = (selector) => document.querySelector('#host ' + selector);
+  const rect = (el) => el.getBoundingClientRect();
+  const round = (n) => Math.round(n * 10) / 10;
+  // Shows `html` alone at the top of the page and returns what `read` measures
+  const measure = (html, read) => {
+    const host = document.getElementById('host');
+    host.innerHTML = html;
+    const value = read();
+    host.innerHTML = '';
+    return value;
+  };
+</script>
+
+<script id="contents">
+{
+  // What a ::before or ::after adds to its box's height
+  testing.expectEqual(20, measure(
+    '<style>.c:before,.c:after{content:" ";display:table}.c:after{clear:both}</style><div id=a class=c><div style="height:20px"></div></div>',
+    () => round(rect(one('#a')).height)));
+  testing.expectEqual(20, measure(
+    '<style>.c:after{content:"\\20";display:block}</style><div id=a class=c><div style="height:20px"></div></div>',
+    () => round(rect(one('#a')).height)));
+  testing.expectEqual(20, measure(
+    '<style>.c:before{content:"x";float:left;height:50px}</style><div id=a class=c>oi</div>',
+    () => round(rect(one('#a')).height)));
+  testing.expectEqual(100, measure(
+    '<style>.c{width:200px}.c:before{content:"";display:block;padding-top:50%}</style><div id=a class=c></div>',
+    () => round(rect(one('#a')).height)));
+  testing.expectEqual('70,30,50', measure(
+    '<style>.c:before{content:"";display:block;height:30px}</style><div id=a class=c><div id=b>x</div><div id=d>y</div></div>',
+    () => [round(rect(one('#a')).height),round(rect(one('#b')).top),round(rect(one('#d')).top)].join()));
+  testing.expectEqual('20 0', measure(
+    '<style>.c:before{content:"";width:50px;height:50px}</style><div id=a class=c><b id=b>x</b></div>',
+    () => round(rect(one('#a')).height)+' '+round(rect(one('#b')).left)));
+}
+</script>
+
+<script id="margins">
+{
+  // It keeps the margins next to it in, unless it's empty
+  testing.expectEqual('30 10', measure(
+    '<style>.c:before,.c:after{content:" ";display:table}</style><div id=a class=c><div id=b style="margin:10px 0;height:10px"></div></div>',
+    () => round(rect(one('#a')).height)+' '+round(rect(one('#b')).top)));
+  testing.expectEqual('10 10', measure(
+    '<style>.c:after{content:"";display:block;clear:both}</style><div id=a class=c><div id=b style="margin:10px 0;height:10px"></div></div>',
+    () => round(rect(one('#a')).height)+' '+round(rect(one('#b')).top)));
+  testing.expectEqual('32 11', measure(
+    '<div id=a style="border:1px solid"><div id=b style="margin:10px 0;height:10px"></div></div>',
+    () => round(rect(one('#a')).height)+' '+round(rect(one('#b')).top)));
+}
+</script>
+
+<script id="line">
+{
+  // It takes room on its parent's first line
+  testing.expectEqual(50, measure(
+    '<style>.c:before{content:"";display:inline-block;width:50px;height:50px}</style><div id=a class=c><b id=b>x</b></div>',
+    () => round(rect(one('#b')).left)));
+  testing.expectEqual(30, measure(
+    '<style>.c:before{content:"";float:left;width:30px;height:10px}</style><div class=c><b id=b>x</b></div>',
+    () => round(rect(one('#b')).left)));
+  testing.expectEqual(true, measure(
+    '<style>.c:before{content:attr(data-x)}</style><div class=c data-x="abc"><b id=b>x</b></div>',
+    () => rect(one('#b')).left>20));
+}
+</script>
+
+<script id="flexItems">
+{
+  // In a flex container it's an item, even with nothing in it
+  testing.expectEqual(320, measure(
+    '<style>.c{display:flex;justify-content:space-between;width:400px}.c:before{content:"";width:80px}</style><div class=c><i style="width:80px">a</i><i id=b style="width:80px">b</i></div>',
+    () => round(rect(one('#b')).left)));
+  testing.expectEqual(240, measure(
+    '<style>.c{display:flex;justify-content:space-between;width:400px}.c:before,.c:after{content:" ";display:table}</style><div class=c><i style="width:80px">a</i><i id=b style="width:80px">b</i></div>',
+    () => round(rect(one('#b')).left)));
+  testing.expectEqual('100 300', measure(
+    '<style>.c{display:flex;width:400px}.c:before{content:"";width:100px}</style><div class=c><i id=b style="flex:1">b</i></div>',
+    () => round(rect(one('#b')).left)+' '+round(rect(one('#b')).width)));
+  testing.expectEqual(160, measure(
+    '<style>.c{display:flex;align-items:center;width:400px;gap:10px}.c:before,.c:after{content:"";flex:1;border-bottom:1px solid}</style><div class=c><i id=b style="width:80px">ou</i></div>',
+    () => round(rect(one('#b')).left)));
+  testing.expectEqual('0,20 100,20', measure(
+    '<style>.c{display:flex;flex-wrap:wrap;width:200px}.c:before{content:"";width:120px;height:20px}</style><div id=a class=c><i id=b style="width:100px;height:20px"></i><i id=d style="width:90px;height:20px"></i></div>',
+    () => ['#b','#d'].map(s=>round(rect(one(s)).left)+','+round(rect(one(s)).top)).join(' ')));
+  testing.expectEqual(30, measure(
+    '<style>.c{display:flex;flex-wrap:wrap;width:200px}.c:after{content:"";width:100%;height:10px}</style><div id=a class=c><i id=b style="width:100px;height:20px"></i></div>',
+    () => round(rect(one('#a')).height)));
+  testing.expectEqual('150 50', measure(
+    '<style>.c{display:flex;flex-direction:column;height:200px}.c:before{content:"";height:50px}</style><div id=a class=c><i id=b style="flex:1"></i></div>',
+    () => round(rect(one('#b')).height)+' '+round(rect(one('#b')).top)));
+}
+</script>
+
+<script id="changes">
+{
+  // A class, an attribute or a new rule can make one appear
+  testing.expectEqual('20 50', measure(
+    '<style>.on:before{content:"";display:block;height:30px}</style><div id=p><div id=a>oi</div></div>',
+    () => {const h=rect(one('#p')).height;one('#a').className='on';return h+' '+rect(one('#p')).height}));
+  testing.expectEqual('20 50', measure(
+    '<style>.on .k:before{content:"";display:block;height:30px}</style><div id=p><div id=a class=k>oi</div></div>',
+    () => {const h=rect(one('#p')).height;one('#p').className='on';return h+' '+rect(one('#p')).height}));
+  testing.expectEqual('20 50', measure(
+    '<style id=s>b{color:red}</style><div id=p><div id=a class=k>oi</div></div>',
+    () => {const h=rect(one('#p')).height;one('#s').sheet.insertRule('.k:before{content:"";display:block;height:30px}',0);return h+' '+rect(one('#p')).height}));
+  testing.expectEqual('20 50', measure(
+    '<style>[data-o=x]:before{content:"";display:block;height:30px}</style><div id=p><div id=a>oi</div></div>',
+    () => {const h=rect(one('#p')).height;one('#a').dataset.o='x';return h+' '+rect(one('#p')).height}));
+}
+</script>

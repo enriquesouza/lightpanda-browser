@@ -25,6 +25,7 @@ const js = @import("../js/js.zig");
 const URL = @import("../URL.zig");
 const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
+const layout = @import("../layout.zig");
 
 const Console = @import("Console.zig");
 const History = @import("History.zig");
@@ -1074,7 +1075,7 @@ pub fn getInnerHeight(self: *const Window) u32 {
     return iframeViewport(frame, .height) orelse frame.page.getViewport().height;
 }
 
-// The viewport of a window inside an iframe is the iframe's box.
+// The viewport of a window inside an iframe is the iframe's content box.
 fn iframeViewport(frame: *const Frame, comptime axis: Element.Axis) ?u32 {
     const iframe = frame.iframe orelse return null;
     const parent = frame.parent orelse return null;
@@ -1083,7 +1084,11 @@ fn iframeViewport(frame: *const Frame, comptime axis: Element.Axis) ?u32 {
         return 0;
     }
     // lossyCast saturates: a `width=1e10` or `inf` attribute is out of u32 range
-    return std.math.lossyCast(u32, el.boxAxis(parent, axis));
+    const owner = el.ownerFrame(parent) orelse return std.math.lossyCast(u32, el.boxAxis(parent, axis));
+    return std.math.lossyCast(u32, switch (axis) {
+        .width => layout.innerWidth(el, owner),
+        .height => layout.innerHeight(el, owner),
+    });
 }
 
 fn getDevicePixelRatio(self: *const Window) f32 {

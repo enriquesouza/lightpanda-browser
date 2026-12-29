@@ -28,6 +28,7 @@ const units = @import("css/units.zig");
 const Cascade = @import("css/Cascade.zig");
 const CssParser = @import("css/Parser.zig");
 const Tokenizer = @import("css/Tokenizer.zig");
+const escape = @import("css/escape.zig");
 const MediaQuery = @import("css/MediaQuery.zig");
 const ContainerQuery = @import("css/ContainerQuery.zig");
 const supports = @import("css/supports.zig");
@@ -914,15 +915,23 @@ fn addSelectorRules(
         lazy.animation = .{};
     }
 
+    // A ::before or ::after has no memo of its own: layout reads its box with
+    // its element's
+    const sizes_pseudo = hasBeforeAfterPseudo(selector_text) and
+        (declared.declares(.content) or unresolved != null or BoxReach.of(props).widest(.of(important)) == .layout);
+    if (sizes_pseudo) {
+        try self.trackPseudoRule(selector_text);
+    }
+
     const relevant = props.isRelevant() or important.isRelevant() or unresolved != null;
     if (relevant == false and lazy.isEmpty()) {
-        return false;
+        return sizes_pseudo;
     }
 
     const arena = self.arena.allocator();
     // A custom property no var() has read changes no memo. During a rebuild
     // that's all of them, and the memos are reset anyway.
-    var changed = false;
+    var changed = sizes_pseudo;
     for (lazy.declared) |declaration| {
         const reach = self.varReach(declaration.id);
         if (reach.count() != 0) {
@@ -963,6 +972,41 @@ fn addSelectorRules(
         changed = changed or self.next_doc_order != before;
     }
     return changed;
+}
+
+// What a change to an element's classes, attributes or siblings reaches
+// through a rule sizing a ::before or ::after: its element's layout.
+fn trackPseudoRule(self: *StyleManager, selector_text: []const u8) Allocator.Error!void {
+    const effect: RuleEffect = .{ .boxes = .layout, .groups = .empty, .values = false };
+    const arena = self.arena.allocator();
+    if (classOfPseudoRule(selector_text)) |class| {
+        // Icon fonts have hundreds of these: not worth a parse each
+        const gop = try self.class_reach.getOrPut(arena, class);
+        return self.noteClassUse(gop.value_ptr, gop.found_existing == false, .subtree, null, effect, false);
+    }
+    const selectors = SelectorParser.parseList(arena, selector_text) catch return;
+    for (selectors) |selector| {
+        const deep = siblingsReachDescendants(selector);
+        try self.collectAttributeNames(selector, false, deep, true);
+        self.siblings.addNext(nextReach(selector), deep);
+        try self.collectClassReach(selector, .subtree, true, unwrapWhere(selector).rightmost(), effect);
+    }
+}
+
+// The class of a `.name::before` or `.name:after` selector, null for any other
+fn classOfPseudoRule(selector_text: []const u8) ?[]const u8 {
+    const text = std.mem.trim(u8, selector_text, &std.ascii.whitespace);
+    if (text.len < 2 or text[0] != '.') {
+        return null;
+    }
+    const end = for (text[1..], 1..) |c, i| {
+        if (std.ascii.isAlphanumeric(c) == false and c != '-' and c != '_') break i;
+    } else return null;
+    if (end == 1) {
+        return null;
+    }
+    const pseudo = Element.PseudoElement.parse(text[end..]);
+    return if (pseudo == .before or pseudo == .after) text[1..end] else null;
 }
 
 // One priority per selector, shared by every group it lands in: doc_order
@@ -3416,7 +3460,7 @@ fn customDeclared(text: ?[]const u8, name: []const u8) Slot {
     var it = CssParser.parseDeclarationsList(text orelse "");
     while (it.next()) |declaration| {
         if (std.mem.eql(u8, declaration.name, name)) {
-            slot.apply(declaration.value, declaration.important);
+            _ = slot.apply(declaration.value, declaration.important);
         }
     }
     return slot;
@@ -3748,10 +3792,10 @@ fn answerKept(self: *StyleManager, container: *Element, query: *const ContainerQ
         return false;
     }
     const entry = self.layout_memo.map.getPtr(container) orelse return false;
-    if (query.axes.width and (entry.get(.box_width) == null or self.boxEdges(container, .width).padding.fraction != 0)) {
+    if (query.axes.width and (entry.get(.box_width) == null or self.boxEdges(container, .width).relative())) {
         return false;
     }
-    if (query.axes.height and (entry.get(.box_height) == null or self.boxEdges(container, .height).padding.fraction != 0)) {
+    if (query.axes.height and (entry.get(.box_height) == null or self.boxEdges(container, .height).relative())) {
         return false;
     }
     return true;
@@ -5064,8 +5108,8 @@ pub fn declaredSize(self: *StyleManager, el: *Element, comptime axis: Element.Ax
         }
         // Border-box sizes, a content-box ratio. A percentage padding isn't
         // read: the width would follow the containing block's.
-        const vertical = self.boxEdges(el, .height).padding.px;
-        const horizontal = self.boxEdges(el, .width).padding.px;
+        const vertical = self.boxEdges(el, .height).paddingOf(0);
+        const horizontal = self.boxEdges(el, .width).paddingOf(0);
         return ratio.widthOf(@max(0, height - vertical)) + horizontal;
     }
     return null;
@@ -5347,9 +5391,21 @@ fn inlineSum(self: *StyleManager, el: *Element, left: Length, right: Length, lef
 /// two boxes a declared size is. A percentage is of the containing block's
 /// width, on both axes.
 pub const BoxEdges = struct {
-    padding: Percent = .{ .fraction = 0 },
+    // Start and end
+    padding: [2]Percent = @splat(.{ .fraction = 0 }),
     border: f64 = 0,
     border_box: bool = false,
+
+    // Whether the padding follows the containing block's width
+    pub fn relative(self: *const BoxEdges) bool {
+        return self.padding[0].fraction != 0 or self.padding[1].fraction != 0;
+    }
+
+    // The two paddings together, `base` being what a percentage is of. A
+    // negative one is invalid, a calc() below 0 is 0.
+    pub fn paddingOf(self: *const BoxEdges, base: f64) f64 {
+        return @max(0, self.padding[0].of(base)) + @max(0, self.padding[1].of(base));
+    }
 };
 
 pub fn boxEdges(self: *StyleManager, el: *Element, comptime axis: Element.Axis) BoxEdges {
@@ -5380,28 +5436,17 @@ pub fn boxEdges(self: *StyleManager, el: *Element, comptime axis: Element.Axis) 
         .border = border,
         .border_box = if (geometry.box_sizing == .inherit) self.borderBox(el) else geometry.box_sizing == .border_box,
     };
-    const ids: [2]properties.Id = switch (axis) {
-        .width => .{ .@"padding-left", .@"padding-right" },
-        .height => .{ .@"padding-top", .@"padding-bottom" },
+    const sides: [2]Side = switch (axis) {
+        .width => .{ .left, .right },
+        .height => .{ .top, .bottom },
     };
-    for ([_]Length{ start, end }, ids) |length, id| {
-        if (length.percentage()) |percent| {
-            // A negative padding is invalid, a calc() below 0 is 0: the
-            // sum is clamped where the percentage resolves
-            edges.padding.fraction += percent.fraction;
-            edges.padding.px += percent.px;
-        } else if (length.unit == .expr) {
-            if (self.evalMathLinear(el, id)) |p| {
-                if (p.fraction != 0) {
-                    edges.padding.fraction += p.fraction;
-                    edges.padding.px += p.px;
-                } else {
-                    edges.padding.px += @max(0, p.px);
-                }
-            }
-        } else {
-            edges.padding.px += @max(0, length.resolve(self, el) orelse 0);
-        }
+    inline for (.{ start, end }, 0..) |length, i| {
+        edges.padding[i] = if (length.percentage()) |percent|
+            percent
+        else if (length.unit == .expr)
+            self.sideExpression(el, "padding", comptime sides[i]) orelse .{ .fraction = 0 }
+        else
+            .{ .fraction = 0, .px = length.resolve(self, el) orelse 0 };
     }
     return edges;
 }
@@ -5447,16 +5492,28 @@ pub fn borderStart(self: *StyleManager, el: *Element, comptime axis: Element.Axi
     });
 }
 
-/// Measured outer box (margin-box width and height) of an in-flow `::before`
-/// or `::after` pseudo-element on `el`, or null when none is generated or it
-/// contributes 0x0.
+/// The outer box (margins included) of an in-flow `::before` or `::after`.
+/// One with nothing in it still is one: a flex row counts it as an item.
 pub const PseudoBox = struct {
+    kind: Kind,
     width: f64,
     height: f64,
-    is_block: bool,
+    // As a flex row's item: its width before the row grows it, no less than
+    // its content, and what its share of the free space goes on top of
+    base: f64,
+    grow_base: f64,
+    grows: bool,
+    // Whether the margins of the box next to it stay inside el
+    holds_margins: bool,
+
+    // left, right: a float
+    pub const Kind = enum { block, line, left, right };
 };
 
-pub fn pseudoBoxSize(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement) ?PseudoBox {
+/// el's `pseudo` (`::before` or `::after`), null when none is generated or it's
+/// out of the flow. `container`: the box whose inner width its percentages are
+/// of, null while that's being found.
+pub fn pseudoBoxSize(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, container: ?*Element) ?PseudoBox {
     if (self.has_pseudo_content == false) {
         return null;
     }
@@ -5464,126 +5521,236 @@ pub fn pseudoBoxSize(self: *StyleManager, el: *Element, pseudo: Element.PseudoEl
     self.rebuildIfDirty() catch return null;
     const arena = self.frame.local_arena;
     const raw_content = self.cascadedPseudoValue(arena, el, pseudo, .content) orelse return null;
-    const trimmed = std.mem.trim(u8, raw_content, &std.ascii.whitespace);
-    if (trimmed.len == 0 or
-        std.ascii.eqlIgnoreCase(trimmed, "none") or
-        std.ascii.eqlIgnoreCase(trimmed, "normal") or
-        std.ascii.eqlIgnoreCase(trimmed, "initial") or
-        std.ascii.eqlIgnoreCase(trimmed, "unset") or
-        std.ascii.eqlIgnoreCase(trimmed, "revert"))
-    {
-        return null;
+    var text = self.generatedText(arena, el, raw_content) orelse return null;
+
+    var box: Box = .inline_level;
+    if (self.cascadedPseudoValue(arena, el, pseudo, .display)) |raw| {
+        if (DisplayKeyword.parse(raw)) |keyword| {
+            if (keyword == .none) return null;
+            box = keyword.box() orelse .inline_level;
+        }
     }
-    var is_block = false;
-    if (self.cascadedPseudoValue(arena, el, pseudo, .display)) |raw_disp| {
-        if (DisplayKeyword.parse(raw_disp)) |kw| {
-            if (kw == .none) return null;
-            if (kw.box()) |b| {
-                is_block = b == .block_level or b == .table;
+    if (self.cascadedPseudoValue(arena, el, pseudo, .position)) |raw| {
+        if (Position.parse(raw)) |position_| {
+            if (position_.outOfFlow()) return null;
+        }
+    }
+    // A flex or grid container's items are blocks, and don't float
+    const item = switch (self.visibilityProps(self.boxElement(el) orelse el).display) {
+        .flex, .grid => true,
+        .none, .other => false,
+    };
+    const kind: PseudoBox.Kind = blk: {
+        if (item) break :blk .block;
+        if (self.cascadedPseudoValue(arena, el, pseudo, .float)) |raw| {
+            switch (Float.parse(raw) orelse .none) {
+                .none => {},
+                .left => break :blk .left,
+                .right => break :blk .right,
             }
         }
+        break :blk switch (box) {
+            .inline_level, .atomic_inline, .contents => .line,
+            else => .block,
+        };
+    };
+
+    const lengths: PseudoLengths = .{
+        .style_manager = self,
+        .arena = arena,
+        .el = el,
+        .pseudo = pseudo,
+        .font_size = self.cascadedPseudoFontSize(arena, el, pseudo),
+        .root_font_size = if (self.frame.document.getDocumentElement()) |root| self.cascadedFontSize(arena, root) else DEFAULT_FONT_SIZE,
+        .container = container,
+    };
+    const margins = (lengths.width(.@"margin-left") orelse 0) + (lengths.width(.@"margin-right") orelse 0);
+    const h_edges = @max(0, lengths.width(.@"padding-left") orelse 0) + @max(0, lengths.width(.@"padding-right") orelse 0) +
+        lengths.border(.@"border-left-width", .@"border-left-style") + lengths.border(.@"border-right-width", .@"border-right-style");
+
+    const white_space = self.whiteSpace(el);
+    if (white_space.collapse and isAllWhitespace(text)) {
+        text = "";
     }
-    if (self.cascadedPseudoValue(arena, el, pseudo, .position)) |raw_pos| {
-        if (Position.parse(raw_pos)) |pos| {
-            if (pos.outOfFlow()) return null;
+    var text_width: f64 = 0;
+    var text_height: f64 = 0;
+    if (text.len > 0) {
+        var wrap: text_measure.LineWrap = .{
+            .line_width = std.math.inf(f64),
+            .font_size = lengths.font_size,
+            .white_space = white_space,
+            .line_height = self.lineHeight(el) orelse 0,
+        };
+        wrap.add(text);
+        text_width = wrap.lines().width;
+        text_height = @max(wrap.wrappedHeight(), self.textLineHeight(el));
+    }
+
+    if (kind == .line and box != .atomic_inline) {
+        // An inline box: no width or height of its own, and its line is as
+        // tall as text whatever its padding
+        const width = @max(0, text_width + h_edges + margins);
+        const height = if (h_edges != 0 or margins != 0) @max(text_height, self.textLineHeight(el)) else text_height;
+        return .{ .kind = .line, .width = width, .height = height, .base = width, .grow_base = width, .grows = false, .holds_margins = height > 0 };
+    }
+
+    const border_box = if (self.cascadedPseudoValue(arena, el, pseudo, .@"box-sizing")) |raw| blk: {
+        const keyword = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        break :blk std.ascii.eqlIgnoreCase(keyword, "border-box") or (std.ascii.eqlIgnoreCase(keyword, "inherit") and self.borderBox(el));
+    } else false;
+    // Padding is of the container's width on both axes
+    const v_edges = @max(0, lengths.width(.@"padding-top") orelse 0) + @max(0, lengths.width(.@"padding-bottom") orelse 0) +
+        lengths.border(.@"border-top-width", .@"border-top-style") + lengths.border(.@"border-bottom-width", .@"border-bottom-style");
+    const outer = struct {
+        fn of(size: f64, edges: f64, whole: bool) f64 {
+            return if (whole) @max(size, edges) else @max(0, size) + edges;
+        }
+    }.of;
+
+    const min_width = if (lengths.width(.@"min-width")) |px| outer(px, h_edges, border_box) else 0;
+    const content_width = text_width + h_edges;
+    const own_width = if (lengths.width(.width)) |px| outer(px, h_edges, border_box) else content_width;
+    const box_width = @max(min_width, own_width);
+    const min_height = if (lengths.height(.@"min-height")) |px| outer(px, v_edges, border_box) else 0;
+    const box_height = @max(min_height, if (lengths.height(.height)) |px| outer(px, v_edges, border_box) else text_height + v_edges);
+
+    var base = box_width;
+    var grow_base = box_width;
+    var grows = false;
+    if (item) {
+        if (lengths.width(.@"flex-basis")) |px| {
+            grow_base = outer(px, h_edges, border_box);
+            base = @max(min_width, grow_base, @min(content_width, own_width));
+        }
+        if (self.cascadedPseudoValue(arena, el, pseudo, .@"flex-grow")) |raw| {
+            grows = (std.fmt.parseFloat(f64, std.mem.trim(u8, raw, &std.ascii.whitespace)) catch 0) > 0;
         }
     }
-    const font_size = self.cascadedPseudoFontSize(arena, el, pseudo);
-    const root_font_size = if (self.frame.document.getDocumentElement()) |root|
-        self.cascadedFontSize(arena, root)
-    else
-        DEFAULT_FONT_SIZE;
-    const border_box = if (self.cascadedPseudoValue(arena, el, pseudo, .@"box-sizing")) |bs|
-        std.ascii.eqlIgnoreCase(std.mem.trim(u8, bs, &std.ascii.whitespace), "border-box")
-    else
-        self.borderBox(el);
-
-    const w_decl = self.resolvePseudoLength(arena, el, pseudo, .width, font_size, root_font_size);
-    const min_w = self.resolvePseudoLength(arena, el, pseudo, .@"min-width", font_size, root_font_size) orelse 0;
-    const h_decl = self.resolvePseudoLength(arena, el, pseudo, .height, font_size, root_font_size);
-    const min_h = self.resolvePseudoLength(arena, el, pseudo, .@"min-height", font_size, root_font_size) orelse 0;
-
-    const pad_l = self.resolvePseudoLength(arena, el, pseudo, .@"padding-left", font_size, root_font_size) orelse 0;
-    const pad_r = self.resolvePseudoLength(arena, el, pseudo, .@"padding-right", font_size, root_font_size) orelse 0;
-    const pad_t = self.resolvePseudoLength(arena, el, pseudo, .@"padding-top", font_size, root_font_size) orelse 0;
-    const pad_b = self.resolvePseudoLength(arena, el, pseudo, .@"padding-bottom", font_size, root_font_size) orelse 0;
-
-    const b_l = self.resolvePseudoBorderWidth(arena, el, pseudo, .@"border-left-width", .@"border-left-style", font_size, root_font_size);
-    const b_r = self.resolvePseudoBorderWidth(arena, el, pseudo, .@"border-right-width", .@"border-right-style", font_size, root_font_size);
-    const b_t = self.resolvePseudoBorderWidth(arena, el, pseudo, .@"border-top-width", .@"border-top-style", font_size, root_font_size);
-    const b_b = self.resolvePseudoBorderWidth(arena, el, pseudo, .@"border-bottom-width", .@"border-bottom-style", font_size, root_font_size);
-
-    const mar_l = self.resolvePseudoLength(arena, el, pseudo, .@"margin-left", font_size, root_font_size) orelse 0;
-    const mar_r = self.resolvePseudoLength(arena, el, pseudo, .@"margin-right", font_size, root_font_size) orelse 0;
-    const mar_t = self.resolvePseudoLength(arena, el, pseudo, .@"margin-top", font_size, root_font_size) orelse 0;
-    const mar_b = self.resolvePseudoLength(arena, el, pseudo, .@"margin-bottom", font_size, root_font_size) orelse 0;
-
-    const h_edges = @max(0, pad_l) + @max(0, pad_r) + b_l + b_r;
-    const v_edges = @max(0, pad_t) + @max(0, pad_b) + b_t + b_b;
-
-    var text_w: f64 = 0;
-    var text_h: f64 = 0;
-    if (trimmed.len >= 2 and (trimmed[0] == '"' or trimmed[0] == '\'') and trimmed[trimmed.len - 1] == trimmed[0]) {
-        const inner = trimmed[1 .. trimmed.len - 1];
-        if (inner.len > 0) {
-            var wrap: text_measure.LineWrap = .{
-                .line_width = std.math.inf(f64),
-                .font_size = font_size,
-                .white_space = self.whiteSpace(el),
-                .line_height = self.lineHeight(el) orelse 0,
-            };
-            wrap.add(inner);
-            text_w = wrap.lines().width;
-            text_h = @max(wrap.wrappedHeight(), self.textLineHeight(el));
-        }
-    }
-
-    const box_w = if (w_decl) |w|
-        (if (border_box) @max(w, h_edges) else w + h_edges)
-    else
-        @max(min_w, text_w + h_edges);
-    const box_h = if (h_decl) |h|
-        (if (border_box) @max(h, v_edges) else h + v_edges)
-    else
-        @max(min_h, text_h + v_edges);
-
-    const total_w = @max(0, box_w + mar_l + mar_r);
-    const total_h = @max(0, box_h + mar_t + mar_b);
-    if (total_w == 0 and total_h == 0) {
-        return null;
-    }
-    return .{ .width = total_w, .height = total_h, .is_block = is_block };
-}
-
-fn resolvePseudoLength(self: *StyleManager, arena: Allocator, el: *Element, pseudo: Element.PseudoElement, id: properties.Id, font_size: f64, root_font_size: f64) ?f64 {
-    const raw = self.cascadedPseudoValue(arena, el, pseudo, id) orelse return null;
-    const parsed = units.parse(std.mem.trim(u8, raw, &std.ascii.whitespace)) catch return null;
-    return switch (parsed.unit) {
-        .px => parsed.value,
-        .none => if (parsed.value == 0) 0 else null,
-        .em => parsed.value * font_size,
-        .ex => parsed.value * font_size * 0.5,
-        .ch => parsed.value * font_size * units.ch_factor,
-        .rem => parsed.value * root_font_size,
-        .rex => parsed.value * root_font_size * 0.5,
-        .rch => parsed.value * root_font_size * units.ch_factor,
-        .vw => parsed.value * self.viewportUnit(.width),
-        .vh => parsed.value * self.viewportUnit(.height),
-        else => if (units.absoluteLengthFactor(parsed.unit)) |f| parsed.value * f else null,
+    const v_margins = (lengths.width(.@"margin-top") orelse 0) + (lengths.width(.@"margin-bottom") orelse 0);
+    return .{
+        .kind = kind,
+        .width = @max(0, box_width + margins),
+        .height = @max(0, box_height + v_margins),
+        .base = @max(0, base + margins),
+        .grow_base = grow_base + margins,
+        .grows = grows,
+        .holds_margins = box_height > 0 or box != .block_level,
     };
 }
 
-fn resolvePseudoBorderWidth(self: *StyleManager, arena: Allocator, el: *Element, pseudo: Element.PseudoElement, width_id: properties.Id, style_id: properties.Id, font_size: f64, root_font_size: f64) f64 {
-    const raw_style = self.cascadedPseudoValue(arena, el, pseudo, style_id) orelse return 0;
-    const styled = Border.Declared.parseBorderStyle(raw_style) orelse return 0;
-    if (!styled) return 0;
-    const raw_width = self.cascadedPseudoValue(arena, el, pseudo, width_id) orelse return 3;
-    const trimmed = std.mem.trim(u8, raw_width, &std.ascii.whitespace);
-    if (std.ascii.eqlIgnoreCase(trimmed, "thin")) return 1;
-    if (std.ascii.eqlIgnoreCase(trimmed, "medium")) return 3;
-    if (std.ascii.eqlIgnoreCase(trimmed, "thick")) return 5;
-    return @max(0, self.resolvePseudoLength(arena, el, pseudo, width_id, font_size, root_font_size) orelse 3);
+// The text a ::before or ::after shows: its `content`'s strings and attributes,
+// one after the other. An image, a counter or a quote is left out: its size
+// isn't known. Null when `content` generates no box.
+fn generatedText(self: *StyleManager, arena: Allocator, el: *Element, content: []const u8) ?[]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var tokenizer: Tokenizer = .{ .input = content };
+    var generates = false;
+    while (tokenizer.next()) |token| {
+        switch (token) {
+            .white_space, .comment => continue,
+            .string => |raw| escape.writeUnescaped(raw, &out.writer) catch return null,
+            .ident => |name| if (generates == false) {
+                for ([_][]const u8{ "none", "normal", "initial", "inherit", "unset", "revert", "revert-layer" }) |keyword| {
+                    if (std.ascii.eqlIgnoreCase(name, keyword)) return null;
+                }
+            },
+            .function => |name| {
+                const is_attribute = std.ascii.eqlIgnoreCase(name, "attr");
+                var depth: usize = 1;
+                var read = false;
+                while (depth > 0) {
+                    switch (tokenizer.next() orelse break) {
+                        .function, .parenthesis_block => depth += 1,
+                        .close_parenthesis => depth -= 1,
+                        .ident => |attribute| if (is_attribute and read == false) {
+                            read = true;
+                            if (self.readsAttribute(attribute) == false) {
+                                // From now on, a change to it is a change to layout
+                                const owned = self.arena.allocator().dupe(u8, attribute) catch return null;
+                                self.attribute_names.put(self.arena.allocator(), owned, {}) catch return null;
+                            }
+                            const value = el.getAttributeSafe(.wrap(attribute)) orelse continue;
+                            out.writer.writeAll(value) catch return null;
+                        },
+                        else => {},
+                    }
+                }
+            },
+            // What follows is for a screen reader
+            .delim => |c| if (c == '/') break,
+            .bad_string, .bad_url => return null,
+            else => {},
+        }
+        generates = true;
+    }
+    return if (generates) out.written() else null;
 }
+
+// The lengths a ::before or ::after declares, in px. Null for none, and for
+// one that isn't a length.
+const PseudoLengths = struct {
+    style_manager: *StyleManager,
+    arena: Allocator,
+    el: *Element,
+    pseudo: Element.PseudoElement,
+    font_size: f64,
+    root_font_size: f64,
+    container: ?*Element,
+
+    // One whose percentages are of the container's width
+    fn width(self: *const PseudoLengths, id: properties.Id) ?f64 {
+        const layout = @import("layout.zig");
+        const percent = self.linear(id) orelse return null;
+        if (percent.fraction == 0) {
+            return percent.px;
+        }
+        const container = self.container orelse return null;
+        self.style_manager.layout_memo.setHeightReadsWidth(container);
+        return percent.of(layout.innerWidth(container, self.style_manager.frame));
+    }
+
+    // One whose percentages are of the container's height: as good as auto
+    fn height(self: *const PseudoLengths, id: properties.Id) ?f64 {
+        const percent = self.linear(id) orelse return null;
+        return if (percent.fraction == 0) percent.px else null;
+    }
+
+    fn border(self: *const PseudoLengths, width_id: properties.Id, style_id: properties.Id) f64 {
+        const raw_style = self.style_manager.cascadedPseudoValue(self.arena, self.el, self.pseudo, style_id) orelse return 0;
+        const styled = Border.Declared.parseBorderStyle(raw_style) orelse return 0;
+        if (!styled) return 0;
+        const raw_width = self.style_manager.cascadedPseudoValue(self.arena, self.el, self.pseudo, width_id) orelse return 3;
+        const trimmed = std.mem.trim(u8, raw_width, &std.ascii.whitespace);
+        if (std.ascii.eqlIgnoreCase(trimmed, "thin")) return 1;
+        if (std.ascii.eqlIgnoreCase(trimmed, "medium")) return 3;
+        if (std.ascii.eqlIgnoreCase(trimmed, "thick")) return 5;
+        return @max(0, self.height(width_id) orelse 3);
+    }
+
+    fn linear(self: *const PseudoLengths, id: properties.Id) ?Percent {
+        const raw = self.style_manager.cascadedPseudoValue(self.arena, self.el, self.pseudo, id) orelse return null;
+        const text = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (Calc.isCalc(text)) {
+            return Calc.evalLinear(text, self.style_manager, self.el);
+        }
+        const parsed = units.parse(text) catch return null;
+        const px = switch (parsed.unit) {
+            .px => parsed.value,
+            .percentage => return .{ .fraction = parsed.value / 100 },
+            .none => if (parsed.value == 0) 0 else return null,
+            .em => parsed.value * self.font_size,
+            .ex => parsed.value * self.font_size * 0.5,
+            .ch => parsed.value * self.font_size * units.ch_factor,
+            .rem => parsed.value * self.root_font_size,
+            .rex => parsed.value * self.root_font_size * 0.5,
+            .rch => parsed.value * self.root_font_size * units.ch_factor,
+            .vw => parsed.value * self.style_manager.viewportUnit(.width),
+            .vh => parsed.value * self.style_manager.viewportUnit(.height),
+            else => if (units.absoluteLengthFactor(parsed.unit)) |f| parsed.value * f else return null,
+        };
+        return .{ .fraction = 0, .px = px };
+    }
+};
 
 /// el's padding on an axis's start side (left, top): how far its content box
 /// sits inside its border box. A percentage is of the containing block's
@@ -5599,14 +5766,7 @@ pub fn paddingStart(self: *StyleManager, el: *Element, comptime axis: Element.Ax
 pub fn paddingSide(self: *StyleManager, el: *Element, comptime side: Side) Percent {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .{ .fraction = 0 };
-    const field = "padding_" ++ @tagName(side);
-    const id: properties.Id = switch (side) {
-        .top => .@"padding-top",
-        .right => .@"padding-right",
-        .bottom => .@"padding-bottom",
-        .left => .@"padding-left",
-    };
-    const start = self.geometry.ownProp(self.arena.allocator(), el, field, self.frame);
+    const start = self.geometry.ownProp(self.arena.allocator(), el, "padding_" ++ @tagName(side), self.frame);
     if (start.isNone()) {
         return .{ .fraction = 0 };
     }
@@ -5614,21 +5774,36 @@ pub fn paddingSide(self: *StyleManager, el: *Element, comptime side: Side) Perce
         return percent;
     }
     if (start.unit == .expr) {
-        if (self.evalMathLinear(el, id)) |p| {
-            return if (p.fraction != 0) p else .{ .fraction = 0, .px = @max(0, p.px) };
-        }
-        const logical_id: properties.Id = switch (side) {
-            .top => .@"padding-block-start",
-            .bottom => .@"padding-block-end",
-            .left => if (self.visibilityProps(el).rtl) .@"padding-inline-end" else .@"padding-inline-start",
-            .right => if (self.visibilityProps(el).rtl) .@"padding-inline-start" else .@"padding-inline-end",
-        };
-        if (self.evalMathLinear(el, logical_id)) |p| {
-            return if (p.fraction != 0) p else .{ .fraction = 0, .px = @max(0, p.px) };
-        }
-        return .{ .fraction = 0 };
+        const padding = self.sideExpression(el, "padding", side) orelse return .{ .fraction = 0 };
+        return if (padding.fraction != 0) padding else .{ .fraction = 0, .px = @max(0, padding.px) };
     }
     return .{ .fraction = 0, .px = @max(0, start.resolve(self, el) orelse 0) };
+}
+
+// A math expression in el's padding or margin on `side`: the physical
+// property's, or the logical one's that is the same side
+fn sideExpression(self: *StyleManager, el: *Element, comptime property: []const u8, comptime side: Side) ?Percent {
+    const start = @field(properties.Id, property ++ "-inline-start");
+    const end = @field(properties.Id, property ++ "-inline-end");
+    const ids = [_]properties.Id{
+        @field(properties.Id, property ++ "-" ++ @tagName(side)),
+        switch (side) {
+            .top => @field(properties.Id, property ++ "-block-start"),
+            .bottom => @field(properties.Id, property ++ "-block-end"),
+            .left => if (self.visibilityProps(el).rtl) end else start,
+            .right => if (self.visibilityProps(el).rtl) start else end,
+        },
+    };
+    for (ids) |id| {
+        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
+        const text = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (Calc.isCalc(text)) {
+            if (Calc.evalLinear(text, self, el)) |value| {
+                return value;
+            }
+        }
+    }
+    return null;
 }
 
 /// One of el's margins. A length's percentage is of the containing block's
@@ -5656,10 +5831,7 @@ pub fn margin(self: *StyleManager, el: *Element, comptime side: Side) Margin {
         .left => .@"margin-left",
     };
     if (length.unit == .expr) {
-        if (self.evalMathLinear(el, margin_id)) |p| {
-            return .{ .length = p };
-        }
-        return .{ .length = .{ .fraction = 0 } };
+        return .{ .length = self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 } };
     }
     return .{ .length = .{ .fraction = 0, .px = self.resolveDeclared(el, length, margin_id) orelse 0 } };
 }
@@ -5695,15 +5867,12 @@ pub fn blockMargins(self: *StyleManager, el: *Element) [2]Percent {
         return none;
     }
     var result = none;
-    const ids = [_]properties.Id{ .@"margin-top", .@"margin-bottom" };
-    for ([_]Length{ top, bottom }, ids, &result) |length, id, *side| {
-        if (length.unit == .auto) {
-            continue;
-        }
-        if (length.unit == .expr) {
-            side.* = self.evalMathLinear(el, id) orelse .{ .fraction = 0 };
-        } else {
-            side.* = length.percentage() orelse .{ .fraction = 0, .px = self.resolveDeclared(el, length, id) orelse 0 };
+    inline for (.{ top, bottom }, .{ Side.top, Side.bottom }, 0..) |length, side, i| {
+        if (length.unit != .auto) {
+            result[i] = if (length.unit == .expr)
+                self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 }
+            else
+                length.percentage() orelse .{ .fraction = 0, .px = self.resolveDeclared(el, length, @field(properties.Id, "margin-" ++ @tagName(side))) orelse 0 };
         }
     }
     return result;
@@ -6001,26 +6170,27 @@ pub fn autoBlockMargins(self: *StyleManager, el: *Element) AutoBlockMargins {
     return .{ .top = top.unit == .auto, .bottom = bottom.unit == .auto };
 }
 
-/// el's left and right margins together: what it takes on its line beyond
-/// its width, an auto one 0. Like margin, from one read: a line walk asks for
-/// every sibling.
-pub fn inlineMarginSum(self: *StyleManager, el: *Element) Percent {
+/// el's left and right margins: what it takes on its line beyond its width,
+/// an auto one 0. Like margin, from one read: a line walk asks for every
+/// sibling.
+pub fn inlineMarginSides(self: *StyleManager, el: *Element) [2]Percent {
+    var sides: [2]Percent = @splat(.{ .fraction = 0 });
     self.assertOwns(el);
-    self.rebuildIfDirty() catch return .{ .fraction = 0 };
+    self.rebuildIfDirty() catch return sides;
     const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
-    var sum: Percent = .{ .fraction = 0 };
     if (left.isNone() and right.isNone()) {
-        return sum;
+        return sides;
     }
-    for ([_]Length{ left, right }) |length| {
+    inline for (.{ left, right }, .{ Side.left, Side.right }, 0..) |length, side, i| {
         if (length.percentage()) |percent| {
-            sum.fraction += percent.fraction;
-            sum.px += percent.px;
+            sides[i] = percent;
+        } else if (length.unit == .expr) {
+            sides[i] = self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 };
         } else {
-            sum.px += length.resolve(self, el) orelse 0;
+            sides[i].px = length.resolve(self, el) orelse 0;
         }
     }
-    return sum;
+    return sides;
 }
 
 /// The nearest element to el that generates a box, or `el` itself it it does
@@ -7262,8 +7432,8 @@ pub fn makesMarginFlow(self: *StyleManager, el: *Element) bool {
     return tag == .body or self.isScrollContainer(el) == false;
 }
 
-/// Whether the rest of el's style keeps a margin on that edge in: a padding,
-/// containment or columns. A border does too, but none is read yet.
+/// Whether the rest of el's style keeps a margin on that edge in: a padding, a
+/// border, containment, columns, or a ::before or ::after there.
 pub fn enclosesMargin(self: *StyleManager, el: *Element, comptime edge: LayoutMemo.Edge) bool {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return true;
@@ -7274,6 +7444,14 @@ pub fn enclosesMargin(self: *StyleManager, el: *Element, comptime edge: LayoutMe
     if (self.enclosure.hasRules() or el._flags.has_inline_style) {
         const own = self.enclosure.ownProps(allocator, el, self.frame);
         if (own.contained or own.column_count or own.column_width) {
+            return true;
+        }
+    }
+    if (self.borderSide(el, @field(Side, @tagName(edge))) > 0) {
+        return true;
+    }
+    if (self.pseudoBoxSize(el, if (edge == .top) .before else .after, null)) |box| {
+        if (box.kind != .left and box.kind != .right and box.holds_margins) {
             return true;
         }
     }
@@ -7942,6 +8120,12 @@ fn Group(comptime Spec: type) type {
 
             inline for (fields) |field| {
                 if (@field(declared, field) != null and priorities.get(@field(Field, field)) != INLINE_PRIORITY) {
+                    if (comptime @hasDecl(Spec, "readsField")) {
+                        if (Spec.readsField(field, frame._style_manager.isRtl(el)) == false) {
+                            // The other direction's
+                            continue;
+                        }
+                    }
                     return true;
                 }
             }
@@ -9743,9 +9927,16 @@ const AspectRatio = struct {
 pub const Percent = struct {
     fraction: f64,
     px: f64 = 0,
+    // What a min(), max() or clamp() holds the sum between
+    min: f64 = -std.math.inf(f64),
+    max: f64 = std.math.inf(f64),
 
     pub fn of(self: Percent, base: f64) f64 {
-        return self.fraction * base + self.px;
+        return @max(self.min, @min(self.max, self.fraction * base + self.px));
+    }
+
+    pub fn isZero(self: Percent) bool {
+        return self.fraction == 0 and self.px == 0;
     }
 };
 
@@ -9855,7 +10046,7 @@ pub const Calc = struct {
         if (parser.nextToken() != null or out.number or !std.math.isFinite(out.px) or !std.math.isFinite(out.percent)) {
             return null;
         }
-        return .{ .fraction = out.percent, .px = out.px };
+        return .{ .fraction = out.percent, .px = out.px, .min = out.min, .max = out.max };
     }
 
     fn evalFontSize(text: []const u8, style_manager: *StyleManager, parent_px: f64, root_px: f64) ?f64 {
@@ -9879,11 +10070,43 @@ pub const Calc = struct {
         px: f64,
         percent: f64 = 0,
         number: bool = false,
+        // Of a percentage whose base isn't known: what a length beside it in
+        // a min() or max() holds it to
+        min: f64 = -std.math.inf(f64),
+        max: f64 = std.math.inf(f64),
 
         fn resolved(self: EvalValue, percent_base: ?f64) ?f64 {
             if (self.percent == 0) return self.px;
             const base = percent_base orelse return null;
             return self.px + self.percent * base;
+        }
+
+        fn bounded(self: EvalValue) bool {
+            return self.min != -std.math.inf(f64) or self.max != std.math.inf(f64);
+        }
+
+        // Null when it's no longer one percentage held between two lengths
+        fn plus(self: EvalValue, other: EvalValue) ?EvalValue {
+            if ((self.bounded() and other.percent != 0) or (other.bounded() and self.percent != 0)) {
+                return null;
+            }
+            const limits, const shift = if (other.bounded()) .{ other, self.px } else .{ self, other.px };
+            return .{
+                .px = self.px + other.px,
+                .percent = self.percent + other.percent,
+                .number = self.number,
+                .min = limits.min + shift,
+                .max = limits.max + shift,
+            };
+        }
+
+        fn times(self: EvalValue, factor: f64) EvalValue {
+            var scaled: EvalValue = .{ .px = self.px * factor, .percent = self.percent * factor, .number = self.number };
+            if (scaled.percent != 0 and self.bounded()) {
+                scaled.min = @min(self.min * factor, self.max * factor);
+                scaled.max = @max(self.min * factor, self.max * factor);
+            }
+            return scaled;
         }
     };
 
@@ -9945,10 +10168,21 @@ pub const Calc = struct {
                 }
             }
             // Pure percentages with no px offset can still be compared without percent_base
-            if (a.px == 0 and b.px == 0) {
+            if (a.px == 0 and b.px == 0 and a.bounded() == false and b.bounded() == false) {
                 return if (if (most) b.percent > a.percent else b.percent < a.percent) b else a;
             }
-            return null;
+            if (a.percent != 0 and b.percent != 0) {
+                return null;
+            }
+            var relative, const length = if (a.percent != 0) .{ a, b.px } else .{ b, a.px };
+            if (most) {
+                relative.min = @max(relative.min, length);
+                relative.max = @max(relative.max, length);
+            } else {
+                relative.min = @min(relative.min, length);
+                relative.max = @min(relative.max, length);
+            }
+            return relative;
         }
 
         fn extreme(self: *EvalParser, comptime kind: enum { min, max, clamp }) ?EvalValue {
@@ -10001,9 +10235,7 @@ pub const Calc = struct {
                 _ = self.nextToken();
                 const rhs = self.product() orelse return null;
                 if (total.number != rhs.number) return null;
-                const sign: f64 = if (op == '+') 1 else -1;
-                total.px += sign * rhs.px;
-                total.percent += sign * rhs.percent;
+                total = total.plus(if (op == '+') rhs else rhs.times(-1)) orelse return null;
             }
             return total;
         }
@@ -10015,17 +10247,15 @@ pub const Calc = struct {
                 const rhs = self.value() orelse return null;
                 if (op == '*') {
                     if (rhs.number) {
-                        total.px *= rhs.px;
-                        total.percent *= rhs.px;
+                        total = total.times(rhs.px);
                     } else if (total.number) {
-                        total = .{ .px = rhs.px * total.px, .percent = rhs.percent * total.px, .number = false };
+                        total = rhs.times(total.px);
                     } else {
                         return null;
                     }
                 } else {
                     if (!rhs.number or rhs.px == 0) return null;
-                    total.px /= rhs.px;
-                    total.percent /= rhs.px;
+                    total = total.times(1 / rhs.px);
                 }
             }
             return total;
@@ -10874,22 +11104,22 @@ const Geometry = struct {
         max_height: ?Length = null,
         margin_left: ?Length = null,
         margin_right: ?Length = null,
-        margin_inline_start: ?Length = null,
-        margin_inline_end: ?Length = null,
+        margin_left_rtl: ?Length = null,
+        margin_right_rtl: ?Length = null,
         margin_top: ?Length = null,
         margin_bottom: ?Length = null,
         left: ?Length = null,
         right: ?Length = null,
-        inset_inline_start: ?Length = null,
-        inset_inline_end: ?Length = null,
+        left_rtl: ?Length = null,
+        right_rtl: ?Length = null,
         top: ?Length = null,
         bottom: ?Length = null,
         padding_top: ?Length = null,
         padding_right: ?Length = null,
         padding_bottom: ?Length = null,
         padding_left: ?Length = null,
-        padding_inline_start: ?Length = null,
-        padding_inline_end: ?Length = null,
+        padding_left_rtl: ?Length = null,
+        padding_right_rtl: ?Length = null,
         aspect_ratio: ?Ratio = null,
         aspect_ratio_auto: ?bool = null,
         clear_left: ?bool = null,
@@ -10926,6 +11156,8 @@ const Geometry = struct {
                     const sides = boxSides(value, Length.parseMargin) orelse return;
                     self.margin_left = sides.left;
                     self.margin_right = sides.right;
+                    self.margin_left_rtl = sides.left;
+                    self.margin_right_rtl = sides.right;
                     self.margin_top = sides.top;
                     self.margin_bottom = sides.bottom;
                 },
@@ -10936,13 +11168,17 @@ const Geometry = struct {
                 },
                 .@"margin-inline" => {
                     const sides = inlineSides(value, Length.parseMargin) orelse return;
-                    self.margin_inline_start = sides.left;
-                    self.margin_inline_end = sides.right;
+                    self.margin_left = sides.left;
+                    self.margin_right = sides.right;
+                    self.margin_left_rtl = sides.right;
+                    self.margin_right_rtl = sides.left;
                 },
                 .inset => {
                     const sides = boxSides(value, Length.parseEdge) orelse return;
                     self.left = sides.left;
                     self.right = sides.right;
+                    self.left_rtl = sides.left;
+                    self.right_rtl = sides.right;
                     self.top = sides.top;
                     self.bottom = sides.bottom;
                 },
@@ -10959,32 +11195,42 @@ const Geometry = struct {
                 },
                 .@"inset-inline" => {
                     const sides = inlineSides(value, Length.parseEdge) orelse return;
-                    self.inset_inline_start = sides.left;
-                    self.inset_inline_end = sides.right;
+                    self.left = sides.left;
+                    self.right = sides.right;
+                    self.left_rtl = sides.right;
+                    self.right_rtl = sides.left;
                 },
                 .left => {
                     self.left = Length.parseEdge(value);
+                    self.left_rtl = self.left;
                 },
                 .right => {
                     self.right = Length.parseEdge(value);
+                    self.right_rtl = self.right;
                 },
                 .@"inset-inline-start" => {
-                    self.inset_inline_start = Length.parseEdge(value);
+                    self.left = Length.parseEdge(value);
+                    self.right_rtl = self.left;
                 },
                 .@"inset-inline-end" => {
-                    self.inset_inline_end = Length.parseEdge(value);
+                    self.right = Length.parseEdge(value);
+                    self.left_rtl = self.right;
                 },
                 .@"margin-left" => {
                     self.margin_left = Length.parseMargin(value);
+                    self.margin_left_rtl = self.margin_left;
                 },
                 .@"margin-right" => {
                     self.margin_right = Length.parseMargin(value);
+                    self.margin_right_rtl = self.margin_right;
                 },
                 .@"margin-inline-start" => {
-                    self.margin_inline_start = Length.parseMargin(value);
+                    self.margin_left = Length.parseMargin(value);
+                    self.margin_right_rtl = self.margin_left;
                 },
                 .@"margin-inline-end" => {
-                    self.margin_inline_end = Length.parseMargin(value);
+                    self.margin_right = Length.parseMargin(value);
+                    self.margin_left_rtl = self.margin_right;
                 },
                 .@"margin-top", .@"margin-block-start" => {
                     self.margin_top = Length.parseMargin(value);
@@ -11032,11 +11278,15 @@ const Geometry = struct {
                     self.padding_right = sides.right;
                     self.padding_bottom = sides.bottom;
                     self.padding_left = sides.left;
+                    self.padding_left_rtl = sides.left;
+                    self.padding_right_rtl = sides.right;
                 },
                 .@"padding-inline" => {
                     const sides = inlineSides(value, Length.parseEdge) orelse return;
-                    self.padding_inline_start = sides.left;
-                    self.padding_inline_end = sides.right;
+                    self.padding_left = sides.left;
+                    self.padding_right = sides.right;
+                    self.padding_left_rtl = sides.right;
+                    self.padding_right_rtl = sides.left;
                 },
                 .@"padding-block" => {
                     const sides = inlineSides(value, Length.parseEdge) orelse return;
@@ -11048,18 +11298,22 @@ const Geometry = struct {
                 },
                 .@"padding-right" => {
                     self.padding_right = Length.parseEdge(value);
+                    self.padding_right_rtl = self.padding_right;
                 },
                 .@"padding-bottom", .@"padding-block-end" => {
                     self.padding_bottom = Length.parseEdge(value);
                 },
                 .@"padding-left" => {
                     self.padding_left = Length.parseEdge(value);
+                    self.padding_left_rtl = self.padding_left;
                 },
                 .@"padding-inline-start" => {
-                    self.padding_inline_start = Length.parseEdge(value);
+                    self.padding_left = Length.parseEdge(value);
+                    self.padding_right_rtl = self.padding_left;
                 },
                 .@"padding-inline-end" => {
-                    self.padding_inline_end = Length.parseEdge(value);
+                    self.padding_right = Length.parseEdge(value);
+                    self.padding_left_rtl = self.padding_right;
                 },
                 .@"box-sizing" => {
                     const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
@@ -11268,49 +11522,49 @@ const Geometry = struct {
         }
     };
 
+    // A horizontal side has a value for each direction, as a logical property
+    // sets one side or the other: `_rtl` is the one of a right-to-left box. So
+    // each cascades with the physical property in the order they're written.
+    const sides_by_direction = [_][]const u8{ "margin_left", "margin_right", "padding_left", "padding_right", "left", "right" };
+
+    // Whether finish reads `field` for a box of this direction
+    fn readsField(comptime field: []const u8, rtl: bool) bool {
+        inline for (sides_by_direction) |side| {
+            if (comptime std.mem.eql(u8, field, side)) return rtl == false;
+            if (comptime std.mem.eql(u8, field, side ++ "_rtl")) return rtl;
+        }
+        return true;
+    }
+
     // The UA's margins and paddings, and presentational width and height
     // attributes: author-level hints. Any declaration beats both, `height:
     // auto` included.
     pub fn finish(p: *Computed, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
-        const rtl = frame._style_manager.isRtl(el);
-        const m_start_p = priorities.get(.margin_inline_start);
-        const m_end_p = priorities.get(.margin_inline_end);
-        const i_start_p = priorities.get(.inset_inline_start);
-        const i_end_p = priorities.get(.inset_inline_end);
-        const p_start_p = priorities.get(.padding_inline_start);
-        const p_end_p = priorities.get(.padding_inline_end);
-        const eff_m_left_p = if (rtl) @max(priorities.get(.margin_left), m_end_p) else @max(priorities.get(.margin_left), m_start_p);
-        const eff_m_right_p = if (rtl) @max(priorities.get(.margin_right), m_start_p) else @max(priorities.get(.margin_right), m_end_p);
-        const eff_p_left_p = if (rtl) @max(priorities.get(.padding_left), p_end_p) else @max(priorities.get(.padding_left), p_start_p);
-        const eff_p_right_p = if (rtl) @max(priorities.get(.padding_right), p_start_p) else @max(priorities.get(.padding_right), p_end_p);
-        if (rtl) {
-            if (m_start_p > priorities.get(.margin_right)) p.margin_right = p.margin_inline_start;
-            if (m_end_p > priorities.get(.margin_left)) p.margin_left = p.margin_inline_end;
-            if (i_start_p > priorities.get(.right)) p.right = p.inset_inline_start;
-            if (i_end_p > priorities.get(.left)) p.left = p.inset_inline_end;
-            if (p_start_p > priorities.get(.padding_right)) p.padding_right = p.padding_inline_start;
-            if (p_end_p > priorities.get(.padding_left)) p.padding_left = p.padding_inline_end;
-        } else {
-            if (m_start_p > priorities.get(.margin_left)) p.margin_left = p.margin_inline_start;
-            if (m_end_p > priorities.get(.margin_right)) p.margin_right = p.margin_inline_end;
-            if (i_start_p > priorities.get(.left)) p.left = p.inset_inline_start;
-            if (i_end_p > priorities.get(.right)) p.right = p.inset_inline_end;
-            if (p_start_p > priorities.get(.padding_left)) p.padding_left = p.padding_inline_start;
-            if (p_end_p > priorities.get(.padding_right)) p.padding_right = p.padding_inline_end;
+        @setEvalBranchQuota(10_000);
+        // Its direction is read only when a logical side makes a difference
+        var side_priorities: [sides_by_direction.len]u64 = undefined;
+        var differs = false;
+        inline for (sides_by_direction, &side_priorities) |side, *priority| {
+            priority.* = priorities.get(@field(std.meta.FieldEnum(Declared), side));
+            differs = differs or priority.* != priorities.get(@field(std.meta.FieldEnum(Declared), side ++ "_rtl")) or
+                std.meta.eql(@field(p, side), @field(p, side ++ "_rtl")) == false;
         }
-        // Logical inline fields are resolved into physical sides above and not stored.
-        p.margin_inline_start = .{};
-        p.margin_inline_end = .{};
-        p.inset_inline_start = .{};
-        p.inset_inline_end = .{};
-        p.padding_inline_start = .{};
-        p.padding_inline_end = .{};
+        if (differs and frame._style_manager.isRtl(el)) {
+            inline for (sides_by_direction, &side_priorities) |side, *priority| {
+                @field(p, side) = @field(p, side ++ "_rtl");
+                priority.* = priorities.get(@field(std.meta.FieldEnum(Declared), side ++ "_rtl"));
+            }
+        }
+        inline for (sides_by_direction) |side| {
+            // Not stored
+            @field(p, side ++ "_rtl") = .{};
+        }
         if (p.min_height.percentage() != null or p.max_height.percentage() != null or p.min_height.unit == .expr or p.max_height.unit == .expr) {
             frame._style_manager.has_percent_height_limit = true;
         }
         if (uaEdges(el, frame)) |ua| {
-            const margin_prios = [4]u64{ priorities.get(.margin_top), eff_m_right_p, priorities.get(.margin_bottom), eff_m_left_p };
-            const padding_prios = [4]u64{ priorities.get(.padding_top), eff_p_right_p, priorities.get(.padding_bottom), eff_p_left_p };
+            const margin_prios = [4]u64{ priorities.get(.margin_top), side_priorities[1], priorities.get(.margin_bottom), side_priorities[0] };
+            const padding_prios = [4]u64{ priorities.get(.padding_top), side_priorities[3], priorities.get(.padding_bottom), side_priorities[2] };
             inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| {
                 if (margin_prios[i] == 0) {
                     @field(p, "margin_" ++ side) = ua.margin[i];
@@ -11521,8 +11775,8 @@ const Geometry = struct {
         // layout are 0
         margin_left: Length = .{ .unit = .px },
         margin_right: Length = .{ .unit = .px },
-        margin_inline_start: Length = .{},
-        margin_inline_end: Length = .{},
+        margin_left_rtl: Length = .{ .unit = .px },
+        margin_right_rtl: Length = .{ .unit = .px },
         // auto is 0, except between a positioned box's insets (see
         // layout.Anchor)
         margin_top: Length = .{ .unit = .px },
@@ -11530,8 +11784,8 @@ const Geometry = struct {
         // Positioned boxes only; auto, and values that need layout, are auto
         left: Length = .{},
         right: Length = .{},
-        inset_inline_start: Length = .{},
-        inset_inline_end: Length = .{},
+        left_rtl: Length = .{},
+        right_rtl: Length = .{},
         top: Length = .{},
         bottom: Length = .{},
         // Values that need layout are 0, and so is a negative one once
@@ -11540,8 +11794,8 @@ const Geometry = struct {
         padding_right: Length = .{},
         padding_bottom: Length = .{},
         padding_left: Length = .{},
-        padding_inline_start: Length = .{},
-        padding_inline_end: Length = .{},
+        padding_left_rtl: Length = .{},
+        padding_right_rtl: Length = .{},
         // aspect-ratio. Without `auto`, it's of the box box-sizing names,
         // with it of the content box.
         aspect_ratio: Ratio = .{},
@@ -11566,12 +11820,7 @@ const Geometry = struct {
         aspect_ratio: [2]f32,
 
         fn isTransient(comptime field_name: []const u8) bool {
-            return std.mem.eql(u8, field_name, "margin_inline_start") or
-                std.mem.eql(u8, field_name, "margin_inline_end") or
-                std.mem.eql(u8, field_name, "inset_inline_start") or
-                std.mem.eql(u8, field_name, "inset_inline_end") or
-                std.mem.eql(u8, field_name, "padding_inline_start") or
-                std.mem.eql(u8, field_name, "padding_inline_end");
+            return std.mem.endsWith(u8, field_name, "_rtl");
         }
 
         const stored_count = blk: {
@@ -13884,6 +14133,9 @@ fn Slots(comptime Declared: type) type {
         // Whether a value applied used var(): it may have been replaced since
         uses_var: bool = false,
 
+        // How many values were written, which numbers each (see ordered)
+        written: u16 = 0,
+
         const ids = blk: {
             var result: [Declared.names.len]properties.Id = undefined;
             for (Declared.names, &result) |name, *id| {
@@ -13932,7 +14184,10 @@ fn Slots(comptime Declared: type) type {
             if (self.set.isSet(slot) == false) {
                 self.slots[slot] = .{};
             }
-            self.slots[slot].apply(value, important);
+            if (self.slots[slot].apply(value, important)) {
+                self.written +|= 1;
+                self.slots[slot].position = self.written;
+            }
             self.set.setValue(slot, self.slots[slot].value != null);
             self.uses_var = self.uses_var or uses_var;
             if (value.len != 0) {
@@ -13940,9 +14195,24 @@ fn Slots(comptime Declared: type) type {
             }
         }
 
-        // The values fold in the order of `names`, a shorthand before its
-        // longhands: the sides a four-side shorthand was written after
-        // (`margin-left: 5px; margin: 0`) would win over it.
+        // The slots holding a value, in the order they fold: as written, the
+        // !important ones last. Of a shorthand and a longhand, or a physical
+        // side and a logical one, the later wins.
+        fn ordered(self: *const Self, buf: *[Declared.names.len]u8) []const u8 {
+            var len: usize = 0;
+            var it = self.set.iterator(.{});
+            while (it.next()) |slot| : (len += 1) {
+                var i = len;
+                while (i > 0 and self.slots[slot].foldsBefore(&self.slots[buf[i - 1]])) : (i -= 1) {
+                    buf[i] = buf[i - 1];
+                }
+                buf[i] = @intCast(slot);
+            }
+            return buf[0..len];
+        }
+
+        // What a shorthand replaces goes: the sides a four-side one was
+        // written after (`margin-left: 5px; margin: 0`).
         fn dropSides(self: *Self, id: properties.Id, important: bool) void {
             if (properties.boxShorthand(id)) |shorthand| {
                 for (shorthand.sides) |side| {
@@ -13995,8 +14265,8 @@ fn Slots(comptime Declared: type) type {
         // property makes of an invalid value. See resolved and unresolved.
         fn props(self: *const Self, comptime importance: Importance) Declared {
             var p: Declared = .{};
-            var it = self.set.iterator(.{});
-            while (it.next()) |slot| {
+            var order: [Declared.names.len]u8 = undefined;
+            for (self.ordered(&order)) |slot| {
                 const s = self.slots[slot];
                 switch (importance) {
                     .any => {},
@@ -14014,8 +14284,8 @@ fn Slots(comptime Declared: type) type {
                 return self.props(importance);
             }
             var p: Declared = .{};
-            var it = self.set.iterator(.{});
-            while (it.next()) |slot| {
+            var order: [Declared.names.len]u8 = undefined;
+            for (self.ordered(&order)) |slot| {
                 const s = self.slots[slot];
                 switch (importance) {
                     .any => {},
@@ -14050,8 +14320,8 @@ fn Slots(comptime Declared: type) type {
             }
             const block = try allocator.alloc(Var.Declaration, count);
             var i: usize = 0;
-            it = self.set.iterator(.{});
-            while (it.next()) |slot| {
+            var order: [Declared.names.len]u8 = undefined;
+            for (self.ordered(&order)) |slot| {
                 const s = self.slots[slot];
                 if (s.important != (importance == .important)) {
                     continue;
@@ -14102,17 +14372,28 @@ fn trackedId(name: []const u8) ?properties.Id {
 const Slot = struct {
     value: ?[]const u8 = null,
     important: bool = false,
+    // When its value was written, among its block's
+    position: u16 = 0,
 
-    fn apply(self: *Slot, value: []const u8, important: bool) void {
+    // Whether it now holds `value`
+    fn apply(self: *Slot, value: []const u8, important: bool) bool {
         if (self.important and !important) {
-            return;
+            return false;
         }
         if (value.len == 0) {
             self.* = .{};
-            return;
+            return false;
         }
         self.value = value;
         self.important = important;
+        return true;
+    }
+
+    fn foldsBefore(self: *const Slot, other: *const Slot) bool {
+        if (self.important != other.important) {
+            return other.important;
+        }
+        return self.position < other.position;
     }
 };
 
@@ -14413,7 +14694,7 @@ fn varDeclared(self: *StyleManager, el: *Element, id: properties.Id, name: []con
             var it = CssParser.parseDeclarationsList(attr);
             while (it.next()) |declaration| {
                 if (std.mem.eql(u8, declaration.name, name)) {
-                    slot.apply(declaration.value, declaration.important);
+                    _ = slot.apply(declaration.value, declaration.important);
                 }
             }
         }
@@ -19155,14 +19436,17 @@ test "StyleManager: ruleInserted: a content rule keeps the memos" {
     const sheet = style_el._sheet orelse return error.NoSheet;
     try testing.expectString("\"first\"", sm.contentValue(a).?);
 
-    // CSS-in-JS inserts its rules one at a time, many of them pseudo-element
-    // content
+    // CSS-in-JS inserts its rules one at a time
     const version = frame.page_group.style_version;
-    _ = try sheet.insertRule(".a::before { content: \"\" }", 1, frame);
-    _ = try sheet.insertRule(".a { content: \"second\" }", 2, frame);
+    _ = try sheet.insertRule(".a { content: \"second\" }", 1, frame);
     try testing.expectEqual(false, sm.dirty);
     try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectString("\"second\"", sm.contentValue(a).?);
+
+    // One that generates a box changes the layout, but takes no rebuild
+    _ = try sheet.insertRule(".a::before { content: \"\" }", 2, frame);
+    try testing.expectEqual(false, sm.dirty);
+    try testing.expect(version != frame.page_group.style_version);
 }
 
 // Child-combinator rules whose subject compound has no id, class or tag

@@ -978,8 +978,9 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
         return;
     }
     if (self.map.getPtr(el)) |entry| {
-        // Whether it's definite can change with it
+        // Whether it's definite can change with it, and whether el stretches
         entry.heights.definite = .unknown;
+        entry.flex = .unknown;
         entry.forgetEscapes();
         entry.drop(.box_height);
         if (entry.marks.reads_container_height) {
@@ -996,7 +997,9 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
     }
 
     var child = el;
-    while (child.asNode().flatTreeParentElement(sm.frame)) |parent| : (child = parent) {
+    while (child.asNode().flatTreeParentElement(sm.frame)) |up| {
+        var parent = up;
+        defer child = parent;
         // Not placed: nothing after it is either
         const index: ?u32 = if (self.map.getPtr(child)) |c| (if (c.get(.offset) != null) c.position else null) else null;
         const entry = self.layoutEntry(parent) orelse {
@@ -1014,12 +1017,46 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
         // html and body take the document's height, so they never stop it,
         // nor does a display: contents parent: its children are its box
         // parent's (see layout.throughBox)
-        if (parent.isRootContainer() == false and sm.generatesBox(parent) and (entry.fixedHeight() or (parent.getElementAxis(sm.frame, .height).explicit and sm.hasSizedBasis(parent) == false))) {
-            return;
+        if (parent.isRootContainer() == false and sm.generatesBox(parent)) {
+            if (parent.getElementAxis(sm.frame, .height).explicit and sm.hasSizedBasis(parent) == false) {
+                return;
+            }
+            if (entry.fixedHeight()) {
+                // Goes on from the box parent's comes from, when that one
+                // follows its content
+                parent = self.belowFollowing(parent) orelse return;
+                continue;
+            }
         }
         self.boxHeightChanged(parent, entry);
     }
     sm.extent_bumps += 1;
+}
+
+// el's height comes from a box above it. That one's can still follow what's in
+// el: a grid measures its items to size its rows, which then are what a
+// percentage in an item is of. Returns the box under it on the way to el, el
+// itself or one between, or null when no height above follows its content.
+// The content heights on the way go.
+fn belowFollowing(self: *LayoutMemo, el: *Element) ?*Element {
+    const sm = self.styleManager();
+    var below = el;
+    var entry = self.map.getPtr(el) orelse return null;
+    while (entry.heights.from_above) {
+        const above = below.asNode().flatTreeParentElement(sm.frame) orelse return null;
+        if (above.isRootContainer()) {
+            // The document's, which only a viewport's percentage makes definite
+            return null;
+        }
+        entry = self.map.getPtr(above) orelse return null;
+        if (entry.heights.read and entry.fixedHeight() == false) {
+            return below;
+        }
+        entry.drop(.content_height);
+        entry.forgetEscapes();
+        below = above;
+    }
+    return null;
 }
 
 // el's height can change: a definite one's descendants may have taken
@@ -1126,7 +1163,14 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
     // Whether what changed is an item of el's: its child, or that of a
     // display: contents one
     var direct = true;
+    // Where the heights change again, past a box whose own doesn't follow its
+    // content (see belowFollowing)
+    var following: ?*Element = null;
     while (true) {
+        if (following == el) {
+            following = null;
+            heights = true;
+        }
         var entry_: ?*Entry = null;
         if (self.map.getPtr(el)) |entry| {
             if (entry.marks.sizes_others) {
@@ -1182,9 +1226,13 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
         // one that doesn't follow its content (see heightWritten). html and
         // body take the document's height, so they never stop it.
         if (heights and el.isRootContainer() == false) {
-            const fixed = if (entry_) |entry| entry.fixedHeight() else false;
-            if (fixed or sm.memoizedHeightDeclared(el)) {
+            if (sm.memoizedHeightDeclared(el)) {
                 heights = false;
+            } else if (if (entry_) |entry| entry.fixedHeight() else false) {
+                heights = false;
+                if (self.belowFollowing(el)) |below| {
+                    following = below.asNode().flatTreeParentElement(sm.frame);
+                }
             }
         }
         from = null;

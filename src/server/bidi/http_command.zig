@@ -744,8 +744,13 @@ fn isElementSelected(cmd: *BiDi.Command, p: ElementId) !void {
 // GET /session/{id}/element/{id}/displayed.
 fn isElementDisplayed(cmd: *BiDi.Command, p: ElementId) !void {
     const frame = (try currentFrame(cmd)) orelse return;
-    var element = (try requireElement(cmd, p.id, frame)) orelse return;
+    const element = (try requireElement(cmd, p.id, frame)) orelse return;
+    return cmd.sendResult(shownElement(element).checkVisibility(.{ .checkOpacity = true, .visibilityProperty = true }, frame));
+}
 
+// What shows an element to the user: an option's or an optgroup's select, which
+// a closed drop-down draws alone.
+fn shownElement(element: *Node.Element) *Node.Element {
     const list_start: ?*Node = if (element.is(Html.Option) != null)
         element.asNode().parentNode()
     else if (element.is(Html.OptGroup) != null)
@@ -754,10 +759,10 @@ fn isElementDisplayed(cmd: *BiDi.Command, p: ElementId) !void {
         null;
     if (list_start) |start| {
         if (Html.Select.listPosition(start)) |pos| {
-            element = pos.select.asElement();
+            return pos.select.asElement();
         }
     }
-    return cmd.sendResult(element.checkVisibility(.{ .checkOpacity = true, .visibilityProperty = true }, frame));
+    return element;
 }
 
 // GET /session/{id}/element/{id}/computedrole
@@ -902,7 +907,7 @@ fn elementSendKeys(cmd: *BiDi.Command, p: SendKeys) !void {
 
 fn requireInteractable(cmd: *BiDi.Command, element: *Node.Element, frame: *Frame) !bool {
     element.scrollIntoView(null, frame);
-    if (element.checkVisibility(.{}, frame)) {
+    if (shownElement(element).checkVisibility(.{}, frame)) {
         return true;
     }
     try cmd.sendError("element not interactable", "element is not displayed");

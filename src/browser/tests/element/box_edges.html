@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/20px monospace; }
+</style>
+
+<body><div id="host" style="width: 1000px"></div>
+
+<script>
+  const one = (selector) => document.querySelector('#host ' + selector);
+  const rect = (el) => el.getBoundingClientRect();
+  const round = (n) => Math.round(n * 10) / 10;
+  // Shows `html` alone at the top of the page and returns what `read` measures
+  const measure = (html, read) => {
+    const host = document.getElementById('host');
+    host.innerHTML = html;
+    const value = read();
+    host.innerHTML = '';
+    return value;
+  };
+</script>
+
+<script id="borders">
+{
+  // Offsets and absolute boxes are of the padding box, inside the border
+  testing.expectEqual('3 5', measure(
+    '<div style="position:relative;border:4px solid;width:200px;height:50px"><b id=a style="position:absolute;left:3px;top:5px">x</b></div>',
+    () => one('#a').offsetLeft+' '+one('#a').offsetTop));
+  testing.expectEqual('3 3', measure(
+    '<div style="position:relative;border:4px solid;padding:3px;width:200px"><div id=a>x</div></div>',
+    () => one('#a').offsetLeft+' '+one('#a').offsetTop));
+  testing.expectEqual('4,4,192,42', measure(
+    '<div style="position:relative;border:4px solid;width:200px;height:50px"><b id=a style="position:absolute;inset:0"></b></div>',
+    () => [rect(one('#a')).left,rect(one('#a')).top,rect(one('#a')).width,rect(one('#a')).height].join()));
+  testing.expectEqual('186,36', measure(
+    '<div style="position:relative;border:4px solid;width:200px;height:50px"><b id=a style="position:absolute;right:0;bottom:0;width:10px;height:10px"></b></div>',
+    () => [rect(one('#a')).left,rect(one('#a')).top].join()));
+  testing.expectEqual('192,72', measure(
+    '<div style="position:relative;border:4px solid;padding:10px;width:200px;height:80px"><b id=a style="position:absolute;width:100%;height:100%"></b></div>',
+    () => [rect(one('#a')).width,rect(one('#a')).height].join()));
+  testing.expectEqual('200,100,200', measure(
+    '<iframe id=a style="width:220px;height:120px;border:10px solid"></iframe>',
+    () => [one('#a').contentWindow.innerWidth,one('#a').contentWindow.innerHeight,one('#a').clientWidth].join()));
+}
+</script>
+
+<script id="logicalOrder">
+{
+  // A logical side and the physical one it is: the last written wins
+  testing.expectEqual(40, measure(
+    '<style>ul{padding:0;padding-inline-start:40px;margin:0}</style><ul><li id=a>x</li></ul>',
+    () => round(rect(one('#a')).left)));
+  testing.expectEqual(0, measure(
+    '<style>ul{padding-inline-start:40px;padding:0;margin:0}</style><ul><li id=a>x</li></ul>',
+    () => round(rect(one('#a')).left)));
+  testing.expectEqual(450, measure(
+    '<div id=a style="margin:0;margin-inline:auto;width:100px">x</div>',
+    () => round(rect(one('#a')).left)));
+  testing.expectEqual(50, measure(
+    '<div style="position:relative;width:200px;height:50px"><b id=a style="position:absolute;inset:0;inset-inline-start:50px"></b></div>',
+    () => round(rect(one('#a')).left)));
+  testing.expectEqual(5, measure(
+    '<style>.x{padding-inline-start:40px}#a{padding-left:5px}</style><div id=a class=x><b id=b>x</b></div>',
+    () => round(rect(one('#b')).left)));
+}
+</script>
+
+<script id="minMax">
+{
+  // min() and max() of a percentage and a length
+  testing.expectEqual(40, measure(
+    '<div style="width:400px"><div id=a style="padding-left:max(10%,20px)"><b id=b>x</b></div></div>',
+    () => round(rect(one('#b')).left)));
+  testing.expectEqual(20, measure(
+    '<div style="width:400px"><div id=a style="margin-left:min(10%,20px)">x</div></div>',
+    () => round(rect(one('#a')).left)));
+}
+</script>
+
+<script id="menuList">
+{
+  // An option of a closed drop-down has no box
+  testing.expectEqual('0,0,0,false,true', measure(
+    '<select><option id=a>um</option><option>dois</option></select>',
+    () => [one('#a').offsetHeight,one('#a').offsetWidth,rect(one('#a')).height,one('#a').checkVisibility(),one('#a').offsetParent===null].join()));
+  testing.expectEqual('true,true', measure(
+    '<select size=3><option id=a>um</option><option>dois</option></select>',
+    () => [one('#a').offsetHeight>0,one('#a').checkVisibility()].join()));
+}
+</script>
+
+<div id="scroller" style="box-sizing: content-box; position: absolute; left: 0; top: 2000px; width: 200px; height: 100px; border: 4px solid; padding: 6px; overflow: auto">
+  <div id="first" style="box-sizing: content-box; height: 50px; border: 3px solid; padding: 5px 7px"></div>
+  <div style="height: 500px"></div>
+  <div id="last" style="height: 20px"></div>
+  <div style="height: 500px"></div>
+</div>
+
+<script id="scrollIntoView">
+{
+  // What scrolls into view stops at the border, over the padding
+  const scroller = document.getElementById('scroller');
+  document.getElementById('last').scrollIntoView({ block: 'start' });
+  testing.expectEqual(572, scroller.scrollTop);
+  document.getElementById('last').scrollIntoView({ block: 'end' });
+  testing.expectEqual(480, scroller.scrollTop);
+  scroller.scrollTop = 0;
+  window.scrollTo(0, 0);
+}
+</script>
+
+<script id="observers" type=module>
+  // A root that scrolls shows what's inside its border, and a content box is
+  // placed from the padding edge
+  const state = await testing.async();
+  const scroller = document.getElementById('scroller');
+  const first = document.getElementById('first');
+  const root = await new Promise((resolve) => {
+    new IntersectionObserver((entries) => resolve(entries[0].rootBounds), { root: scroller }).observe(first);
+  });
+  const content = await new Promise((resolve) => {
+    new ResizeObserver((entries) => resolve(entries[0].contentRect)).observe(first);
+  });
+  state.resolve();
+  await state.done(() => {
+    testing.expectEqual('4,212,112', [root.x, root.width, root.height].join());
+    testing.expectEqual('7,5,180,50', [content.x, content.y, content.width, content.height].join());
+  });
+</script>
