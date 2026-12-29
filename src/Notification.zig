@@ -76,6 +76,7 @@ const EventListeners = struct {
     frame_destroyed: List = .{},
     frame_created: List = .{},
     popup_opened: List = .{},
+    frame_navigation_replaced: List = .{},
     frame_navigate: List = .{},
     frame_navigated: List = .{},
     frame_navigated_within_document: List = .{},
@@ -115,6 +116,7 @@ const Events = union(enum) {
     frame_destroyed: *const Frame,
     frame_created: *Frame,
     popup_opened: *PopupOpened,
+    frame_navigation_replaced: *const FrameNavigationReplaced,
     frame_navigate: *const FrameNavigate,
     frame_navigated: *const FrameNavigated,
     frame_navigated_within_document: *const FrameNavigatedWithinDocument,
@@ -165,6 +167,14 @@ pub const FrameRemove = struct {
     frame_id: u32,
     // The Page is closed, not replaced by a navigation.
     closing: bool = false,
+};
+
+// A navigation takes the place of one whose document hasn't arrived, which is
+// about to be canceled. Its own frame_navigate follows once it starts.
+pub const FrameNavigationReplaced = struct {
+    frame_id: u32,
+    url: [:0]const u8,
+    opts: *const Frame.NavigateOpts,
 };
 
 // In the Frame* events, timestamp_us is in microseconds on the boot clock.

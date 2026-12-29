@@ -893,6 +893,7 @@ pub const BrowserContext = struct {
         try notification.register(.frame_remove, self, onFrameRemove);
         try notification.register(.frame_created, self, onFrameCreated);
         try notification.register(.popup_opened, self, onPopupOpened);
+        try notification.register(.frame_navigation_replaced, self, onFrameNavigationReplaced);
         try notification.register(.frame_navigate, self, onFrameNavigate);
         try notification.register(.frame_navigated, self, onFrameNavigated);
         try notification.register(.frame_navigated_within_document, self, onFrameNavigatedWithinDocument);
@@ -1046,6 +1047,12 @@ pub const BrowserContext = struct {
         };
         target.frame_id = frame._frame_id;
         return @import("domains/page.zig").frameCreated(target);
+    }
+
+    fn onFrameNavigationReplaced(ctx: *anyopaque, msg: *const Notification.FrameNavigationReplaced) !void {
+        const self: *BrowserContext = @ptrCast(@alignCast(ctx));
+        const target = self.targetForFrame(msg.frame_id) orelse return;
+        return @import("domains/page.zig").frameNavigationReplaced(target, msg);
     }
 
     fn onFrameNavigate(ctx: *anyopaque, msg: *const Notification.FrameNavigate) !void {

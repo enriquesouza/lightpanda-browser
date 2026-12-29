@@ -1264,6 +1264,14 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
         .type = target._type,
     });
 
+    if (target.awaitsDocument()) {
+        session.notification.dispatch(.frame_navigation_replaced, &.{
+            .frame_id = target._frame_id,
+            .url = resolved_url,
+            .opts = &opts,
+        });
+    }
+
     // Navigation: kill in-flight HTTP transfers, but leave WebSockets
     // alive — they're cross-document by spec.
     target.abortDocumentLoad();
@@ -1541,6 +1549,15 @@ pub fn stopLoading(self: *Frame) void {
 // maybeCheckpoint key off it.
 pub fn abortDocumentLoad(self: *Frame) void {
     self.document._load_aborted = true;
+}
+
+// A navigation of this frame has started and its document hasn't arrived: in
+// this very frame, or in the Page that is to replace a root frame's.
+fn awaitsDocument(self: *const Frame) bool {
+    if (self.parent == null and self.page.replacement != null) {
+        return true;
+    }
+    return self._load_state == .parsing and self._parse_state == .pre;
 }
 
 // The navigation parser is on the stack, i.e. an inline script is running from

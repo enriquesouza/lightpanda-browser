@@ -607,6 +607,35 @@ fn navigateToHistoryEntry(cmd: *CDP.Command) !void {
     try session.initiateRootNavigation(frame._frame_id, url, opts);
 }
 
+fn navigationReason(opts: *const Frame.NavigateOpts) ?[]const u8 {
+    return switch (opts.reason) {
+        .anchor => "anchorClick",
+        .script, .history, .navigation => "scriptInitiated",
+        .form => switch (opts.method) {
+            .GET => "formSubmissionGet",
+            .POST => "formSubmissionPost",
+            else => unreachable,
+        },
+        .address_bar => null,
+        .initialFrameNavigation => "initialFrameNavigation",
+    };
+}
+
+// Chrome reports the new navigation before the end of the one it replaces. The
+// other way around, Playwright takes the canceled request for the page's current
+// navigation, and whoever waits for a URL gets its error.
+pub fn frameNavigationReplaced(target: *CDP.Target, event: *const Notification.FrameNavigationReplaced) !void {
+    if (target.session_id == null) {
+        return;
+    }
+    try sendPageEvent(target, "Page.frameRequestedNavigation", .{
+        .frameId = &id.toFrameId(event.frame_id),
+        .reason = navigationReason(event.opts) orelse return,
+        .url = event.url,
+        .disposition = "currentTab",
+    });
+}
+
 pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNavigate) !void {
     // detachTarget could be called, in which case, we still have a frame doing
     // things, but no session.
@@ -627,18 +656,7 @@ pub fn frameNavigate(target: *CDP.Target, event: *const Notification.FrameNaviga
     const frame_id = &id.toFrameId(event.frame_id);
     const loader_id = &id.toLoaderId(event.loader_id);
 
-    const reason_: ?[]const u8 = switch (event.opts.reason) {
-        .anchor => "anchorClick",
-        .script, .history, .navigation => "scriptInitiated",
-        .form => switch (event.opts.method) {
-            .GET => "formSubmissionGet",
-            .POST => "formSubmissionPost",
-            else => unreachable,
-        },
-        .address_bar => null,
-        .initialFrameNavigation => "initialFrameNavigation",
-    };
-    if (reason_) |reason| {
+    if (navigationReason(&event.opts)) |reason| {
         if (event.opts.reason != .initialFrameNavigation) {
             try sendPageEvent(target, "Page.frameScheduledNavigation", .{
                 .frameId = frame_id,
@@ -3259,6 +3277,45 @@ test "cdp.page: stopLoading cancels an uncommitted root navigation" {
     defer ls.deinit();
     const v = try ls.local.exec("document.readyState === 'complete'", null);
     try testing.expect(v.toBool());
+}
+
+test "cdp.page: a navigation is announced before the one it replaces is canceled" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-REP", .session_id = "SID-REP", .target_id = "TID-REP-000000".*, .url = "hi.html" });
+    const target = try testing.firstTarget(bc);
+    const live = target.mainPage() orelse unreachable;
+
+    try ctx.processMessage(.{ .id = 1, .method = "Page.enable" });
+    try ctx.processMessage(.{ .id = 2, .method = "Network.enable" });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+
+    for ([_][]const u8{ "location = 'hi.html?delay_ms=1000'", "location = 'hi.html?replaced'" }) |script| {
+        const frame = target.mainFrame() orelse unreachable;
+        {
+            var ls: js.Local.Scope = undefined;
+            frame.js.localScope(&ls);
+            defer ls.deinit();
+            _ = try ls.local.exec(script, null);
+        }
+        while (try bc.session.processQueuedNavigation()) {}
+        try testing.expect(bc.session.replacementOf(live) != null);
+    }
+    try testing.waitForPage(bc);
+    try ctx.expectSentEvent("Page.frameNavigated", .{ .frame = .{ .url = "http://127.0.0.1:9582/src/browser/tests/hi.html?replaced" } }, .{});
+
+    var announced: ?usize = null;
+    var canceled: ?usize = null;
+    for (ctx.received_raw.items, 0..) |message, i| {
+        if (canceled == null and std.mem.indexOf(u8, message, "Network.loadingFailed") != null) {
+            canceled = i;
+        }
+        if (announced == null and std.mem.indexOf(u8, message, "Page.frameRequestedNavigation") != null and std.mem.indexOf(u8, message, "?replaced") != null) {
+            announced = i;
+        }
+    }
+    try testing.expect(announced.? < canceled.?);
 }
 
 test "cdp.page: Fetch.failRequest on a script navigation" {
