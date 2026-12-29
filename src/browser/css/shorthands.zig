@@ -64,6 +64,10 @@ const table = [_]Shorthand{
     .{ .name = .flex, .longhands = &.{ .@"flex-grow", .@"flex-shrink", .@"flex-basis" } },
     .{ .name = .@"flex-flow", .longhands = &.{ .@"flex-direction", .@"flex-wrap" } },
     .{ .name = .gap, .longhands = &.{ .@"row-gap", .@"column-gap" } },
+    .{ .name = .@"padding-inline", .longhands = &.{ .@"padding-inline-start", .@"padding-inline-end" } },
+    .{ .name = .@"padding-block", .longhands = &.{ .@"padding-block-start", .@"padding-block-end" } },
+    .{ .name = .@"margin-inline", .longhands = &.{ .@"margin-inline-start", .@"margin-inline-end" } },
+    .{ .name = .@"margin-block", .longhands = &.{ .@"margin-block-start", .@"margin-block-end" } },
     .{ .name = .border, .longhands = &border_longhands },
     .{ .name = .@"border-top", .longhands = &.{ .@"border-top-width", .@"border-top-style", .@"border-top-color" } },
     .{ .name = .@"border-right", .longhands = &.{ .@"border-right-width", .@"border-right-style", .@"border-right-color" } },
@@ -73,11 +77,7 @@ const table = [_]Shorthand{
     .{ .name = .background, .longhands = &background_longhands },
     .{ .name = .@"background-position", .longhands = &.{ .@"background-position-x", .@"background-position-y" } },
     .{ .name = .padding, .longhands = &.{ .@"padding-top", .@"padding-right", .@"padding-bottom", .@"padding-left" } },
-    .{ .name = .@"padding-inline", .longhands = &.{ .@"padding-left", .@"padding-right" } },
-    .{ .name = .@"padding-block", .longhands = &.{ .@"padding-top", .@"padding-bottom" } },
     .{ .name = .margin, .longhands = &.{ .@"margin-top", .@"margin-right", .@"margin-bottom", .@"margin-left" } },
-    .{ .name = .@"margin-inline", .longhands = &.{ .@"margin-left", .@"margin-right" } },
-    .{ .name = .@"margin-block", .longhands = &.{ .@"margin-top", .@"margin-bottom" } },
     .{ .name = .inset, .longhands = &.{ .top, .right, .bottom, .left } },
     .{ .name = .@"inset-inline", .longhands = &.{ .left, .right } },
     .{ .name = .@"inset-block", .longhands = &.{ .top, .bottom } },
@@ -181,12 +181,12 @@ pub fn longhand(shorthand: Id, id: Id, value: []const u8) ?[]const u8 {
         .flex => flex(id, trimmed),
         .@"flex-flow" => flexFlow(id, trimmed),
         .gap => gap(id, trimmed),
+        .@"padding-inline" => logicalPair(id, .@"padding-inline-start", .@"padding-inline-end", trimmed),
+        .@"padding-block" => logicalPair(id, .@"padding-block-start", .@"padding-block-end", trimmed),
+        .@"margin-inline" => logicalPair(id, .@"margin-inline-start", .@"margin-inline-end", trimmed),
+        .@"margin-block" => logicalPair(id, .@"margin-block-start", .@"margin-block-end", trimmed),
         .padding => boxFour(id, .@"padding-top", .@"padding-right", .@"padding-bottom", .@"padding-left", trimmed),
-        .@"padding-inline" => logicalPair(id, .@"padding-left", .@"padding-right", trimmed),
-        .@"padding-block" => logicalPair(id, .@"padding-top", .@"padding-bottom", trimmed),
         .margin => boxFour(id, .@"margin-top", .@"margin-right", .@"margin-bottom", .@"margin-left", trimmed),
-        .@"margin-inline" => logicalPair(id, .@"margin-left", .@"margin-right", trimmed),
-        .@"margin-block" => logicalPair(id, .@"margin-top", .@"margin-bottom", trimmed),
         .inset => boxFour(id, .top, .right, .bottom, .left, trimmed),
         .@"inset-inline" => logicalPair(id, .left, .right, trimmed),
         .@"inset-block" => logicalPair(id, .top, .bottom, trimmed),
@@ -1180,9 +1180,12 @@ test "shorthands: box four-side padding margin inset" {
     try testing.expectEqualStrings("0", longhand(.padding, .@"padding-right", pad).?);
     try testing.expectEqualStrings("calc(20px + 12px)", longhand(.padding, .@"padding-bottom", pad).?);
     try testing.expectEqualStrings("clamp(24px, 4vw, 48px)", longhand(.padding, .@"padding-left", pad).?);
-    try testing.expectEqualSlices(Id, &.{ .padding, .@"padding-inline" }, covering(.@"padding-left"));
-    try testing.expectEqualSlices(Id, &.{ .padding, .@"padding-block" }, covering(.@"padding-top"));
-    try testing.expect(overrides(.padding, .@"padding-inline"));
+    try testing.expectEqualSlices(Id, &.{.padding}, covering(.@"padding-left"));
+    try testing.expectEqualSlices(Id, &.{.@"padding-block"}, covering(.@"padding-block-start"));
+    // The logical sides are the cascade's to match (see Cascade.sideAlias)
+    try testing.expect(overrides(.padding, .@"padding-inline") == false);
+    try testing.expectEqualStrings("2px", longhand(.@"padding-inline", .@"padding-inline-end", "1px 2px").?);
+    try testing.expectEqual(null, longhand(.@"padding-inline", .@"padding-inline-end", "1px bogus"));
 
     try testing.expectEqualStrings("-40px", longhand(.margin, .@"margin-left", "0 -40px").?);
     try testing.expectEqualStrings("auto", longhand(.margin, .@"margin-right", "12px auto 8px").?);

@@ -1193,13 +1193,14 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
         .lang => &.{"lang"},
         .disabled, .enabled => &.{"disabled"},
         .checked => &.{ "checked", "selected" },
-        .default => &.{ "checked", "selected", "form" },
+        .default => &.{ "checked", "selected", "form", "command", "commandfor" },
         .required, .optional => &.{ "required", "readonly", "disabled" },
         .read_only, .read_write => &.{ "readonly", "disabled", "contenteditable" },
         // Constraint validation (ValidityState); a form or fieldset checks
         // the controls under it, name groups radios. checked, selected and
         // value set a control's state while the user hasn't touched it.
-        .valid, .invalid, .in_range, .out_of_range => &.{ "required", "readonly", "disabled", "pattern", "min", "max", "step", "minlength", "maxlength", "multiple", "value", "checked", "selected", "form", "name" },
+        // command and commandfor make a button no submit button.
+        .valid, .invalid, .in_range, .out_of_range => &.{ "required", "readonly", "disabled", "pattern", "min", "max", "step", "minlength", "maxlength", "multiple", "value", "checked", "selected", "form", "name", "command", "commandfor" },
         // Element state, the tree, or always_read (:target reads id)
         .modal, .popover_open, .indeterminate, .placeholder_shown, .hover, .active, .focus, .focus_within, .focus_visible, .visited, .host, .target, .root, .scope, .empty, .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .defined => &.{},
         // Walked by collectCompoundAttributeNames
@@ -2405,6 +2406,12 @@ fn ownValuesChanged(self: *StyleManager, el: *Element, groups: Memos) ?OwnChange
                 .enclosure => self.enclosure.ownProps(self.arena.allocator(), el, frame),
                 .layout, .heights => comptime unreachable,
             };
+            if (comptime @field(Memo, field) == .visibility) {
+                if (old.rtl != new.rtl) {
+                    // The logical sides below it change with it
+                    return null;
+                }
+            }
             const changed = if (@typeInfo(G.Computed).@"struct".backing_integer) |Bits|
                 @as(Bits, @bitCast(old)) != @as(Bits, @bitCast(new))
             else
@@ -3368,6 +3375,10 @@ pub fn inlineStyleWritten(self: *StyleManager, el: *Element, id: properties.Id) 
         }
         return self.customChanged(el, reach);
     }
+    if (id == .direction) {
+        // It picks the side each logical property sets, here and below
+        return false;
+    }
     var reach = propertyReach(id);
     if (reach.contains(.container) and self.queriesContainers()) {
         // What finds el as its container is under it
@@ -3409,6 +3420,9 @@ pub fn styleAttributeChanged(self: *StyleManager, el: *Element, old: ?[]const u8
     if (self.rulesPending() or self.style_readers.matches(el, self.frame)) {
         return false;
     }
+    if (declaresDirection(old) or declaresDirection(new)) {
+        return false;
+    }
     var reach: Memos = .empty;
     var it = declaredReach(old).unionWith(declaredReach(new)).iterator();
     while (it.next()) |memo| {
@@ -3428,6 +3442,17 @@ pub fn styleAttributeChanged(self: *StyleManager, el: *Element, old: ?[]const u8
     }
     self.invalidateInline(el, reach, true);
     return self.customChanged(el, custom_reach);
+}
+
+// See inlineStyleWritten
+fn declaresDirection(text: ?[]const u8) bool {
+    var it = CssParser.parseDeclarationsList(text orelse "");
+    while (it.next()) |declaration| {
+        if (std.ascii.eqlIgnoreCase(declaration.name, "direction")) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // What the custom properties `text` declares reach, those `other` declares
@@ -11068,6 +11093,36 @@ const Geometry = struct {
     const Declared = struct {
         const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "min-height", "max-height", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "flex", "flex-grow", "flex-shrink", "flex-basis", "margin", "margin-inline", "margin-block", "margin-left", "margin-right", "margin-top", "margin-bottom", "margin-inline-start", "margin-inline-end", "margin-block-start", "margin-block-end", "inset", "inset-inline", "left", "right", "inset-inline-start", "inset-inline-end", "inset-block", "top", "bottom", "inset-block-start", "inset-block-end", "z-index", "padding", "padding-inline", "padding-block", "padding-top", "padding-right", "padding-bottom", "padding-left", "padding-inline-start", "padding-inline-end", "padding-block-start", "padding-block-end", "box-sizing", "aspect-ratio", "clear" };
 
+        // The unitless lengths of quirks mode are let through: apply reads
+        // them as px in any
+        pub fn accepts(id: properties.Id, value: []const u8) bool {
+            return switch (id) {
+                .@"margin-top",
+                .@"margin-right",
+                .@"margin-bottom",
+                .@"margin-left",
+                .@"margin-inline-start",
+                .@"margin-inline-end",
+                .@"margin-block-start",
+                .@"margin-block-end",
+                .@"padding-top",
+                .@"padding-right",
+                .@"padding-bottom",
+                .@"padding-left",
+                .@"padding-inline-start",
+                .@"padding-inline-end",
+                .@"padding-block-start",
+                .@"padding-block-end",
+                .@"inset-inline-start",
+                .@"inset-inline-end",
+                .@"inset-block-start",
+                .@"inset-block-end",
+                => grammar.accepts(id, value, .quirks),
+                .@"margin-inline", .@"margin-block", .@"padding-inline", .@"padding-block", .@"inset-inline", .@"inset-block" => shorthands.accepts(id, value),
+                else => true,
+            };
+        }
+
         // z-index only orders a hit. A left or a right is cached when the
         // other side pins the box too (see insetOnlyMoves).
         const reaches = [_]Reach.Field{
@@ -11562,7 +11617,13 @@ const Geometry = struct {
         if (p.min_height.percentage() != null or p.max_height.percentage() != null or p.min_height.unit == .expr or p.max_height.unit == .expr) {
             frame._style_manager.has_percent_height_limit = true;
         }
-        if (uaEdges(el, frame)) |ua| {
+        if (uaEdges(el, frame)) |left_to_right| {
+            var ua = left_to_right;
+            const same_sides = std.meta.eql(ua.margin[1], ua.margin[3]) and std.meta.eql(ua.padding[1], ua.padding[3]);
+            if (same_sides == false and frame._style_manager.isRtl(el)) {
+                std.mem.swap(Length, &ua.margin[1], &ua.margin[3]);
+                std.mem.swap(Length, &ua.padding[1], &ua.padding[3]);
+            }
             const margin_prios = [4]u64{ priorities.get(.margin_top), side_priorities[1], priorities.get(.margin_bottom), side_priorities[0] };
             const padding_prios = [4]u64{ priorities.get(.padding_top), side_priorities[3], priorities.get(.padding_bottom), side_priorities[2] };
             inline for (.{ "top", "right", "bottom", "left" }, 0..) |side, i| {
@@ -13219,7 +13280,12 @@ const Grid = struct {
                     for (text, 0..) |c, i| {
                         switch (c) {
                             '(' => depth += 1,
-                            ')' => depth -|= 1,
+                            ')' => {
+                                depth -|= 1;
+                                // Minified, the next one can follow it:
+                                // minmax(0,1fr)minmax(0,1fr)
+                                if (depth == 0) break :blk i + 1;
+                            },
                             '[', '"', '\'' => if (depth == 0) break :blk i,
                             else => if (depth == 0 and std.ascii.isWhitespace(c)) break :blk i,
                         }
@@ -13822,6 +13888,19 @@ const Declarations = struct {
     container: Container.Declared = .{},
     transform: Transform.Declared = .{},
     enclosure: Enclosure.Declared = .{},
+
+    // A sheet's invalid value is dropped as an inline style's is
+    pub fn accepts(id: properties.Id, value: []const u8) bool {
+        inline for (group_fields) |field| {
+            const GroupDeclared = @FieldType(Declarations, field);
+            if (comptime @hasDecl(GroupDeclared, "accepts")) {
+                if (GroupDeclared.accepts(id, value) == false) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 
     fn apply(self: *Declarations, id: properties.Id, value: []const u8) void {
         inline for (group_fields) |field| {
@@ -14492,9 +14571,10 @@ fn substitutedFor(self: *StyleManager, allocator: Allocator, el: *Element, pseud
         }
     }
     // Invalid once substituted, the declaration still wins: as `unset`
+    const as = declared.as orelse id;
     const value = if (declared.shorthand) |shorthand|
-        shorthands.longhand(shorthand, id, expanded) orelse return Var.invalid
-    else if (grammar.accepts(id, expanded, Cascade.grammarMode(id, self.frame)))
+        shorthands.longhand(shorthand, as, expanded) orelse return Var.invalid
+    else if (grammar.accepts(as, expanded, Cascade.grammarMode(as, self.frame)))
         expanded
     else
         return Var.invalid;

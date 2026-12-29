@@ -66,6 +66,34 @@
   testing.expectEqual(5, measure(
     '<style>.x{padding-inline-start:40px}#a{padding-left:5px}</style><div id=a class=x><b id=b>x</b></div>',
     () => round(rect(one('#b')).left)));
+  testing.expectEqual(5, measure(
+    '<div id=a style="padding-left:5px;padding-inline:bogus"><b id=b>x</b></div>',
+    () => round(rect(one('#b')).left)));
+  testing.expectEqual('5 7 9', measure(
+    '<div id=a style="padding-left:5px;padding-inline-start:-3px"><b id=b>x</b></div><div style="padding-left:7px;padding-left:bogus"><b id=c>x</b></div><div style="margin-left:9px;margin-inline-start:bogus" id=d>x</div>',
+    () => ['#b', '#c', '#d'].map(s => round(rect(one(s)).left)).join(' ')));
+  testing.expectEqual('5 5 40', measure(
+    '<style>#a{padding-left:5px;padding-inline-start:-3px}#b{padding-left:5px;padding-inline:bogus}#c{display:block;display:bogus;margin-left:40px}</style><div id=a><b id=x>x</b></div><div id=b><b id=y>x</b></div><span id=c>x</span>',
+    () => ['#x', '#y', '#c'].map(s => round(rect(one(s)).left)).join(' ')));
+  // A list's own indent too is at its start, wherever that is
+  testing.expectEqual('0 960', measure(
+    '<style>ul{margin:0}</style><ul dir=rtl><li id=a>x</li></ul>',
+    () => round(rect(one('#a')).left) + ' ' + round(rect(one('#a')).width)));
+  testing.expectEqual('40 0 40 0 40', measure(
+    '<style>ul{margin:0}.r{direction:rtl}</style><div id=p><ul><li id=a>x</li></ul></div>',
+    () => {
+      const left = () => round(rect(one('#a')).left);
+      const seen = [left()];
+      one('#p').style.direction = 'rtl';
+      seen.push(left());
+      one('#p').setAttribute('style', '');
+      seen.push(left());
+      one('#p').className = 'r';
+      seen.push(left());
+      one('#p').className = '';
+      seen.push(left());
+      return seen.join(' ');
+    }));
 }
 </script>
 
