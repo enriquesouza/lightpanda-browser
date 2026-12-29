@@ -1379,7 +1379,8 @@ pub const Oracle = struct {
         }
         self.layout_memo.map.clear();
         self.layout_memo.grid_lefts.clear();
-        self.layout_memo = .{ .map = self.layout_memo.map, .grid_lefts = self.layout_memo.grid_lefts };
+        self.layout_memo.lines.clear();
+        self.layout_memo = .{ .map = self.layout_memo.map, .grid_lefts = self.layout_memo.grid_lefts, .lines = self.layout_memo.lines };
         std.mem.swap(LayoutMemo, &sm.layout_memo, &self.layout_memo);
         self.hit_bands.map.clear();
         self.hit_bands = .{ .map = self.hit_bands.map };

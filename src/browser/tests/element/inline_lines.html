@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<meta charset="UTF-8">
+<meta name=lp-mode content=test>
+<script src="../testing.js"></script>
+
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px sans-serif; line-height: 20px; }
+  #host { width: 300px; }
+  .k { display: inline-block; height: 20px; }
+</style>
+
+<body><div id="host"></div>
+
+<script>
+  // More than one line of the host's, less than two
+  const LONG = 'some words that go past the end of the first line here';
+  const host = document.getElementById('host');
+  const one = (selector) => host.querySelector(selector);
+  const rect = (el) => el.getBoundingClientRect();
+  const topOf = (selector) => Math.round(rect(one(selector)).top - rect(host).top);
+  // The lines a box is on, from 0
+  const lines = (selector) => [...one(selector).getClientRects()].map((r) => Math.round((r.top - rect(host).top) / 20)).join();
+  const inside = (selector) => rect(one(selector)).left >= 0 && rect(one(selector)).right <= 300;
+  const at = (x, y) => document.elementFromPoint(x, rect(host).top + y);
+  const show = (html) => { host.innerHTML = html };
+</script>
+
+<script id="afterText">
+{
+  // The link goes on the line the text before it ends on, not past the edge
+  show(`<p style="margin:0">${LONG} <a id=a>a link</a> and more.</p><p id=b style="margin:0">b</p>`);
+  testing.expectEqual('1', lines('#a'));
+  testing.expectEqual(true, inside('#a'));
+  testing.expectEqual(true, rect(one('#a')).left > 0);
+  testing.expectEqual(true, rect(one('p')).height >= 40);
+  testing.expectEqual(rect(one('p')).height, topOf('#b'));
+  const r = rect(one('#a'));
+  testing.expectEqual(one('#a'), at(r.left + r.width / 2, 30));
+}
+</script>
+
+<script id="onOneLine">
+{
+  // What fits isn't broken: a box as wide as its content holds it
+  show('<div id=d style="display:inline-block">one <a id=a>two</a> (<b id=b>three</b>) four</div>');
+  testing.expectEqual(20, rect(one('#d')).height);
+  testing.expectEqual('0', lines('#a'));
+  testing.expectEqual('0', lines('#b'));
+}
+</script>
+
+<script id="severalLines">
+{
+  // One rect for each line it's on, and nothing of it between them
+  show(`<span id=s class=k style="width:200px"></span> <a id=a>${LONG}</a>`);
+  const rects = [...one('#a').getClientRects()];
+  testing.expectEqual(true, rects.length > 1);
+  testing.expectEqual(true, rects[0].left > 200);
+  testing.expectEqual(0, rects[1].left);
+  const around = rect(one('#a'));
+  testing.expectEqual(0, around.left);
+  testing.expectEqual(20 * rects.length, around.height);
+  testing.expectEqual(one('#a'), at(rects[1].left + 5, 30));
+  testing.expectEqual(one('#s'), at(20, 10));
+  testing.expectEqual(1, one('#s').getClientRects().length);
+}
+</script>
+
+<script id="oneAfterTheOther">
+{
+  show('<a id=a>the first link here</a> <a id=b>the second link here</a> <a id=c>the third link here</a> <a id=d>the fourth</a>');
+  for (const selector of ['#a', '#b', '#c', '#d']) {
+    testing.expectEqual(true, inside(selector));
+    for (const r of one(selector).getClientRects()) {
+      // No other one is over it
+      testing.expectEqual(one(selector), document.elementFromPoint(r.left + r.width / 2, r.top + 10));
+    }
+  }
+  testing.expectEqual('0', lines('#a'));
+}
+</script>
+
+<script id="inOneAnother">
+{
+  show(`<span id=s>${LONG} <em id=e>and <a id=a>a link</a></em></span>`);
+  testing.expectEqual('1', lines('#a'));
+  testing.expectEqual('0,1', lines('#s'));
+  testing.expectEqual(true, inside('#a'));
+  testing.expectEqual(true, inside('#s'));
+  testing.expectEqual(true, rect(one('#e')).left < rect(one('#a')).left);
+  testing.expectEqual(40, rect(one('#s')).height);
+}
+</script>
+
+<script id="unbreakable">
+{
+  // No break between a link and the brackets around it, nor in a nowrap one
+  const wide = 'm'.repeat(12);
+  show(`<span class=k style="width:150px"></span> (<a id=a>${wide}</a>)`);
+  testing.expectEqual('1', lines('#a'));
+  testing.expectEqual(true, rect(one('#a')).left > 0);
+  show('<span class=k style="width:200px"></span> <a id=a style="white-space:nowrap">a link that has five words</a> x');
+  testing.expectEqual('1', lines('#a'));
+  testing.expectEqual(0, rect(one('#a')).left);
+}
+</script>
+
+<script id="hardBreaks">
+{
+  // A <br> and a block each start again
+  show(`${LONG} <a id=a>a link</a><br><a id=b>after</a><div id=d>block</div>${LONG} <a id=c>a link</a>`);
+  testing.expectEqual('1', lines('#a'));
+  testing.expectEqual('2', lines('#b'));
+  testing.expectEqual(0, rect(one('#b')).left);
+  testing.expectEqual(60, topOf('#d'));
+  testing.expectEqual('5', lines('#c'));
+  testing.expectEqual(120, rect(host).height);
+}
+</script>
+
+<script id="boxesOnTheLines">
+{
+  show(`${LONG} <span id=k class=k style="width:40px;height:50px"></span><span id=l class=k style="width:290px"></span> <a id=a>x</a>`);
+  testing.expectEqual(20, topOf('#k'));
+  testing.expectEqual(70, topOf('#l'));
+  testing.expectEqual(90, topOf('#a'));
+  testing.expectEqual(110, rect(host).height);
+  // Out of the flow, where it would be
+  show(`${LONG} <a id=a>a link<i id=i style="position:absolute;width:10px;height:10px"></i></a>`);
+  testing.expectEqual(20, topOf('#i'));
+  testing.expectEqual(true, Math.abs(rect(one('#i')).left - rect(one('#a')).right) < 1);
+}
+</script>
+
+<script id="edges">
+{
+  // Padding and margins take room on the line, but don't make it taller
+  show(`<span class=k style="width:240px"></span> <a id=a style="padding:4px 20px;margin:0 10px">x</a> y`);
+  testing.expectEqual(10, rect(one('#a')).left);
+  testing.expectEqual(16, topOf('#a'));
+  testing.expectEqual(28, rect(one('#a')).height);
+  testing.expectEqual(40, rect(host).height);
+}
+</script>
+
+<script id="besideFloat">
+{
+  show(`<span id=f style="float:left;width:100px;height:30px"></span>${LONG} <a id=a>a link</a>`);
+  testing.expectEqual(true, rect(one('#a')).left >= 0 && rect(one('#a')).right <= 300);
+  testing.expectEqual(true, topOf('#a') >= 20);
+}
+</script>
+
+<script id="changes">
+{
+  // A change on the lines, or under a box on them, moves all that follows
+  show(`some words <span id=k class=k style="width:10px"><i id=i class=k style="width:10px"></i></span> <a id=a>a link</a> <a id=b>another</a><p id=p style="margin:0">p</p>`);
+  testing.expectEqual('0 0 20', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  one('#k').style.width = '190px';
+  testing.expectEqual('0,1 1 40', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  one('#k').style.width = '290px';
+  testing.expectEqual('2 2 60', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  one('#k').style.width = 'auto';
+  testing.expectEqual('0 0 20', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  one('#i').style.width = '290px';
+  testing.expectEqual('2 2 60', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  one('#k').style.height = '60px';
+  testing.expectEqual('80 100', `${topOf('#a')} ${topOf('#p')}`);
+  one('#k').remove();
+  testing.expectEqual('0 0 20', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  one('#a').textContent = LONG;
+  testing.expectEqual('0,1 1 40', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  host.style.width = '1000px';
+  testing.expectEqual('0 0 20', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  host.style.width = '';
+  testing.expectEqual('0,1 1 40', `${lines('#a')} ${lines('#b')} ${topOf('#p')}`);
+  one('#b').className = 'k';
+  one('#b').style.height = '45px';
+  testing.expectEqual('0,1 20 65', `${lines('#a')} ${topOf('#b')} ${topOf('#p')}`);
+}
+</script>
+
+<script id="heldByABox">
+{
+  // Content with a box these lines don't take breaks once that box is gone
+  for (const box of ['<span id=o style="display:contents">x</span>', '<b><div id=o>x</div></b>', '<span><span id=o style="display:contents"></span></span>']) {
+    show(`${box} ${LONG} <a id=a>a link</a> <a id=b>${LONG}</a>`);
+    const before = [rect(one('#a')).width, rect(one('#b')).width];
+    testing.expectEqual(true, before[1] > 0);
+    one('#o').remove();
+    const got = `${lines('#a')} ${lines('#b')} ${rect(one('#b')).width} ${rect(one('#b')).height}`;
+    host.innerHTML = host.innerHTML;
+    testing.expectEqual(`${lines('#a')} ${lines('#b')} ${rect(one('#b')).width} ${rect(one('#b')).height}`, got);
+    testing.expectEqual(true, one('#b').getClientRects().length > 1);
+  }
+}
+</script>
+
+<script id="outOfTheFlow">
+{
+  // A box out of the flow is on the line of the word before it, or in its word
+  const at = (selector) => `${Math.round(rect(one(selector)).left)} ${topOf(selector)}`;
+  const FULL = '<span class=k style="width:285px"></span>';
+  const OUT = '<i id=o style="position:absolute">x</i>';
+  const FLOAT = '<span id=f style="float:left;width:290px;height:50px"></span>';
+  for (const [expected, html] of [
+    ['285 0', `${FULL}${OUT}words`],
+    ['0 20', `${FULL}<a>${OUT}words</a>`],
+    ['290 0', `${OUT}${FLOAT}unbreakable`],
+    ['290 0', `${FLOAT}${OUT}unbreakable`],
+    ['290 20', `a<br>${OUT}${FLOAT}unbreakable`],
+  ]) {
+    show(html);
+    testing.expectEqual(expected, at('#o'));
+  }
+
+  // What comes in after it, or grows, moves what it would in a new page
+  const again = (selector) => { const got = at(selector); host.innerHTML = host.innerHTML; testing.expectEqual(at(selector), got); return got };
+  show(`${FULL}${OUT}`);
+  at('#o');
+  one('#o').insertAdjacentHTML('afterend', 'words <a>a link</a>');
+  testing.expectEqual('285 0', again('#o'));
+  show(`words un${OUT}${FLOAT}breakable`);
+  at('#o');
+  one('#f').style.height = '80px';
+  again('#o');
+  show(`<span style="float:right;width:260px;height:20px"></span><span id=k class=k style="width:100px"></span>`);
+  at('#k');
+  host.append(' words');
+  testing.expectEqual('0 20', again('#k'));
+}
+</script>
+
+<script id="breakInside">
+{
+  // A <br> in an inline box ends a line of the block's, whichever of the
+  // boxes there is read first
+  for (const first of ['#p', '#b', '#br', '#s', '#f']) {
+    show(`<p id=p style="margin:0">${LONG} <b id=b><br id=br><span id=s>words</span> <i id=f style="float:left;width:70px;height:20px"></i></b></p>`);
+    topOf(first);
+    testing.expectEqual('60 40 20 40 40', `${rect(one('#p')).height} ${topOf('#b')} ${topOf('#br')} ${topOf('#s')} ${topOf('#f')}`);
+    testing.expectEqual('70 70 0', ['#b', '#s', '#f'].map((s) => rect(one(s)).left).join(' '));
+    testing.expectEqual(true, rect(one('#br')).left > 0);
+  }
+}
+</script>
+
+<script id="overflow">
+{
+  // Lines that wrap don't overflow
+  show(`<div id=d style="overflow:auto">${LONG} <a>a link</a> ${LONG} <a>a link</a></div>`);
+  testing.expectEqual(300, one('#d').scrollWidth);
+  testing.expectEqual(one('#d').clientHeight, one('#d').scrollHeight);
+}
+</script>

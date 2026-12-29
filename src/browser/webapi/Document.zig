@@ -29,6 +29,7 @@ const js = @import("../js/js.zig");
 const PageGroup = @import("../PageGroup.zig");
 const Frame = @import("../Frame.zig");
 const layout = @import("../layout.zig");
+const InlineLines = @import("../InlineLines.zig");
 const Parser = @import("../parser/Parser.zig");
 const StyleManager = @import("../StyleManager.zig");
 const exec_command = @import("../frame/exec_command.zig");
@@ -1245,7 +1246,7 @@ fn hitWalk(self: *Document, comptime scrolled: bool, scrollers: ?[]const layout.
                     // elements contained by the vertical band
                     const l = HitLevel.leftOf(levels.items, element, facts, level, owner, frame);
                     const shown_left = l - shift.x;
-                    inside = x >= shown_left and x <= shown_left + element.boxAxis(frame, .width);
+                    inside = x >= shown_left and x <= shown_left + element.boxAxis(frame, .width) and InlineLines.covers(element, x - shown_left, y - shown_top, owner);
                     left = l;
                 }
                 // Read for a hit only: most boxes the walk visits aren't

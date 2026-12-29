@@ -728,8 +728,10 @@ fn resolveOrigin(bidi: *BiDi, frame: *Frame, source: *const Source, origin: Orig
             };
             const element = node.is(Node.Element) orelse return error.NotAnElement;
             // relative to the element's center, in the context's viewport even
-            // when the element is inside one of its iframes
-            const rect = element.boundingClientRectValues(frame);
+            // when the element is inside one of its iframes. Its first client
+            // rect's: a link over two lines can have none of it in between.
+            const rects = if (element.hasLayoutBox(frame)) try element.clientRectsForVisible(frame.local_arena, frame) else &.{};
+            const rect = if (rects.len == 0) element.boundingClientRectValues(frame) else rects[0];
             const owner = element.ownerFrame(frame) orelse frame;
             const corner = user_input.pointInFrame(owner, frame, rect.x, rect.y);
             return .{ .x = corner.x + rect.width / 2 + x, .y = corner.y + rect.height / 2 + y };

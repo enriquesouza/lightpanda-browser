@@ -22,6 +22,7 @@ const log = lp.log;
 
 const Frame = @import("Frame.zig");
 const GridLayout = @import("GridLayout.zig");
+const InlineLines = @import("InlineLines.zig");
 const LayoutMemo = @import("LayoutMemo.zig");
 const StyleManager = @import("StyleManager.zig");
 
@@ -59,6 +60,12 @@ pub fn boxWidth(self: *Element, owner: *Frame) f64 {
         }
         if (style_manager.gridOf(self)) |grid| {
             break :blk gridItemWidth(self, grid, owner);
+        }
+        if (style_manager.isPlainInline(self)) {
+            // As wide as what it covers of its lines
+            if (InlineLines.placeOf(self, owner)) |place| {
+                break :blk place.width;
+            }
         }
         const edges: Edges = .of(self, .width, true, owner);
         if (style_manager.isFlexRowItem(self)) {
@@ -160,6 +167,11 @@ pub fn queryHeight(self: *Element, owner: *Frame) f64 {
         return edges.inner(boxHeight(self, owner));
     }
     return edges.inner(clampHeight(self, edges.padding, edges, owner));
+}
+
+/// The padding and borders on both sides of the box
+pub fn edgesOf(self: *Element, comptime axis: Element.Axis, owner: *Frame) f64 {
+    return Edges.of(self, axis, true, owner).padding;
 }
 
 /// How far the box's children start from its left (.width) or top (.height)
@@ -548,8 +560,8 @@ pub const ContentMode = enum {
     scrollable,
 };
 
-// What the box, with its margins, adds to its parent's content width.
-fn widthContribution(self: *Element, comptime mode: ContentMode, owner: *Frame) f64 {
+/// What the box, with its margins, adds to its parent's content width.
+pub fn widthContribution(self: *Element, comptime mode: ContentMode, owner: *Frame) f64 {
     const style_manager = &owner._style_manager;
     const own = self.getElementAxis(owner, .width);
     const sizing = style_manager.widthSizing(self);
@@ -1981,6 +1993,15 @@ pub fn contentWidth(self: *Element, comptime mode: ContentMode, owner: *Frame) f
             line = 0;
             continue;
         }
+        if (comptime mode == .scrollable) {
+            if (role == .line and in_row == false) {
+                if (InlineLines.placeOf(el, owner)) |place| {
+                    // The text around it wraps there too
+                    widest = @max(widest, place.run_width);
+                    continue;
+                }
+            }
+        }
         const width = if (child_flow == .row) rowContribution(el, mode, owner) else widthContribution(el, mode, owner);
         if (item_per_line) {
             widest = @max(widest, snapWidth(text.end()), width);
@@ -3132,6 +3153,22 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
     const fill = StyleManager.fill_check.enter(style_manager);
     defer StyleManager.fill_check.exit(fill);
 
+    // Whether the parent is an inline box on several lines. What's in it isn't
+    // cached: a change before the parent can break it elsewhere.
+    const on_lines = style_manager.isPlainInline(parent) and InlineLines.placeOf(parent, owner) != null;
+    var line_top: ?f64 = null;
+    if (on_lines) {
+        if (InlineLines.placeOf(self, owner)) |place| {
+            if (InlineLines.topOf(self, parent, place, owner)) |offset| {
+                if (style_manager.flowRole(self) != .float) {
+                    return .{ .offset = offset };
+                }
+                // Its left is the walk's
+                line_top = offset;
+            }
+        }
+    }
+
     const start = contentStart(parent, .height, owner);
     var flow: Flow = .of(parent, owner);
     if (flow.mode == .grid and style_manager.gridPlaced(parent)) {
@@ -3166,8 +3203,9 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
 
     var next = if (ordered_items) |items| (if (items.len > 0) items[0] else null) else parent.asNode().flatFirstChild(owner);
     // How many children, from the first, have their offset cached. A failed
-    // cache ends it, so a cached prefix never has a hole.
-    var position: u32 = 0;
+    // cache ends it, so a cached prefix never has a hole. On lines, the first
+    // doesn't count, so none is.
+    var position: u32 = if (on_lines) 1 else 0;
     var placed: u32 = 0;
     // A flex column's justify-content (a block flow whose margins don't
     // collapse), and whether an item's auto margin is above the next one
@@ -3176,7 +3214,7 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
     var auto_above = false;
     // Whether the walk started within a line: it doesn't know its height
     var within_line = false;
-    const resume_point = if (ordered_items != null) null else switch (flow.mode) {
+    const resume_point = if (ordered_items != null or on_lines) null else switch (flow.mode) {
         .grid => gridResumePoint(self, parent, owner),
         else => resumePoint(self, parent, flow.gap, owner),
     };
@@ -3198,7 +3236,7 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
     } else if (style_manager.has_pseudo_content) {
         flow.addPseudo(parent, .before, owner);
     }
-    if (ordered_items == null) {
+    if (ordered_items == null and on_lines == false) {
         if (style_manager.layout_memo.flowResume(parent)) |saved| {
             if (saved.position > position and saved.reaches(self, parent, owner)) {
                 within_line = false;
@@ -3255,6 +3293,26 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
             }
             continue;
         }
+        if (flow.mode == .block and (role == .line or role == .out_of_flow)) {
+            if (InlineLines.placeOf(el, owner)) |place| {
+                // All of its lines are one here, as tall as they are. The
+                // next box on them goes on from here too.
+                flow.settle();
+                flow.line = @max(flow.line, place.run_height);
+                if (el == self and position <= placed and within_line == false) {
+                    style_manager.layout_memo.setFlowResume(.{ .parent = parent, .el = el, .position = position, .flow = flow });
+                }
+                const offset = start + flow.offset + (InlineLines.topOf(el, parent, place, owner) orelse 0);
+                if (placed == position and style_manager.layout_memo.setCacheOffset(el, position, offset, Flow.beside_floats)) {
+                    placed += 1;
+                }
+                position += 1;
+                if (el == self) {
+                    return .{ .offset = offset };
+                }
+                continue;
+            }
+        }
         const atomic_inline = flow.mode == .block and role == .line and style_manager.isAtomicInline(el);
         if (el == self and position <= placed and within_line == false and ((flow.floats.len != 0 and flow.floats.bottom() > flow.offset) or flow.atomic_seen or atomic_inline)) {
             // Reading the siblings after it goes on from here, once its
@@ -3277,11 +3335,12 @@ fn placeChild(self: *Element, parent: *Element, owner: *Frame) Placed {
             if (shifts) {
                 return .{ .offset = offset + mainShift(el, parent, owner) };
             }
-            const float = flow.float orelse return .{ .offset = offset };
+            const top = line_top orelse offset;
+            const float = flow.float orelse return .{ .offset = top };
             if (float.el != el) {
-                return .{ .offset = offset };
+                return .{ .offset = top };
             }
-            return .{ .offset = offset, .left = float.rect.left - flow.containing(owner).origin };
+            return .{ .offset = top, .left = float.rect.left - flow.containing(owner).origin };
         }
         flow.advance(el, role, owner);
     }
@@ -4281,6 +4340,12 @@ fn measureContentHeight(self: *Element, owner: *Frame) f64 {
 fn childrenHeight(self: *Element, owner: *Frame) f64 {
     const style_manager = &owner._style_manager;
 
+    if (style_manager.isPlainInline(self)) {
+        if (InlineLines.placeOf(self, owner)) |place| {
+            return @max(0, place.height - edgesOf(self, .height, owner));
+        }
+    }
+
     if (style_manager.flexRow(self)) |row| {
         if (row.wraps) {
             style_manager.layout_memo.setHeightReadsWidth(self);
@@ -4336,6 +4401,13 @@ fn childrenHeight(self: *Element, owner: *Frame) f64 {
                 if (flow.mode == .block and (role == .block or role == .line_break)) {
                     flow.line = @max(flow.line, w.wrappedHeight());
                     w.* = w.fresh();
+                }
+            }
+            if (flow.mode == .block and role == .line) {
+                if (InlineLines.placeOf(el, owner)) |place| {
+                    flow.settle();
+                    flow.line = @max(flow.line, place.run_height);
+                    continue;
                 }
             }
             flow.advance(el, role, owner);

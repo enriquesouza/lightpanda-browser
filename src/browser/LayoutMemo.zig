@@ -24,6 +24,7 @@ const std = @import("std");
 const lp = @import("lightpanda");
 
 const layout = @import("layout.zig");
+const InlineLines = @import("InlineLines.zig");
 const StyleManager = @import("StyleManager.zig");
 
 const Node = @import("webapi/Node.zig");
@@ -64,6 +65,9 @@ unsettled_ordered: std.ArrayList(*Node) = .empty,
 // Where GridLayout put an item across its grid, from setCacheColumn: apart
 // from the entries, since few boxes have one
 grid_lefts: StyleManager.Records(f64) = .{},
+
+// Where the inline boxes on several lines are
+lines: InlineLines.Memo = .{},
 
 // Dropped with the escapes (see Entry.forgetEscapes)
 bottom_margin: ?BottomMargin = null,
@@ -121,7 +125,14 @@ pub const Entry = struct {
         // A descendant evaluated `cqh`/`cqb`/`cqmin`/`cqmax` against this
         // container's block size: changing its height invalidates subtree widths
         reads_container_height: bool = false,
-        _: u3 = 0,
+        // InlineLines broke its inline content into lines, or found that it
+        // fits on one: a change under it can move the boxes on any of them
+        wraps_lines: bool = false,
+        // An inline box in one like that
+        on_lines: bool = false,
+        // A box in it keeps InlineLines from breaking its content: without
+        // that box, its lines can break
+        holds_lines: bool = false,
     };
 
     const Heights = packed struct(u8) {
@@ -284,6 +295,7 @@ pub fn forgetLast(self: *LayoutMemo) void {
     self.bottom_margin = null;
     self.shift_memo = null;
     self.reach_memo = null;
+    self.lines.version = null;
 }
 
 // Whether it holds entries the next read keeps
@@ -680,6 +692,57 @@ pub fn setHeightReadsWidth(self: *LayoutMemo, el: *Element) void {
     }
 }
 
+/// InlineLines read el's inline content (see Entry.Marks.wraps_lines). Its
+/// lines break at its computed width.
+pub fn setWrapsLines(self: *LayoutMemo, el: *Element) void {
+    self.setHeightReadsWidth(el);
+    if (self.map.getPtr(el)) |entry| {
+        entry.marks.wraps_lines = true;
+    }
+}
+
+/// InlineLines left el's inline content alone, for a box that's in it (see
+/// Entry.Marks.holds_lines)
+pub fn setHoldsLines(self: *LayoutMemo, el: *Element) void {
+    if (self.fresh() == false) {
+        return;
+    }
+    if (self.layoutEntry(el)) |entry| {
+        entry.marks.holds_lines = true;
+    } else {
+        // Can't be remembered: the next change drops everything
+        self.unscoped_sizing = true;
+    }
+}
+
+/// el is an inline box there
+pub fn setOnLines(self: *LayoutMemo, el: *Element) void {
+    if (self.fresh() == false) {
+        return;
+    }
+    if (self.layoutEntry(el)) |entry| {
+        entry.marks.on_lines = true;
+    } else {
+        // Can't be remembered: the next change drops everything
+        self.unscoped_sizing = true;
+    }
+}
+
+// A box on `block`'s lines changed: all of them can break elsewhere, and the
+// inline boxes on them change size with that. Its children's offsets are the
+// caller's.
+fn forgetLines(self: *LayoutMemo, block: *Element) void {
+    const sm = self.styleManager();
+    var children: TreeWalker.FlatChildren = .init(block.asNode(), .{ .frame = sm.frame });
+    while (children.next()) |node| {
+        const el = node.is(Element) orelse continue;
+        const entry = self.map.getPtr(el) orelse continue;
+        if (entry.marks.on_lines) {
+            self.dropLayout(node, .{ .widths = true, .heights = true });
+        }
+    }
+}
+
 /// el is a wrapping flex row whose items' offsets are being cached (see
 /// Entry.wraps_items). Returns walksThrough: every walk of the row asks both.
 pub fn setWrapsItems(self: *LayoutMemo, el: *Element) bool {
@@ -1006,8 +1069,16 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
             sm.bumpLayout();
             return;
         };
-        if (index) |i| {
+        if (entry.marks.wraps_lines and sm.flowRole(child) == .float) {
+            // A word it's in the middle of can go below it, with a box out of
+            // the flow that's in the word too, placed or not
+            self.forgetOffsetsFrom(parent, 0, parent.asNode().flatFirstChild(sm.frame), null);
+        } else if (index) |i| {
             self.forgetOffsetsFrom(parent, i + 1, self.nextInFlow(child.asNode(), parent), null);
+        }
+        if (entry.marks.wraps_lines) {
+            // A taller line, or a longer float: what's before it stays
+            self.forgetLines(parent);
         }
         entry.drop(.content_height);
         entry.forgetEscapes();
@@ -1016,8 +1087,9 @@ pub fn heightWritten(self: *LayoutMemo, el: *Element) void {
         }
         // html and body take the document's height, so they never stop it,
         // nor does a display: contents parent: its children are its box
-        // parent's (see layout.throughBox)
-        if (parent.isRootContainer() == false and sm.generatesBox(parent)) {
+        // parent's (see layout.throughBox), nor an inline box: they're on its
+        // block's lines
+        if (parent.isRootContainer() == false and entry.marks.on_lines == false and sm.generatesBox(parent)) {
             if (parent.getElementAxis(sm.frame, .height).explicit and sm.hasSizedBasis(parent) == false) {
                 return;
             }
@@ -1175,6 +1247,14 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
         if (self.map.getPtr(el)) |entry| {
             if (entry.marks.sizes_others) {
                 sizing = el;
+            }
+            if (entry.marks.wraps_lines or entry.marks.holds_lines) {
+                // Where its lines break follows the widths on them, whatever
+                // the heights
+                from = 0;
+                first = el.asNode().flatFirstChild(sm.frame);
+                heights = true;
+                self.forgetLines(el);
             }
             if (direct) {
                 if (entry.marks.grid != .unknown) {

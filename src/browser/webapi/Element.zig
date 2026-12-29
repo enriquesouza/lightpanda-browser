@@ -23,6 +23,7 @@ const js = @import("../js/js.zig");
 const dump = @import("../dump.zig");
 const Frame = @import("../Frame.zig");
 const layout = @import("../layout.zig");
+const InlineLines = @import("../InlineLines.zig");
 const Factory = @import("../Factory.zig");
 const StyleManager = @import("../StyleManager.zig");
 const user_input = @import("../frame/user_input.zig");
@@ -1984,6 +1985,29 @@ pub fn boundingClientRectValuesForVisible(self: *Element, frame: *Frame) DOMRect
     };
 }
 
+/// The client rects of a box that's visible: one, but for an inline box that
+/// goes on over several lines.
+pub fn clientRectsForVisible(self: *Element, allocator: Allocator, frame: *Frame) ![]DOMRect.Data {
+    const around = self.boundingClientRectValuesForVisible(frame);
+    if (self.ownerFrame(frame)) |owner| {
+        if (try InlineLines.piecesOf(self, allocator, owner)) |pieces| {
+            const rects = try allocator.alloc(DOMRect.Data, pieces.len);
+            for (rects, pieces) |*rect, piece| {
+                rect.* = .{
+                    .x = around.x + piece.left,
+                    .y = around.y + piece.top,
+                    .width = piece.right - piece.left,
+                    .height = piece.bottom - piece.top,
+                };
+            }
+            return rects;
+        }
+    }
+    const rects = try allocator.alloc(DOMRect.Data, 1);
+    rects[0] = around;
+    return rects;
+}
+
 // Client rects are viewport-relative: offset the faux-layout document
 // position by the owning window's scroll position.
 pub fn clientOrigin(self: *Element, frame: *Frame) struct { x: f64, y: f64 } {
@@ -2420,6 +2444,14 @@ pub const LineCursor = struct {
     /// `node` is a child of the parent, at or after the last one asked for.
     pub fn offsetOf(self: *LineCursor, node: *Node, owner: *Frame) f64 {
         const style_manager = &owner._style_manager;
+        if (self.mode == .line) {
+            if (node.is(Element)) |el| {
+                // Its line isn't the parent's only one
+                if (InlineLines.leftOf(el, owner)) |x| {
+                    return x;
+                }
+            }
+        }
         if (self.mode == .row) {
             if (self.text) |t| {
                 if (style_manager.wrappingRow(t.parent)) |row| {
@@ -3674,8 +3706,11 @@ pub const JsApi = struct {
             if (!self.hasLayoutBox(frame)) {
                 return &.{};
             }
-            const rects = try frame.local_arena.alloc(js.NoIdentity(DOMRect), 1);
-            rects[0] = .wrap(try DOMRect.create(self.boundingClientRectValuesForVisible(frame), frame._factory));
+            const values = try self.clientRectsForVisible(frame.local_arena, frame);
+            const rects = try frame.local_arena.alloc(js.NoIdentity(DOMRect), values.len);
+            for (rects, values) |*rect, value| {
+                rect.* = .wrap(try DOMRect.create(value, frame._factory));
+            }
             return rects;
         }
     }.wrap, .{});

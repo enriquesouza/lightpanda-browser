@@ -568,11 +568,22 @@ fn getContentQuads(cmd: *CDP.Command) !void {
     // Most likely document would require some hierachgy in the renderer. It is left unimplemented till we have a good example.
     // Elements like SVGElement may have multiple quads.
 
+    if (node.dom.is(DOMNode.Element)) |element| {
+        if (!element.hasLayoutBox(frame)) {
+            return cmd.sendError(-32000, "Could not compute content quads.", .{});
+        }
+        // One for each line an inline box is on: a click aims at the first
+        const rects = try element.clientRectsForVisible(cmd.arena, frame);
+        const quads = try cmd.arena.alloc(Quad, rects.len);
+        for (quads, rects) |*quad, rect| {
+            quad.* = rectToQuad(toTopViewport(rect, element.asNode(), frame));
+        }
+        return cmd.sendResult(.{ .quads = quads }, .{});
+    }
+
     // Text gives one quad: the bounding box of all its lines. Chrome gives
     // one quad per line, but the layout only measures the whole box.
-    const rect = if (node.dom.is(DOMNode.Element)) |element|
-        viewportRect(element, frame) orelse return cmd.sendError(-32000, "Could not compute content quads.", .{})
-    else if (node.dom.is(DOMNode.CData.Text)) |text|
+    const rect = if (node.dom.is(DOMNode.CData.Text)) |text|
         textViewportRect(text, frame) orelse return cmd.sendError(-32000, "Could not compute content quads.", .{})
     else
         return cmd.sendError(-32000, "Could not compute content quads.", .{});
@@ -1754,6 +1765,33 @@ test "cdp.dom: getContentQuads of a text node in a nested iframe is in the top-l
     const right = x + rect.width;
     const bottom = y + rect.height;
     try ctx.expectSentResult(.{ .quads = &[_]Quad{.{ x, y, right, y, right, bottom, x, bottom }} }, .{ .id = 1 });
+}
+
+test "cdp.dom: getContentQuads gives one quad for each line an inline box is on" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const bc = try ctx.loadBrowserContext(.{ .url = "input_mouse_frames.html" });
+    const main = (try testing.firstTarget(bc)).mainFrame().?;
+    {
+        var ls: js.Local.Scope = undefined;
+        main.js.localScope(&ls);
+        defer ls.deinit();
+        _ = try ls.local.compileAndRun(
+            \\document.body.innerHTML = '<p style="position:absolute;left:0;top:0;margin:0;width:200px;line-height:20px">' +
+            \\  '<span style="display:inline-block;width:150px;height:20px"></span><a id=a>on two of the lines</a></p>';
+        , null);
+    }
+
+    const node = try (try testing.firstTarget(bc)).node_registry.register(main.document.getElementById("a").?.asNode());
+    try ctx.processMessage(.{ .id = 1, .method = "DOM.getContentQuads", .params = .{ .nodeId = node.id } });
+    const quads = (try testing.sentResult(&ctx, 1)).get("quads").?.array.items;
+    try testing.expectEqual(2, quads.len);
+    // From the box before it on the first line, from the left on the next one
+    try testing.expectEqual(150, quads[0].array.items[0].integer);
+    try testing.expectEqual(0, quads[0].array.items[1].integer);
+    try testing.expectEqual(0, quads[1].array.items[0].integer);
+    try testing.expectEqual(20, quads[1].array.items[1].integer);
 }
 
 test "cdp.dom: getBoxModel" {
