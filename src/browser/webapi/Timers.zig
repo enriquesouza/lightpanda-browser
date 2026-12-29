@@ -213,6 +213,19 @@ pub fn schedule(
 // during interactive gestures (e.g. MapLibre dragPan / scrollZoom).
 pub fn onUserInput(self: *Timers) void {
     self._raf_depth = @min(self._raf_depth, BLOCKING_NESTING);
+
+    // A loop's depth is its next frame's, already waiting
+    var it = self._callbacks.valueIterator();
+    while (it.next()) |entry| {
+        const callback = entry.*;
+        if (callback.raf_depth <= BLOCKING_NESTING) {
+            continue;
+        }
+        if (callback.raf_depth > RAF_IDLE_NESTING) {
+            callback.exec.js.scheduler.hasten(callback, RAF_THROTTLE_MS);
+        }
+        callback.raf_depth = BLOCKING_NESTING;
+    }
 }
 
 // The scheduler was reset, which finalized every pending callback.
@@ -474,6 +487,34 @@ test "Timers: requestAnimationFrame delay steps" {
         try testing.expect(run_at >= before + case.delay);
         try testing.expect(run_at <= after + case.delay);
     }
+}
+
+test "Timers: user input wakes an idle requestAnimationFrame loop" {
+    var page = try testing.pageTest("mcp_actions.html", .{});
+    defer page.close();
+    const frame = page.frame().?;
+    const timers = &frame.window._timers;
+
+    timers._raf_depth = RAF_IDLE_NESTING;
+    try evalTest(frame, void,
+        \\window._frames = 0;
+        \\requestAnimationFrame(function step() {
+        \\  window._frames++;
+        \\  requestAnimationFrame(step);
+        \\});
+    );
+    timers._raf_depth = 0;
+
+    timers.onUserInput();
+    const now = lp.datetime.milliTimestamp(.boot);
+    const run_at = frame.js.scheduler.nextTimedRunAt() orelse return error.MissingRaf;
+    try testing.expect(run_at <= now + RAF_THROTTLE_MS);
+
+    // It stays awake: ten more frames at the idle rate would take 2.5 seconds
+    var runner = page.session.runner(.{});
+    try runner.waitForScript(page.frame_id, "window._frames >= 10", 1000);
+    const depth = pendingRafDepth(timers) orelse return error.MissingRaf;
+    try testing.expect(depth > BLOCKING_NESTING and depth < RAF_IDLE_NESTING);
 }
 
 test "Timers: awaited requestAnimationFrame chain stays tracked for settled" {

@@ -144,6 +144,22 @@ fn attribute(self: *Scheduler, run_in_ms: u32, opts: AddOpts) struct { Attributi
     return .{ tag, self.settle.hold(tag) };
 }
 
+/// Runs the timed task added with `ctx` in at most `run_in_ms`.
+pub fn hasten(self: *Scheduler, ctx: *anyopaque, run_in_ms: u32) void {
+    const run_at = lp.datetime.milliTimestamp(.boot) + run_in_ms;
+    for (self.timed.items) |task| {
+        if (task.ctx != ctx) {
+            continue;
+        }
+        if (task.runAt() > run_at) {
+            var sooner = task;
+            sooner.key = self.nextKey(run_at);
+            self.timed.update(task, sooner) catch unreachable;
+        }
+        return;
+    }
+}
+
 fn runTask(self: *Scheduler, task: *Task) !?u32 {
     const scope = self.attribution.enter(task.tag);
     defer scope.exit();
