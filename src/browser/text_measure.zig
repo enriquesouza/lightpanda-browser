@@ -22,6 +22,10 @@ const std = @import("std");
 // scripts, apply kerning, or select fonts; a real shaping backend can replace
 // this module without changing SVGTextContentElement.
 
+/// A character's width, in em. Spaces, wide and zero-width characters have
+/// their own (see advance).
+pub const char_width: f64 = 0.56;
+
 // Character counts and indices are UTF-16 code units, to match DOM string
 // semantics: an astral codepoint is two addressable characters in browsers.
 pub fn utf16Length(text: []const u8) u32 {
@@ -205,7 +209,7 @@ pub const LineWrap = struct {
 // Helvetica / system-ui, so narrow glyphs ('.', 'i', 'l', 't', 'r', ' ') do
 // not over-inflate inline/flex layouts compared to real browsers.
 const ascii_advance: [128]f64 = blk: {
-    var t: [128]f64 = @splat(0.56);
+    var t: [128]f64 = @splat(char_width);
     t['\n'] = 0;
     t['\r'] = 0;
     t['\t'] = 1.32;
@@ -240,7 +244,7 @@ fn advance(codepoint: u21, font_size: f64) f64 {
     if ((codepoint >= 0x00ec and codepoint <= 0x00ef) or (codepoint >= 0x00cc and codepoint <= 0x00cf)) {
         return font_size * 0.28;
     }
-    return font_size * 0.56;
+    return font_size * char_width;
 }
 
 fn isZeroWidth(codepoint: u21) bool {

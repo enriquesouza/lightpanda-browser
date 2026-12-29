@@ -94,10 +94,9 @@ _current_script: ?*Element.Html.Script = null,
 _current_script_is_module: bool = false,
 _ids: IdMap,
 _active_element: ?*Element = null,
-// True when `_active_element` should match `:focus-visible` (keyboard focus,
-// text-entry controls, or script focus before any pointer interaction).
-_focus_visible: bool = false,
-_last_input_pointer: bool = false,
+// Whether a mouse press last moved focus, and no key since: the focused element
+// then matches :focus-visible only for some controls, as in Chrome.
+_mouse_focus: bool = false,
 _style_sheets: ?*StyleSheetList = null,
 _implementation: ?*DOMImplementation = null,
 _fonts: ?*FontFaceSet = null,
@@ -668,7 +667,7 @@ pub fn animationsIn(self: *const Document, root: *const Node, subtree: bool, fra
 
     var result: std.ArrayList(*Animation) = .empty;
     for (self._animations.items) |animation| {
-        switch (animation._playState) {
+        switch (animation._play_state) {
             .running, .paused => {},
             .idle, .finished => continue,
         }
@@ -933,26 +932,12 @@ fn focusedHost(self: *Document) ?*Element {
 /// Focus takes part in the cascade (`:focus`, `:focus-within`, `:focus-visible`),
 /// so every write to `_active_element` has to go through here to stamp the style version.
 pub fn setActiveElement(self: *Document, element: ?*Element, frame: *Frame) void {
-    const visible = if (element != null) !self._last_input_pointer else false;
-    self.setActiveElementWithFocusVisible(element, visible, frame);
-}
-
-pub fn setActiveElementWithFocusVisible(self: *Document, element: ?*Element, focus_visible: bool, frame: *Frame) void {
-    const next_visible = if (element != null) focus_visible else false;
-    if (self._active_element == element and self._focus_visible == next_visible) {
+    if (self._active_element == element) {
         return;
     }
     const old = self._active_element;
     self._active_element = element;
-    self._focus_visible = next_visible;
     Frame.change.focusChanged(old, element, frame);
-}
-
-pub fn setFocusVisible(self: *Document, visible: bool, frame: *Frame) void {
-    if (self._active_element == null) return;
-    if (self._focus_visible == visible) return;
-    self._focus_visible = visible;
-    Frame.change.focusChanged(self._active_element, self._active_element, frame);
 }
 
 pub fn getStyleSheets(self: *Document, frame: *Frame) !*StyleSheetList {
@@ -1852,13 +1837,11 @@ fn writeInternal(self: *Document, text: []const []const u8, append_newline: bool
     const html = blk: {
         var joined: std.ArrayList(u8) = .empty;
         for (text) |str| {
-            // Scratch buffer, consumed synchronously below. Keep it on the
-            // active (calling) frame's call_arena: a script run by the parse
-            // could reset the document frame's call_arena underfoot.
-            try joined.appendSlice(call_frame.call_arena, str);
+            // Not local_arena: the parse can run scripts.
+            try joined.appendSlice(frame.call_arena, str);
         }
         if (append_newline) {
-            try joined.append(call_frame.call_arena, '\n');
+            try joined.append(frame.call_arena, '\n');
         }
         break :blk joined.items;
     };

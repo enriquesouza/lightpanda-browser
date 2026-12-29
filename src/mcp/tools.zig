@@ -271,7 +271,13 @@ fn dispatchBrowserTool(
     if (Server.clearTerminated(active) == .heap_limit) {
         return sendToolResult(server, id, terminatedResult(.heap_limit));
     }
-    var result = browser_tools.call(arena, active.session, &active.registry, name, arguments, .{ .inline_image = true, .nav_note = true, .page_tools_seen = &active.page_tools_seen, .tree_seen = &active.tree_seen, .source = .mcp }) catch |err| {
+    // Only advertise WebMCP tools when callPageTool is enabled; otherwise --tools
+    // exclusions would still surface untrusted page tool descriptions and point at a disabled tool.
+    const page_tools_seen = if (server.enabled_tools.isSet(comptime indexOf(@tagName(BrowserTool.callPageTool)).?))
+        &active.page_tools_seen
+    else
+        null;
+    var result = browser_tools.call(arena, active.session, &active.registry, name, arguments, .{ .inline_image = true, .nav_note = true, .page_tools_seen = page_tools_seen, .tree_seen = &active.tree_seen, .source = .mcp }) catch |err| {
         switch (Server.clearTerminated(active)) {
             .none => {},
             else => |kind| return sendToolResult(server, id, terminatedResult(kind)),
@@ -312,9 +318,10 @@ fn terminatedResult(kind: Server.Termination) browser_tools.ToolResult {
 
 fn sendToolResult(server: *Server, id: std.json.Value, result: browser_tools.ToolResult) !void {
     const error_code: ?[]const u8 = if (result.errorCode()) |code| @tagName(code) else null;
-    const meta: ?protocol.ResultMeta = if (result.search_engine != null or error_code != null) .{
+    const meta: ?protocol.ResultMeta = if (result.search_engine != null or error_code != null or result.truncated_note != null) .{
         .@"io.lightpanda/searchEngine" = result.search_engine,
         .@"io.lightpanda/errorCode" = error_code,
+        .@"io.lightpanda/truncated" = if (result.truncated_note != null) true else null,
     } else null;
     if (result.image) |image| {
         const Content = struct { protocol.ImageContent(lp.screenshot.Prepared), protocol.TextContent([]const u8) };
@@ -325,16 +332,31 @@ fn sendToolResult(server: *Server, id: std.json.Value, result: browser_tools.Too
         });
     }
     const Content = []const protocol.TextContent([]const u8);
+    if (result.truncated_note) |note| {
+        const content = [_]protocol.TextContent([]const u8){ .{ .text = result.text }, .{ .text = note } };
+        return sendTextResult(server, id, Content, &content, result, meta);
+    }
     const content = [_]protocol.TextContent([]const u8){.{ .text = result.text }};
+    return sendTextResult(server, id, Content, &content, result, meta);
+}
+
+fn sendTextResult(
+    server: *Server,
+    id: std.json.Value,
+    comptime Content: type,
+    content: Content,
+    result: browser_tools.ToolResult,
+    meta: ?protocol.ResultMeta,
+) !void {
     if (result.page_state) |page_state| {
         return server.sendResult(id, protocol.StructuredCallToolResult(Content, browser_tools.PageState){
-            .content = &content,
+            .content = content,
             .structuredContent = page_state,
             .isError = result.is_error,
             ._meta = meta,
         });
     }
-    try server.sendResult(id, protocol.CallToolResult(Content){ .content = &content, .isError = result.is_error, ._meta = meta });
+    try server.sendResult(id, protocol.CallToolResult(Content){ .content = content, .isError = result.is_error, ._meta = meta });
 }
 
 /// An MCP-only tool's reply: a tool result, or a protocol-level InvalidParams.
@@ -558,6 +580,59 @@ test "MCP - --tools exposes only the tools it names" {
     }
 }
 
+test "MCP - --tools gates the WebMCP banner on callPageTool" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    const goto =
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/webmcp/page_tools.html"}}}
+    ;
+    const goto_blank =
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"goto","arguments":{"url":"about:blank"}}}
+    ;
+    const markdown =
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"markdown","arguments":{"url":"http://localhost:9582/src/browser/tests/webmcp/page_tools.html"}}}
+    ;
+    const page_tools =
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pageTools","arguments":{}}}
+    ;
+
+    server.enabled_tools = try parseEnabled("goto,markdown");
+    try router.handleMessage(server, testing.arena_allocator, goto);
+    try testing.expectJson(.{ .id = 1, .result = .{ .isError = false } }, out.written());
+    try testing.expectEqual(null, std.mem.find(u8, out.written(), "WebMCP tools"));
+    try testing.expectEqual(null, std.mem.find(u8, out.written(), "callPageTool"));
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator, goto_blank);
+    try testing.expectJson(.{ .id = 2, .result = .{ .isError = false } }, out.written());
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator, markdown);
+    try testing.expectJson(.{ .id = 3, .result = .{ .isError = false } }, out.written());
+    try testing.expectEqual("http://localhost:9582/src/browser/tests/webmcp/page_tools.html", server.active_session.session.currentFrame().?.url);
+    try testing.expectEqual(null, std.mem.find(u8, out.written(), "WebMCP tools"));
+    try testing.expectEqual(null, std.mem.find(u8, out.written(), "callPageTool"));
+    out.clearRetainingCapacity();
+
+    server.enabled_tools = try parseEnabled("goto,pageTools");
+    try router.handleMessage(server, testing.arena_allocator, goto);
+    try testing.expectJson(.{ .id = 1, .result = .{ .isError = false } }, out.written());
+    try testing.expectEqual(null, std.mem.find(u8, out.written(), "WebMCP tools"));
+    out.clearRetainingCapacity();
+
+    try router.handleMessage(server, testing.arena_allocator, page_tools);
+    try testing.expectJson(.{ .id = 4, .result = .{ .isError = false } }, out.written());
+    try testing.expect(std.mem.find(u8, out.written(), "greet") != null);
+    out.clearRetainingCapacity();
+
+    server.enabled_tools = try parseEnabled("goto,callPageTool");
+    try router.handleMessage(server, testing.arena_allocator, goto);
+    try testing.expectJson(.{ .id = 1, .result = .{ .isError = false } }, out.written());
+    try testing.expect(std.mem.find(u8, out.written(), "The page registers WebMCP tools; callPageTool runs one:") != null);
+}
+
 test "MCP - --tools rejects a name that is not a tool" {
     log.expectLog(&.{ .app, .app });
     try testing.expectError(error.InvalidArgument, parseEnabled("goto,markdwon"));
@@ -633,6 +708,74 @@ test "MCP - goto to an error page is an error, with its page state" {
         ._meta = .{ .@"io.lightpanda/errorCode" = "http_error" },
         .structuredContent = .{ .url = "http://localhost:9582/status/404", .httpStatus = 404 },
     } }, out.written());
+}
+
+test "MCP - goto waitSelector returns before hanging subresource and handles errors" {
+    var out: std.Io.Writer.Allocating = .init(testing.arena_allocator);
+    const server = try testLoadPage("about:blank", &out.writer);
+    defer server.deinit();
+
+    // /xhr/hang takes 2000 ms, so succeeding with timeout 1200 proves waitSelector
+    // completed without waiting for `load`.
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/mcp_wait_selector.html","waitSelector":"#ready","timeout":1200}}}
+    );
+    try testing.expectJson(.{ .id = 1, .result = .{
+        .content = &.{.{ .type = "text", .text = "Navigated (matched waitSelector \"#ready\"). HTTP 200 OK." }},
+        .isError = false,
+    } }, out.written());
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/mcp_wait_selector.html","waitSelector":"#late","timeout":1200}}}
+    );
+    try testing.expectJson(.{ .id = 2, .result = .{
+        .content = &.{.{ .type = "text", .text = "Navigated (matched waitSelector \"#late\"). HTTP 200 OK." }},
+        .isError = false,
+    } }, out.written());
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"goto","arguments":{"url":"http://localhost:9582/src/browser/tests/mcp_wait_selector.html","waitSelector":"#missing","timeout":150}}}
+    );
+    try testing.expectJson(.{ .id = 3, .result = .{
+        .content = &.{.{ .type = "text", .text = "Navigation started (HTTP 200 OK) but waitSelector \"#missing\" did not match before the timeout." }},
+        .isError = true,
+        ._meta = .{ .@"io.lightpanda/errorCode" = "timeout" },
+    } }, out.written());
+
+    // Fragment navigation still waits for waitSelector rather than returning immediately.
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"goto","arguments":{"url":"#section","waitSelector":"#ready","timeout":1200}}}
+    );
+    try testing.expectJson(.{ .id = 4, .result = .{
+        .content = &.{.{ .type = "text", .text = "Navigated within the page (matched waitSelector \"#ready\"). HTTP 200 OK." }},
+        .isError = false,
+    } }, out.written());
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, testing.arena_allocator,
+        \\{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"goto","arguments":{"url":"#section","waitSelector":"#missing-frag","timeout":150}}}
+    );
+    try testing.expectJson(.{ .id = 5, .result = .{
+        .content = &.{.{ .type = "text", .text = "Navigated within the page (HTTP 200 OK) but waitSelector \"#missing-frag\" did not match before the timeout." }},
+        .isError = true,
+        ._meta = .{ .@"io.lightpanda/errorCode" = "timeout" },
+    } }, out.written());
+
+    const bad_selectors = [_][]const u8{ ":::", "::before", "", "   " };
+    for (bad_selectors, 6..) |sel, id| {
+        out.clearRetainingCapacity();
+        const msg = try testing.arena_allocator.print(
+            \\{{"jsonrpc":"2.0","id":{d},"method":"tools/call","params":{{"name":"goto","arguments":{{"url":"http://localhost:9582/src/browser/tests/mcp_wait_selector.html","waitSelector":"{s}","timeout":1200}}}}}}
+        , .{ id, sel });
+        try router.handleMessage(server, testing.arena_allocator, msg);
+        try testing.expectJson(.{ .id = id, .result = .{
+            .isError = true,
+            ._meta = .{ .@"io.lightpanda/errorCode" = "invalid_selector" },
+        } }, out.written());
+    }
 }
 
 test "MCP - structuredContent on a navigation" {
@@ -3099,6 +3242,51 @@ test "MCP - detectForms explains a rejected field without triggering validation"
         \\{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"evaluate","arguments":{"script":"window.invalidEvents"}}}
     );
     try testing.expectEqual("0", try testToolText(aa, out.written()));
+}
+
+test "MCP - detectForms maxBytes keeps valid JSON, sets truncated meta, and preserves structuredContent" {
+    const aa = testing.arena_allocator;
+    var out: std.Io.Writer.Allocating = .init(aa);
+    const server = try testLoadPage("http://localhost:9582/src/browser/tests/mcp_form_validation.html", &out.writer);
+    defer server.deinit();
+
+    out.clearRetainingCapacity();
+    try router.handleMessage(server, aa,
+        \\{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"detectForms","arguments":{"maxBytes":150}}}
+    );
+    const Response = struct {
+        result: struct {
+            content: []const struct { text: []const u8 },
+            _meta: struct { @"io.lightpanda/truncated": bool },
+        },
+    };
+    const parsed = try std.json.parseFromSliceLeaky(Response, aa, testLastLine(out.written()), .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(2, parsed.result.content.len);
+    try testing.expect(parsed.result._meta.@"io.lightpanda/truncated");
+    try testing.expect(parsed.result.content[0].text.len <= 150);
+    _ = try std.json.parseFromSliceLeaky(std.json.Value, aa, parsed.result.content[0].text, .{});
+    try testing.expect(std.mem.find(u8, parsed.result.content[1].text, "[truncated:") != null);
+
+    // sendToolResult preserves structuredContent alongside a truncation notice.
+    out.clearRetainingCapacity();
+    try sendToolResult(server, .{ .integer = 2 }, .{
+        .text = "[]",
+        .truncated_note = "[truncated: test]",
+        .page_state = .{ .url = "https://example.com/", .httpStatus = 200, .title = "Example" },
+    });
+    const StructuredResponse = struct {
+        result: struct {
+            content: []const struct { text: []const u8 },
+            structuredContent: browser_tools.PageState,
+            _meta: struct { @"io.lightpanda/truncated": bool },
+        },
+    };
+    const structured = try std.json.parseFromSliceLeaky(StructuredResponse, aa, testLastLine(out.written()), .{ .ignore_unknown_fields = true });
+    try testing.expectEqual(2, structured.result.content.len);
+    try testing.expect(structured.result._meta.@"io.lightpanda/truncated");
+    try testing.expectEqual("https://example.com/", structured.result.structuredContent.url);
+    try testing.expectEqual(200, structured.result.structuredContent.httpStatus);
+    try testing.expectEqual("Example", structured.result.structuredContent.title);
 }
 
 test "MCP - press Enter on form input triggers submit (lowercase alias)" {

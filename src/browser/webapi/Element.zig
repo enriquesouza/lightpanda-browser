@@ -832,6 +832,18 @@ pub fn ariaDisabledState(self: *const Element) ?bool {
     return !std.ascii.eqlIgnoreCase(raw, "false");
 }
 
+/// Whether `aria-disabled` makes this element disabled in the accessibility
+/// tree (matching Chrome/Blink's `AXObject::Restriction()`): an element's own
+/// `aria-disabled="true"` disables it unconditionally, own `"false"` overrides
+/// ancestors, and an inherited `"true"` applies only to focusable descendants
+/// (plus `<option>`).
+pub fn isAriaDisabled(self: *Element, frame: *const Frame) bool {
+    if (self.ariaDisabledState()) |state| return state;
+    if (self.focusTabIndex() == null and self.getTag() != .option) return false;
+    const parent = self.asNode().flatTreeParent(frame) orelse return false;
+    return parent.isAriaDisabled(frame);
+}
+
 // Per HTML "concept-fe-disabled", only listed elements participate in the
 // disabled concept. Anything else (e.g. <div disabled>) has no disabled
 // state and never matches :disabled / :enabled.
@@ -1414,44 +1426,18 @@ pub const FocusCaret = enum {
     restore,
 };
 
-pub const FocusModality = enum {
-    script,
-    keyboard,
-    pointer,
-};
-
-fn alwaysFocusVisible(self: *Element) bool {
-    if (self.isEditingHost()) return true;
-    const html = self.is(Html) orelse return false;
-    return switch (html._type) {
-        .textarea => true,
-        .input => html.subtype(Html.Input).acceptsTextEntry(),
-        else => false,
-    };
-}
-
 pub fn focus(self: *Element, frame: *Frame) !void {
-    return self.focusWithModality(.restore, .script, frame);
+    return self.focusWith(.restore, frame);
 }
 
 pub fn focusWith(self: *Element, caret: FocusCaret, frame: *Frame) !void {
-    return self.focusWithModality(caret, .script, frame);
-}
-
-pub fn focusWithModality(self: *Element, caret: FocusCaret, modality: FocusModality, frame: *Frame) !void {
     if (self.asNode().isConnected() == false) {
         // a disconnected node cannot take focus
         return;
     }
 
     const owner = self.ownerFrame(frame) orelse return;
-    const doc = owner.document;
-    const focus_visible = switch (modality) {
-        .keyboard => true,
-        .pointer => self.alwaysFocusVisible(),
-        .script => self.alwaysFocusVisible() or doc._focus_visible or !doc._last_input_pointer,
-    };
-    const already_active = doc._active_element == self;
+    const already_active = owner.document._active_element == self;
     if (already_active == false and self.isFocusable(owner) == false) {
         return;
     }
@@ -1459,13 +1445,13 @@ pub fn focusWithModality(self: *Element, caret: FocusCaret, modality: FocusModal
     try focusFrameAncestors(owner);
 
     if (already_active) {
-        doc.setFocusVisible(focus_visible, owner);
         return;
     }
 
+    const doc = owner.document;
     const old_active = doc._active_element;
     const new_target = self.asEventTarget();
-    doc.setActiveElementWithFocusVisible(self, focus_visible, owner);
+    doc.setActiveElement(self, owner);
 
     const old_related: ?*EventTarget = if (old_active) |old| try blurFocusedArea(old, new_target, owner) else null;
 
@@ -1856,13 +1842,13 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
             break :blk input.naturalSize(axis, style_manager.computedFontSize(self));
         } else if (self.is(Html.TextArea)) |textarea|
             textarea.naturalSize(axis, style_manager.computedFontSize(self))
-        else if (self.is(Html.Select)) |select|
-            select.naturalSize(axis, style_manager.computedFontSize(self), frame)
-        else
-            null;
+        else if (self.is(Html.Select) != null) switch (axis) {
+            // Memoized: the width reads every option
+            .width => layout.contentWidth(self, .full, owner),
+            .height => layout.contentHeight(self, owner),
+        } else null;
         if (natural) |size| {
-            // A select's options are its list, not its content: they don't size it
-            return .{ .value = size + style_manager.boxEdges(self, axis).padding.px, .explicit = self.is(Html.Select) != null };
+            return .{ .value = size + style_manager.boxEdges(self, axis).padding.px };
         }
     }
     return .{ .value = 5.0 };
@@ -2330,6 +2316,9 @@ pub const LineCursor = struct {
     items: f64 = 0,
     autos: f64 = 0,
     before_checked: bool = false,
+    // Whether the row's items start from its right edge, read with gap. x is
+    // then from there.
+    reversed: bool = false,
 
     pub const Mode = enum {
         // a flex row's item, a table cell: beside every sibling before it
@@ -2413,8 +2402,13 @@ pub const LineCursor = struct {
             break :blk space;
         };
         if (self.mode == .row and self.gap == null) {
-            // A display: contents parent's children are its box parent's items
-            self.gap = if (self.text) |t| style_manager.gap(style_manager.boxElement(t.parent) orelse t.parent, .width) else 0;
+            self.gap = 0;
+            if (self.text) |t| {
+                // A display: contents parent's children are its box parent's items
+                const row = style_manager.boxElement(t.parent) orelse t.parent;
+                self.gap = style_manager.gap(row, .width);
+                self.reversed = if (style_manager.flexRow(row)) |r| r.reversed else false;
+            }
         }
         if (self.before_checked == false) {
             self.before_checked = true;
@@ -2519,29 +2513,7 @@ pub const LineCursor = struct {
         }
         if (self.mode == .row) {
             self.addTextItem();
-            const row = if (self.text) |t| style_manager.boxElement(t.parent) orelse t.parent else null;
-            const is_rtl = if (row) |r| style_manager.isRtl(r) and style_manager.isFlexContainer(r) else false;
-            // The node goes a gap after the item before it
-            const base_x = if (self.items > 0) self.x + self.gap.? else self.x;
-            const ltr_x = if (space) |placed| blk: {
-                var autos = self.autos;
-                if (placed.auto != 0) {
-                    if (node.is(Element)) |el| {
-                        const is_start_auto = if (is_rtl) style_manager.margin(el, .right) == .auto else style_manager.margin(el, .left) == .auto;
-                        const start_auto = is_start_auto and style_manager.takesMargins(el);
-                        autos += @floatFromInt(@intFromBool(start_auto));
-                    }
-                }
-                break :blk base_x + placed.lead + placed.between * self.items + placed.auto * autos;
-            } else base_x;
-            if (is_rtl) {
-                const outer_w: f64 = if (node.is(Element)) |el|
-                    (if (style_manager.widthSizing(el) == .contents) layout.contentsItemWidth(el, owner) else layout.boxWidth(el, owner) + layout.inlineMargins(el, owner))
-                else
-                    0;
-                return layout.innerWidth(row.?, owner) - ltr_x - outer_w;
-            }
-            return ltr_x;
+            return self.placed(node, self.text.?.parent, space, owner);
         }
         const cur_x = self.x + if (self.text) |*t| t.widthBefore() else 0;
         if (cur_x > 0) {
@@ -2643,27 +2615,28 @@ pub const LineCursor = struct {
             }
         }
         self.addTextItem();
-        const is_rtl = style_manager.isRtl(parent) and style_manager.isFlexContainer(parent);
-        const base_x = if (self.items > 0) self.x + self.gap.? else self.x;
-        const ltr_x = if (space) |placed| blk: {
+        return self.placed(target, parent, space, owner);
+    }
+
+    // Where a row's item goes: a gap after the items before it, and past the
+    // free space put there. From the row's right edge when it's reversed.
+    fn placed(self: *const LineCursor, node: *Node, parent: *Element, space: ?layout.RowSpace, owner: *Frame) f64 {
+        var from_start = if (self.items > 0) self.x + self.gap.? else self.x;
+        if (space) |s| {
             var autos = self.autos;
-            if (placed.auto != 0) {
-                if (target.is(Element)) |el| {
-                    const is_start_auto = if (is_rtl) style_manager.margin(el, .right) == .auto else style_manager.margin(el, .left) == .auto;
-                    const start_auto = is_start_auto and style_manager.takesMargins(el);
-                    autos += @floatFromInt(@intFromBool(start_auto));
+            if (s.auto != 0) {
+                if (node.is(Element)) |el| {
+                    autos += @floatFromInt(@intFromBool(layout.startMarginAuto(el, self.reversed, owner)));
                 }
             }
-            break :blk base_x + placed.lead + placed.between * self.items + placed.auto * autos;
-        } else base_x;
-        if (is_rtl) {
-            const outer_w: f64 = if (target.is(Element)) |el|
-                (if (style_manager.widthSizing(el) == .contents) layout.contentsItemWidth(el, owner) else layout.boxWidth(el, owner) + layout.inlineMargins(el, owner))
-            else
-                0;
-            return layout.innerWidth(parent, owner) - ltr_x - outer_w;
+            from_start += s.lead + s.between * self.items + s.auto * autos;
         }
-        return ltr_x;
+        if (self.reversed) {
+            // Callers only ask for elements: Range puts a row's text at the
+            // row's content start
+            return layout.reversedLeft(node.as(Element), parent, from_start, owner);
+        }
+        return from_start;
     }
 
     // A row's next item, a gap after the one before it

@@ -1166,11 +1166,12 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
 /// Attributes the engine reads whatever the rules: class and id selectors,
 /// inline style, the UA hidden-element rules (matchesUaDisplayNoneRule),
 /// img/iframe sizes (Element.getElementAxis), SVG's font-size presentation
-/// attribute (computedFontSizeAt) and a <br>'s clear (Geometry.finish).
+/// attribute (computedFontSizeAt), a <br>'s clear (Geometry.finish) and dir
+/// (Direction.fromAttribute).
 const always_read = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
-    .{"class"}, .{"id"},      .{"style"}, .{"hidden"}, .{"type"},
-    .{"open"},  .{"popover"}, .{"width"}, .{"height"}, .{"font-size"},
-    .{"clear"}, .{"dir"},
+    .{"class"}, .{"id"},      .{"style"},  .{"hidden"}, .{"type"},
+    .{"open"},  .{"popover"}, .{"width"},  .{"height"}, .{"font-size"},
+    .{"clear"}, .{"hspace"},  .{"vspace"}, .{"dir"},
     .{"size"}, .{"cols"}, .{"rows"}, // all 3 are used for a control's natural size
     .{"multiple"}, // a select's: a menu list or a list box (inMenuList)
     .{"viewBox"}, // an outer <svg>'s natural ratio
@@ -1633,8 +1634,10 @@ const Keys = struct {
     }
 
     fn matches(self: *const Keys, el: *Element) bool {
-        if (self.tags.contains(el.getTag())) {
-            return true;
+        if (selectorTag(el)) |tag| {
+            if (self.tags.contains(tag)) {
+                return true;
+            }
         }
         if (self.names.count() == 0) {
             return false;
@@ -2214,6 +2217,7 @@ fn collectCompoundClassReach(self: *StyleManager, compound: Selector.Compound, r
                 },
                 // tests the host, the element this compound tests
                 .host_matching => |argument| try self.collectCompoundClassReach(argument, reach, own, rule_subject, effect),
+                // :focus-visible changes only with focus, or for the focused element
                 .focus, .focus_visible => self.focus_reach = if (self.focus_reach) |current| current.widest(reach) else reach,
                 .focus_within => self.focus_within_reach = if (self.focus_within_reach) |current| current.widest(reach) else reach,
                 else => {},
@@ -4662,8 +4666,8 @@ pub fn hitFacts(self: *StyleManager, el: *Element) HitFacts {
     };
 }
 
-/// `el`'s z-index, which only a positioned box has: callers check
-/// (HitFacts.positioned). Document.hitTest reads it only for a hit, and the
+/// `el`'s z-index, which only a positioned box and a flex or grid item have:
+/// callers check (HitFacts.positioned, isFlexOrGridItem). Document.hitTest reads it only for a hit, and the
 /// boxes above one.
 pub fn zIndex(self: *StyleManager, el: *Element) ZIndex {
     self.assertOwns(el);
@@ -4986,6 +4990,13 @@ fn textWrap(self: *StyleManager, el: *Element) TextWrap.Computed {
     return .resolve(own, .{});
 }
 
+/// Whether el's computed `direction` is rtl.
+pub fn isRtl(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.visibilityProps(el).rtl;
+}
+
 /// The axes along which `el` is a scroll container: its own computed overflow
 /// on that axis is auto, scroll or overlay. No ancestor walk.
 pub fn overflowAxes(self: *StyleManager, el: *Element) Element.ScrollAxes {
@@ -5211,6 +5222,12 @@ pub fn isFlexRowItem(self: *StyleManager, el: *Element) bool {
     self.rebuildIfDirty() catch return false;
     const vis = self.visibilityProps(el);
     return vis.item_of == .row and vis.position.outOfFlow() == false;
+}
+
+pub fn isFlexOrGridItem(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.visibilityProps(el).item_of != .none;
 }
 
 /// A flex row that collects its items into multiple lines.
@@ -5921,7 +5938,10 @@ pub fn heightPercent(self: *StyleManager, el: *Element) ?Percent {
 /// What places a flex row's free space.
 pub const FlexRow = struct {
     wraps: bool,
-    justify: Justify,
+    justify: Justify, // never start, end, left or right
+    // Its items go from its right edge to its left one: direction: rtl or
+    // row-reverse, but not both
+    reversed: bool,
 };
 
 pub fn flexRow(self: *StyleManager, el: *Element) ?FlexRow {
@@ -5931,7 +5951,20 @@ pub fn flexRow(self: *StyleManager, el: *Element) ?FlexRow {
     if (visibility.display != .flex or visibility.flex_column) {
         return null;
     }
-    return .{ .wraps = visibility.flex_wrap, .justify = visibility.justify.inFlex() };
+    const reverse = visibility.flex_reverse;
+    const reversed = visibility.rtl != reverse;
+    return .{
+        .wraps = visibility.flex_wrap,
+        .justify = switch (visibility.justify) {
+            .start => if (reverse) .flex_end else .flex_start,
+            .end => if (reverse) .flex_start else .flex_end,
+            .left => if (reversed) .flex_end else .flex_start,
+            .right => if (reversed) .flex_start else .flex_end,
+            .stretch => .flex_start,
+            else => |justify| justify,
+        },
+        .reversed = reversed,
+    };
 }
 
 /// What places a flex column's free space, when its items' auto margins
@@ -5943,7 +5976,12 @@ pub fn flexColumnJustify(self: *StyleManager, el: *Element) ?Justify {
     if (visibility.display != .flex or visibility.flex_column == false) {
         return null;
     }
-    return visibility.justify.inFlex();
+    return switch (visibility.justify) {
+        // left and right aren't on this axis: they're start
+        .start, .left, .right, .stretch => .flex_start,
+        .end => .flex_end,
+        else => |justify| justify,
+    };
 }
 
 pub const AutoBlockMargins = struct {
@@ -6168,9 +6206,9 @@ fn placesItems(self: *StyleManager, grid: *Element) bool {
     {
         return true;
     }
-    switch (props.align_content) {
+    switch (props.align_content.inGrid()) {
         .start, .stretch => {},
-        .center, .end, .space_between, .space_around, .space_evenly => return true,
+        else => return true,
     }
     const vis = self.visibilityProps(grid);
     if (vis.justify != .stretch and props.leavesSpace()) {
@@ -6230,20 +6268,6 @@ pub fn placesGrid(self: *StyleManager, node: *Node) bool {
     const parent = node.flatTreeParentElement(self.frame) orelse return false;
     const grid = self.boxElement(parent) orelse return false;
     return self.visibilityProps(grid).display == .grid and self.isPlacedIn(node, self.gridProps(grid));
-}
-
-/// Whether `el`'s computed `direction` is `rtl` (from CSS `direction` or HTML `dir`).
-pub fn isRtl(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    return self.visibilityProps(el).rtl;
-}
-
-/// Whether `el` is a CSS flex container (`display: flex` or `inline-flex`).
-pub fn isFlexContainer(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    return self.visibilityProps(el).display == .flex;
 }
 
 /// Horizontal cross-axis shift of a `flex-direction: column` item (factor of
@@ -6364,13 +6388,13 @@ pub fn gridShift(self: *StyleManager, el: *Element, grid: *Element, comptime axi
 }
 
 /// Where a grid's tracks go in it on an axis: its justify-content (.width) or
-/// align-content (.height).
+/// align-content (.height). Never flex_start, flex_end, left or right.
 pub fn gridAlignment(self: *StyleManager, el: *Element, comptime axis: Element.Axis) Justify {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .start;
     return switch (axis) {
-        .width => self.visibilityProps(el).justify,
-        .height => self.gridProps(el).align_content,
+        .width => self.visibilityProps(el).justify.inGrid(),
+        .height => self.gridProps(el).align_content.inGrid(),
     };
 }
 
@@ -7585,8 +7609,10 @@ fn Group(comptime Spec: type) type {
                 }
 
                 count(.probes);
-                if (self.tag.get(keyed.getTag())) |rules| {
-                    checkRules(&rules, p, priorities, el, has, ctx, frame);
+                if (selectorTag(keyed)) |tag| {
+                    if (self.tag.get(tag)) |rules| {
+                        checkRules(&rules, p, priorities, el, has, ctx, frame);
+                    }
                 }
             }
         };
@@ -8068,7 +8094,6 @@ fn Group(comptime Spec: type) type {
     };
 }
 
-/// Not rendered whatever its display: see Cascaded.never_rendered.
 /// An option or optgroup of a drop-down select (a menu list), or an option in such an optgroup:
 /// the select shows its chosen option itself, so their text is laid out nowhere (see
 /// Range.measureText; they're still in innerText, the accessibility tree, and can be chosen).
@@ -8085,6 +8110,7 @@ pub fn inMenuList(el: *Element) bool {
     return select.isMenuList();
 }
 
+/// Not rendered whatever its display: see Cascaded.never_rendered.
 pub fn neverRendered(el: *Element) bool {
     return el.getTag() == .noscript or inClosedDetails(el);
 }
@@ -8487,17 +8513,7 @@ const AncestorFilter = struct {
     // el's own tokens, as a filter of its descendants sees them
     fn own(self: *const AncestorFilter, el: *Element) Bits {
         var b: Bits = 0;
-        const tag = el.getTag();
-        if (tag == .unknown) {
-            // A tag selector matches it by name (matchesPart)
-            var buf: [32]u8 = undefined;
-            const name = el.getLocalName();
-            if (name.len <= buf.len) {
-                if (std.meta.stringToEnum(Tag, std.ascii.lowerString(&buf, name))) |named| {
-                    b |= self.add(tagHash(named));
-                }
-            }
-        } else {
+        if (selectorTag(el)) |tag| {
             b |= self.add(tagHash(tag));
         }
         if (el.getAttributeInterned("id")) |id| {
@@ -8630,6 +8646,22 @@ const AncestorFilter = struct {
         }
     }
 };
+
+/// The tag a tag selector matches el by. An element without a dedicated Tag
+/// (another namespace's dir or li, an XML item) matches by its name
+/// (matchesPart), so it's filed under the tag of that name.
+pub fn selectorTag(el: *Element) ?Tag {
+    const tag = el.getTag();
+    if (tag != .unknown) {
+        return tag;
+    }
+    var buf: [32]u8 = undefined;
+    const name = el.getLocalName();
+    if (name.len > buf.len) {
+        return null;
+    }
+    return std.meta.stringToEnum(Tag, std.ascii.lowerString(&buf, name));
+}
 
 /// A tag, id or class as one of 64 bits: an element's set holds every bit a
 /// compound's tags, ids and classes need, or the compound can't match it.
@@ -9135,20 +9167,31 @@ pub const DisplayKeyword = enum(u5) {
 
 /// Where justify-content puts a flex row's or column's free space, and either
 /// content alignment a grid's.
-pub const Justify = enum(u3) {
-    // flex-start, left: none before the first item
+pub const Justify = enum(u4) {
+    // flex-start: none before the first item
+    flex_start,
+    flex_end,
+    // The container's edges, whichever its items start from. flexRow and
+    // flexColumnJustify turn them into the two above.
     start,
-    center,
     end,
+    left,
+    right,
+    center,
     space_between,
     space_around,
     space_evenly,
     // normal too: a grid's auto tracks take it. A flex container's items don't
-    // (see inFlex).
+    // (see flexRow).
     stretch,
 
-    fn inFlex(self: Justify) Justify {
-        return if (self == .stretch) .start else self;
+    // A grid's tracks always start from its left and top edges
+    fn inGrid(self: Justify) Justify {
+        return switch (self) {
+            .flex_start, .left => .start,
+            .flex_end, .right => .end,
+            else => self,
+        };
     }
 
     fn parse(value: []const u8) Justify {
@@ -9156,9 +9199,11 @@ pub const Justify = enum(u3) {
         while (it.next()) |token| {
             inline for (.{
                 .{ "center", .center },
-                .{ "flex-end", .end },
+                .{ "flex-end", .flex_end },
+                .{ "start", .start },
                 .{ "end", .end },
-                .{ "right", .end },
+                .{ "left", .left },
+                .{ "right", .right },
                 .{ "space-between", .space_between },
                 .{ "space-around", .space_around },
                 .{ "space-evenly", .space_evenly },
@@ -9174,7 +9219,7 @@ pub const Justify = enum(u3) {
                 }
             }
         }
-        return .start;
+        return .flex_start;
     }
 };
 
@@ -10092,6 +10137,45 @@ pub const Calc = struct {
         return .{ .coefficient = pair.coefficient, .px = pair.px };
     }
 
+    fn fromLength(length: Length) ?Calc {
+        var calc: Calc = .{};
+        switch (length.unit) {
+            .px => calc.terms[@backingInt(Term.px)] = length.value,
+            .percent => calc.terms[@backingInt(Term.percent)] = length.value,
+            .vw => calc.terms[@backingInt(Term.vw)] = length.value,
+            .vh => calc.terms[@backingInt(Term.vh)] = length.value,
+            .em => calc.terms[@backingInt(Term.em)] = length.value,
+            .rem => calc.terms[@backingInt(Term.rem)] = length.value,
+            .calc_percent => {
+                const p = Calc.unpack(length.value);
+                calc.terms[@backingInt(Term.px)] = p.px;
+                calc.terms[@backingInt(Term.percent)] = p.coefficient;
+            },
+            .calc_vw => {
+                const p = Calc.unpack(length.value);
+                calc.terms[@backingInt(Term.px)] = p.px;
+                calc.terms[@backingInt(Term.vw)] = p.coefficient;
+            },
+            .calc_vh => {
+                const p = Calc.unpack(length.value);
+                calc.terms[@backingInt(Term.px)] = p.px;
+                calc.terms[@backingInt(Term.vh)] = p.coefficient;
+            },
+            .calc_em => {
+                const p = Calc.unpack(length.value);
+                calc.terms[@backingInt(Term.px)] = p.px;
+                calc.terms[@backingInt(Term.em)] = p.coefficient;
+            },
+            .calc_rem => {
+                const p = Calc.unpack(length.value);
+                calc.terms[@backingInt(Term.px)] = p.px;
+                calc.terms[@backingInt(Term.rem)] = p.coefficient;
+            },
+            else => return null,
+        }
+        return calc;
+    }
+
     fn add(self: Calc, other: Calc, sign: f64) ?Calc {
         if (self.number != other.number) {
             return null;
@@ -10344,7 +10428,7 @@ pub const Calc = struct {
 const Visibility = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "direction", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float", "content-visibility" };
+        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float", "content-visibility", "direction" };
 
         const reaches = [_]Reach.Field{
             .{ .field = "visibility_hidden", .reach = .none, .properties = &.{"visibility"} },
@@ -10355,6 +10439,7 @@ const Visibility = struct {
         // Null for an invalid value: the declaration is dropped
         keyword: ?DisplayKeyword = null,
         flex_column: ?bool = null,
+        flex_reverse: ?bool = null,
         flex_wrap: ?bool = null,
         justify: ?Justify = null,
         align_items: ?SelfAlignment = null,
@@ -10363,11 +10448,11 @@ const Visibility = struct {
         visibility_hidden: ??bool = null,
         opacity_zero: ?bool = null,
         pointer_events_none: ??bool = null,
-        rtl: ??bool = null,
         position: ?Position = null,
         float: ?Float = null,
         // TODO (maybe): model 'auto' (we treat it as visible).
         content_hidden: ?bool = null,
+        direction: ?Direction = null,
 
         pub fn accepts(id: properties.Id, value: []const u8) bool {
             return id != .display or DisplayKeyword.parse(value) != null;
@@ -10380,6 +10465,7 @@ const Visibility = struct {
                 },
                 .@"flex-direction" => {
                     self.flex_column = isColumnDirection(value);
+                    self.flex_reverse = isRowReverse(value);
                 },
                 .@"flex-wrap" => {
                     self.flex_wrap = isWrap(value);
@@ -10391,12 +10477,16 @@ const Visibility = struct {
                 },
                 .@"flex-flow" => {
                     self.flex_column = false;
+                    self.flex_reverse = false;
                     self.flex_wrap = false;
                     // Either order; an omitted one resets to row or nowrap
                     var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
                     while (it.next()) |token| {
                         if (isColumnDirection(token)) {
                             self.flex_column = true;
+                        }
+                        if (isRowReverse(token)) {
+                            self.flex_reverse = true;
                         }
                         if (isWrap(token)) {
                             self.flex_wrap = true;
@@ -10416,14 +10506,16 @@ const Visibility = struct {
                         "bounding-box",
                     });
                 },
-                .direction => {
-                    self.rtl = parseInheritedFlag(value, &.{"rtl"}, &.{ "ltr", "initial" });
-                },
                 .position => {
                     self.position = Position.parse(value);
                 },
                 .float => {
                     self.float = Float.parse(value);
+                },
+                .direction => {
+                    if (Direction.parse(value)) |direction| {
+                        self.direction = direction;
+                    }
                 },
                 .@"content-visibility" => {
                     const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
@@ -10442,6 +10534,12 @@ const Visibility = struct {
             return std.ascii.eqlIgnoreCase(trimmed, "column") or std.ascii.eqlIgnoreCase(trimmed, "column-reverse");
         }
 
+        // column-reverse isn't modelled: it lays out like column
+        fn isRowReverse(value: []const u8) bool {
+            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+            return std.ascii.eqlIgnoreCase(trimmed, "row-reverse");
+        }
+
         fn isWrap(value: []const u8) bool {
             const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
             return std.ascii.eqlIgnoreCase(trimmed, "wrap") or std.ascii.eqlIgnoreCase(trimmed, "wrap-reverse");
@@ -10457,6 +10555,7 @@ const Visibility = struct {
         // Without an author `display` it's the tag's UA default, see finish
         box: Box = .inline_level,
         flex_column: bool = false,
+        flex_reverse: bool = false,
         flex_wrap: bool = false,
         justify: Justify = .stretch,
         align_items: SelfAlignment = .stretch,
@@ -10466,7 +10565,6 @@ const Visibility = struct {
         visibility_hidden: ?bool = null,
         opacity_zero: bool = false,
         pointer_events_none: ?bool = null,
-        rtl: ?bool = null,
         // see Node.isOutsideFlatTree. Hidden like display:none
         outside_flat_tree: bool = false,
         // Not rendered whatever an author rule sets its display to: <noscript>
@@ -10477,6 +10575,7 @@ const Visibility = struct {
         float: Float = .none,
         // Declared, or the UA's for hidden=until-found, see finish
         content_hidden: bool = false,
+        direction: Direction = .inherit,
         // A caption's box is block_level, but content-visibility doesn't apply
         caption: bool = false,
         // A <br>: a forced line break whatever its display, but none
@@ -10498,12 +10597,14 @@ const Visibility = struct {
         // Unresolved: `inherit` reads the parent's, `ua` the tag's default
         keyword: DisplayKeyword = .ua,
         flex_column: bool = false,
+        flex_reverse: bool = false,
         flex_wrap: bool = false,
         justify: Justify = .stretch,
         align_items: SelfAlignment = .stretch,
         align_self: SelfAlignment = .auto,
         visibility_hidden: bool = false, // inherited
         pointer_events_none: bool = false, // inherited
+        rtl: bool = false, // direction, inherited
         in_display_none: bool = false, // This element or an ancestor
         in_opacity_zero: bool = false, // This element or an ancestor
         position: Position = .static,
@@ -10525,8 +10626,7 @@ const Visibility = struct {
         // A <br> that breaks its line (see FlowRole.line_break): not in a
         // flex or grid container, whose items are blockified
         line_break: bool = false,
-        rtl: bool = false, // inherited (CSS direction / HTML dir)
-        _: u24 = 0,
+        _: u22 = 0,
 
         fn resolve(own: Cascaded, parent: Computed) Computed {
             const inherits = own.keyword == .inherit;
@@ -10540,13 +10640,18 @@ const Visibility = struct {
                 .box = used_box,
                 .keyword = own.keyword,
                 .flex_column = own.flex_column,
+                .flex_reverse = own.flex_reverse,
                 .flex_wrap = own.flex_wrap,
                 .justify = own.justify,
                 .align_items = own.align_items,
                 .align_self = own.align_self,
                 .visibility_hidden = own.visibility_hidden orelse parent.visibility_hidden,
                 .pointer_events_none = own.pointer_events_none orelse parent.pointer_events_none,
-                .rtl = own.rtl orelse parent.rtl,
+                .rtl = switch (own.direction) {
+                    .ltr => false,
+                    .rtl => true,
+                    .inherit, .revert_layer => parent.rtl,
+                },
                 .in_display_none = kind == .none or own.outside_flat_tree or parent.in_display_none,
                 .in_opacity_zero = own.opacity_zero or parent.in_opacity_zero,
                 .position = own.position,
@@ -10602,16 +10707,6 @@ const Visibility = struct {
     pub fn finish(p: *Cascaded, el: *Element, frame: *Frame, priorities: *const Priorities(Declared)) void {
         p.outside_flat_tree = el.asNode().isOutsideFlatTree();
         p.never_rendered = neverRendered(el);
-        // HTML presentational hint: dir="rtl" / dir="ltr" (author `direction` wins)
-        if (priorities.get(.rtl) == 0) {
-            if (el.getAttributeInterned("dir")) |dir_attr| {
-                if (std.ascii.eqlIgnoreCase(dir_attr, "rtl")) {
-                    p.rtl = true;
-                } else if (std.ascii.eqlIgnoreCase(dir_attr, "ltr")) {
-                    p.rtl = false;
-                }
-            }
-        }
         // [hidden=until-found i]:not(embed) { content-visibility: hidden }
         if (priorities.get(.content_hidden) == 0 and el.isHiddenUntilFound()) {
             p.content_hidden = true;
@@ -10623,6 +10718,11 @@ const Visibility = struct {
                 // In the top layer, static and relative boxes compute to absolute.
                 p.position = .absolute;
             }
+        }
+        // Chrome applies dir as an author hint: `revert` drops it with the
+        // author's rules, `revert-layer` falls back to it
+        if (priorities.get(.direction) == 0 or p.direction == .revert_layer) {
+            p.direction = .fromAttribute(el);
         }
         p.caption = p.keyword == .table_caption or (p.keyword == .ua and el.getTag() == .caption);
         p.line_break = el.getTag() == .br;
@@ -10681,8 +10781,35 @@ pub fn uaEdges(el: *Element, frame: *const Frame) ?UaEdges {
         .legend => .{ .padding = .{ .{}, .{ .value = 2, .unit = .px }, .{}, .{ .value = 2, .unit = .px } } },
         // Quirks mode only (HTML Rendering §15.3.3 "Flow content")
         .form => if (el.asNode().getDocument(frame).isQuirksMode()) .{ .margin = .{ zero, zero, em, zero } } else null,
+        // Any input, as in Chrome, not only an image button
+        .img, .embed, .object, .marquee, .input => spaceEdges(el),
         else => null,
     };
+}
+
+/// A width or height attribute's value as the property's, for an element
+/// that maps it (Geometry.finish applies it the same way).
+pub fn dimensionAttribute(el: *Element, comptime axis: Element.Axis) ?Length {
+    const hints = Geometry.dimensionHintsOf(el) orelse return null;
+    return Geometry.dimensionHint(el, hints, axis);
+}
+
+fn isImageInput(el: *Element) bool {
+    const input = el.is(Element.Html.Input) orelse return false;
+    return input._input_type == .image;
+}
+
+// hspace and vspace map to the margins (HTML Rendering §15.4.3, §15.5.15)
+fn spaceEdges(el: *Element) ?UaEdges {
+    const h = Geometry.attributeDimension(el, comptime .wrap("hspace"), true);
+    const v = Geometry.attributeDimension(el, comptime .wrap("vspace"), true);
+    if (h == null and v == null) {
+        return null;
+    }
+    const zero: Length = .{ .unit = .px };
+    const x = h orelse zero;
+    const y = v orelse zero;
+    return .{ .margin = .{ y, x, y, x } };
 }
 
 fn blockMargin(px: f32) UaEdges {
@@ -11193,16 +11320,16 @@ const Geometry = struct {
                 }
             }
         }
+        if (dimensionHintsOf(el)) |hints| {
+            if (priorities.get(.width) == 0) {
+                if (dimensionHint(el, hints, .width)) |length| p.width = length;
+            }
+            if (priorities.get(.height) == 0) {
+                if (dimensionHint(el, hints, .height)) |length| p.height = length;
+            }
+        }
         switch (el.getTag()) {
-            // HTML Rendering §15.3.10 "Tables": td and th ignore a zero
-            // height, table and tr don't
-            .table => dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true }),
-            .tr => dimensionHints(p, el, priorities, .{ .width = false, .zero_height = true }),
-            .td, .th => dimensionHints(p, el, priorities, .{ .width = true, .zero_height = false }),
-            // §15.4.3 "Attributes for embedded content and images"
-            .iframe => dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true }),
             .img, .video => {
-                dimensionHints(p, el, priorities, .{ .width = true, .zero_height = true });
                 // A loaded image's natural ratio, which `auto` prefers to a
                 // declared one, and to the attributes' (CSS Sizing 4 §5.1)
                 if (p.aspect_ratio_auto) {
@@ -11300,22 +11427,37 @@ const Geometry = struct {
         return .{ .width = numbers[2], .height = numbers[3] };
     }
 
+    // Which of its width and height attributes an element maps to the
+    // properties, and whether a zero counts (HTML Rendering §15.3.10
+    // "Tables", §15.4.3 "Attributes for embedded content and images").
     const DimensionHints = struct {
-        width: bool,
-        zero_height: bool,
+        width: bool = true,
+        height: bool = true,
+        zero_width: bool = true,
+        zero_height: bool = true,
     };
 
-    fn dimensionHints(p: *Computed, el: *Element, priorities: *const Priorities(Declared), comptime hints: DimensionHints) void {
-        if (hints.width and priorities.get(.width) == 0) {
-            if (attributeDimension(el, comptime .wrap("width"), false)) |length| {
-                p.width = length;
-            }
+    fn dimensionHintsOf(el: *Element) ?DimensionHints {
+        if (el._type != .html) {
+            return null;
         }
-        if (priorities.get(.height) == 0) {
-            if (attributeDimension(el, comptime .wrap("height"), hints.zero_height)) |length| {
-                p.height = length;
-            }
-        }
+        return switch (el.getTag()) {
+            // td and th ignore a zero, table a zero width
+            .table => .{ .zero_width = false },
+            .tr => .{ .width = false },
+            .td, .th => .{ .zero_width = false, .zero_height = false },
+            .hr => .{ .height = false },
+            .iframe, .img, .video, .embed, .object, .marquee, .col => .{},
+            .input => if (isImageInput(el)) .{} else null,
+            else => null,
+        };
+    }
+
+    fn dimensionHint(el: *Element, hints: DimensionHints, comptime axis: Element.Axis) ?Length {
+        return switch (axis) {
+            .width => if (hints.width) attributeDimension(el, comptime .wrap("width"), hints.zero_width) else null,
+            .height => if (hints.height) attributeDimension(el, comptime .wrap("height"), hints.zero_height) else null,
+        };
     }
 
     fn attributeDimension(el: *Element, name: String, allow_zero: bool) ?Length {
@@ -12120,6 +12262,42 @@ const FontSize = struct {
     }
 };
 
+/// `direction`, as declared: Visibility holds the resolved value.
+const Direction = enum(u2) {
+    inherit, // also means it wasn't set
+    ltr,
+    rtl,
+    revert_layer,
+
+    // null when invalid
+    fn parse(value: []const u8) ?Direction {
+        const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+        if (std.ascii.eqlIgnoreCase(trimmed, "ltr") or std.ascii.eqlIgnoreCase(trimmed, "initial")) return .ltr;
+        if (std.ascii.eqlIgnoreCase(trimmed, "rtl")) return .rtl;
+        if (std.ascii.eqlIgnoreCase(trimmed, "revert-layer")) return .revert_layer;
+        return if (isInheritKeyword(trimmed)) .inherit else null;
+    }
+
+    // dir=auto and <bdi> take their first strong character's direction, which
+    // we don't look for: they inherit.
+    fn fromAttribute(el: *Element) Direction {
+        if (el._type != .html) {
+            return .inherit;
+        }
+        if (el.getDir()) |dir| {
+            if (std.ascii.eqlIgnoreCase(dir, "rtl")) return .rtl;
+            if (std.ascii.eqlIgnoreCase(dir, "ltr")) return .ltr;
+            return .inherit;
+        }
+        if (el.getTag() == .input) {
+            if (el.is(Input)) |input| {
+                return if (input._input_type == .tel) .ltr else .inherit;
+            }
+        }
+        return .inherit;
+    }
+};
+
 /// `inherit`, `unset` and `revert` are not handled, so they drop the
 /// declaration. `initial` is the initial value, static.
 pub const Position = enum(u3) {
@@ -12305,9 +12483,9 @@ const Transform = struct {
     };
 
     // What a transform's translate functions, and a matrix's, move
-    // the box by: x and y, each in one unit (a later term in another
-    // is dropped). The other functions (scale, rotate, ...) are
-    // ignored: a box stays where its translation puts it.
+    // the box by: x and y, each what a Length holds (a later term it
+    // can't, an em after a %, is dropped). The other functions (scale,
+    // rotate, ...) are ignored: a box stays where its translation puts it.
     fn transformTranslation(value: []const u8) [2]Length {
         var x: Length = .{ .unit = .px };
         var y: Length = .{ .unit = .px };
@@ -12371,8 +12549,21 @@ const Transform = struct {
         if (a.unit == .expr or b.unit == .expr) return .{ .unit = .expr };
         if (b.unit == .px and b.value == 0) return a;
         if (a.unit == .px and a.value == 0) return b;
-        if (a.unit != b.unit) return .{ .unit = .expr };
-        return .{ .value = a.value + b.value, .unit = a.unit };
+        if (a.unit == b.unit) {
+            switch (a.unit) {
+                .calc_percent, .calc_vw, .calc_vh, .calc_em, .calc_rem => {},
+                else => return .{ .value = a.value + b.value, .unit = a.unit },
+            }
+        }
+        if (Calc.fromLength(a)) |ca| {
+            if (Calc.fromLength(b)) |cb| {
+                if (ca.add(cb, 1)) |sum| {
+                    const combined = sum.toLength();
+                    if (combined.unit != .auto) return combined;
+                }
+            }
+        }
+        return .{ .unit = .expr };
     }
 
     // A function's arguments, or translate's components: split at
@@ -18126,6 +18317,12 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
         \\.row { display: flex; flex-wrap: wrap; gap: 3px 5px } .same { display: contents } .ib { display: contents }
         \\.wide { width: 200px; margin-top: 4px } .on { flex: 1 1 40px } .abs { position: absolute } .hid { display: none }
         \\.box > .row { justify-content: center } .same > .same { display: block; width: 45px }
+        ,
+        // Rows from the right, wrapping or not, in and out of rtl boxes
+        \\.blk { height: 10px; width: 60px } .tall { height: 30px; width: 90px; margin-right: auto } .box { width: 260px; padding-left: 10px; direction: rtl }
+        \\.row { display: flex; gap: 3px 5px } .on.row { flex-flow: row-reverse wrap } .same { display: contents } .ib { direction: ltr }
+        \\.wide { width: 200px; margin-left: 4px; justify-content: end } .on { flex: 0 1 40px; justify-content: left }
+        \\.abs { position: absolute } .hid { display: none } .box > .row { justify-content: center } .on + .row { flex-direction: row-reverse }
         ,
         // The UA's margins and paddings (see ua_tags), and declarations that
         // beat them

@@ -1784,6 +1784,7 @@ const Side = struct {
             .space_between => .{ 0, if (count > 1) spread / (count - 1) else 0 },
             .space_around => .{ spread / @max(1, count) / 2, spread / @max(1, count) },
             .space_evenly => .{ spread / (count + 1), spread / (count + 1) },
+            .flex_start, .flex_end, .left, .right => unreachable, // see gridAlignment
         };
         for (self.tracks) |*track| {
             track.start = at;

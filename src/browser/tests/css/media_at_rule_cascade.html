@@ -51,8 +51,8 @@
       #hidden-by-nested { display: none; }
     }
   }
-  /* Unsupported feature → query doesn't match → element stays visible. */
-  @media (hover: hover) {
+  /* A mouse: hover is hover, not none → query is false → element stays visible. */
+  @media (hover: none) {
     #not-hidden-unsupported { display: none; }
   }
   /* No user preference: the color scheme is light, not dark. */

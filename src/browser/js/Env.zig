@@ -63,6 +63,7 @@ var class_id_once = lp.once(initClassIds);
 // The `types` parameter is a tuple of Zig structures we want to bind to V8.
 const Env = @This();
 
+const CALL_ARENA_RETAIN = 1024 * 16;
 const LOCAL_ARENA_RETAIN = 1024 * 16;
 
 app: *App,
@@ -110,6 +111,16 @@ microtask_queues_are_running: bool,
 // last use" is a promise about the isolate's stack, not about one context.
 _local_arena: *lp.Arena,
 local_arena: Allocator,
+
+// Like local_arena, but survives calls back into JS: only reset when the
+// outermost call returns (call_depth == 0).
+_call_arena: *lp.Arena,
+call_arena: Allocator,
+
+// How many calls between JS and Zig are on the stack, in any context. Because
+// calls can be nested (e.g. a function calling a callback), the call_arena can
+// only be reset, and a microtask checkpoint can only happen, when this is 0.
+call_depth: usize = 0,
 
 // Task ids and the running task's tag (see Attribution.zig).
 attribution: Attribution,
@@ -240,6 +251,9 @@ pub fn init(app: *App, opts: InitOpts) !Env {
     const local_arena = try app.arena_factory.acquire("Env.local_arena");
     errdefer local_arena.release();
 
+    const call_arena = try app.arena_factory.acquire("Env.call_arena");
+    errdefer call_arena.release();
+
     var inspector: ?*js.Inspector = null;
     if (opts.with_inspector) {
         inspector = try Inspector.init(allocator, isolate_handle);
@@ -261,6 +275,8 @@ pub fn init(app: *App, opts: InitOpts) !Env {
         .microtask_queues_are_running = false,
         ._local_arena = local_arena,
         .local_arena = local_arena.allocator(),
+        ._call_arena = call_arena,
+        .call_arena = call_arena.allocator(),
         .gc_request_min = app.config.v8GCRequestMin(),
         .eternal_function_templates = eternal_function_templates,
     };
@@ -272,6 +288,7 @@ pub fn deinit(self: *Env) void {
     self.releaseHeapLimit();
 
     if (comptime lp.IS_DEBUG) {
+        std.debug.assert(self.call_depth == 0);
         std.debug.assert(self.contexts.items.len == 0);
     }
     for (self.contexts.items) |ctx| {
@@ -289,6 +306,7 @@ pub fn deinit(self: *Env) void {
     allocator.free(self.templates);
     allocator.free(self.eternal_function_templates);
     self.private_symbols.deinit();
+    self._call_arena.release();
     self._local_arena.release();
 
     // This has to be before it's destroyed, since the handle has to exist to
@@ -308,10 +326,13 @@ pub fn resetLocalArena(self: *Env) void {
     _ = self._local_arena._arena.reset(if (comptime lp.IS_DEBUG) .free_all else .{ .retain_with_limit = LOCAL_ARENA_RETAIN });
 }
 
+pub fn resetCallArena(self: *Env) void {
+    _ = self._call_arena._arena.reset(if (comptime lp.IS_DEBUG) .free_all else .{ .retain_with_limit = CALL_ARENA_RETAIN });
+}
+
 const ContextParams = struct {
     identity: *js.Identity,
     identity_arena: Allocator,
-    call_arena: Allocator,
     debug_name: []const u8 = "Context",
     // For an isolated world, this is the main world of its `Frame`.
     main_world: ?*Context = null,
@@ -329,6 +350,13 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     const T = @TypeOf(global);
     const is_frame = T == *Frame;
 
+    // Before the identity map is given the window: its strong handle would keep
+    // the v8 context of a failed page alive.
+    if (self.contexts.items.len >= MAX_CONTEXTS) {
+        return error.TooManyContexts;
+    }
+    try self.contexts.ensureUnusedCapacity(self.allocator, 1);
+
     const context_arena = try self.app.arena_factory.acquire(params.debug_name);
     errdefer context_arena.release();
 
@@ -337,9 +365,7 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     hs.init(isolate);
     defer hs.deinit();
 
-    // Create a per-context microtask queue for isolation
-    const microtask_queue = v8.v8__MicrotaskQueue__New(isolate.handle, v8.kExplicit).?;
-    errdefer v8.v8__MicrotaskQueue__DELETE(microtask_queue);
+    const microtask_queue = global.page.group.microtask_queue;
 
     // Reuse the window's existing global proxy across an in-place navigation.
     // The same *Window keeps its identity_map entry so reattaching it to the
@@ -360,12 +386,13 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     const v8_context = v8.v8__Context__FromSnapshot__Config(isolate.handle, snapshot_index, &.{
         .global_template = null,
         .global_object = reuse_global_object,
-        .microtask_queue = microtask_queue,
+        .microtask_queue = microtask_queue.handle,
     }).?;
 
     // Create the v8::Context and wrap it in a v8::Global
     var context_global: v8.Global = undefined;
     v8.v8__Global__New(isolate.handle, v8_context, &context_global);
+    errdefer v8.v8__Global__Reset(&context_global);
 
     // Get the global object for the context
     const global_obj = v8.v8__Context__Global(v8_context).?;
@@ -413,9 +440,9 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
         .anchor = anchor,
         .handle = context_global,
         .templates = self.templates,
-        .call_arena = params.call_arena,
+        .call_arena = self.call_arena,
         .local_arena = self.local_arena,
-        .microtask_queue = microtask_queue,
+        .microtask_queue = microtask_queue.handle,
         .script_manager = if (comptime is_frame) &global._script_manager.base else &global._script_manager,
         .scheduler = .init(context_arena.allocator(), &self.attribution, &page.settle),
         .identity = params.identity,
@@ -431,7 +458,7 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
         .page_arena = if (comptime is_frame) global.page_arena else global.arena,
         .page = context.page,
         .session = page.session,
-        .call_arena = params.call_arena,
+        .call_arena = self.call_arena,
         .local_arena = self.local_arena,
         ._factory = global._factory,
         ._scheduler = &context.scheduler,
@@ -453,10 +480,7 @@ fn _createContext(self: *Env, global: anytype, params: ContextParams) !*Context 
     // a v8 context, we can get our context out
     v8.v8__Context__SetAlignedPointerInEmbedderData(v8_context, 1, @ptrCast(context));
 
-    if (self.contexts.items.len >= MAX_CONTEXTS) {
-        return error.TooManyContexts;
-    }
-    try self.contexts.append(self.allocator, context);
+    self.contexts.appendAssumeCapacity(context);
 
     return context;
 }
@@ -475,9 +499,11 @@ pub fn hideServiceWorker(self: *const Env, comptime is_frame: bool, v8_context: 
         self.deletePrototypeMember(v8_context, global_obj, "navigator", "service_worker");
     }
 
-    // A [Global] interface's members are on its prototype and mirrored onto the
-    // global itself.
-    self.deletePrototypeMember(v8_context, global_obj, if (comptime is_frame) "window" else "worker_global_scope", "caches");
+    // A worker global scope's members are on its prototype and mirrored onto the
+    // global itself. Window's are only on the global.
+    if (comptime !is_frame) {
+        self.deletePrototypeMember(v8_context, global_obj, "worker_global_scope", "caches");
+    }
     self.deleteGlobal(v8_context, global_obj, "caches");
 }
 
@@ -538,7 +564,7 @@ pub fn destroyContext(self: *Env, context: *Context) void {
 
 pub fn runMicrotasks(self: *Env) void {
     // Checkpoints only happen at en empty JS stack.
-    if (self.isRunningScript()) {
+    if (self.call_depth > 0) {
         return;
     }
 
@@ -557,6 +583,8 @@ pub fn runMicrotasks(self: *Env) void {
 
         // Re-read len/items each iteration: a checkpoint can run JS that creates
         // a new context (e.g. an iframe), appending to (and reallocating) the list.
+        // The contexts of a PageGroup share a queue: the first one runs the jobs
+        // of all of them.
         var i: usize = 0;
         while (i < self.contexts.items.len) : (i += 1) {
             const ctx = self.contexts.items[i];
@@ -628,9 +656,8 @@ fn reportRejectedPromises(self: *Env, ctx: *Context) bool {
 fn reportRejectedPromise(ctx: *Context, promise: js.Promise, reason: js.Value) void {
     // Reporting calls back into Zig (the listeners, the reason's toString). At
     // call_depth 0 that resets the call_arena, which holds the location.
-    const call_depth = ctx.call_depth;
-    ctx.call_depth = call_depth + 1;
-    defer ctx.call_depth = call_depth;
+    ctx.env.call_depth += 1;
+    defer ctx.env.call_depth -= 1;
 
     ctx.page.recordJsError(error.JsException);
     ctx.page.status.noteException(reason.toStringSlice() catch "");
@@ -783,12 +810,7 @@ pub fn terminatePending(self: *const Env) bool {
 
 /// Whether there's a script on the stack, in any context.
 pub fn isRunningScript(self: *const Env) bool {
-    for (self.contexts.items) |ctx| {
-        if (ctx.call_depth > 0) {
-            return true;
-        }
-    }
-    return false;
+    return self.call_depth > 0;
 }
 
 /// Every frame lays out anew.
@@ -1001,8 +1023,8 @@ fn promiseRejectCallback(message_handle: v8.PromiseRejectMessage) callconv(.c) v
 
     // Called synchronously by V8, so we bypass Caller and it's call_depth
     // increment. Do it manually.
-    ctx.call_depth += 1;
-    defer ctx.call_depth -= 1;
+    ctx.env.call_depth += 1;
+    defer ctx.env.call_depth -= 1;
 
     const rejection: js.PromiseRejection = .{ .local = &local, .handle = &message_handle };
     const promise = rejection.promise();
@@ -1080,9 +1102,14 @@ fn oomCallback(c_location: [*c]const u8, details: ?*const v8.OOMDetails) callcon
     @import("../../crash_handler.zig").crash("V8 OOM", .{ .location = location, .detail = detail }, @returnAddress());
 }
 
+pub fn newMicrotaskQueue(self: *const Env) js.MicrotaskQueue {
+    return .{
+        .handle = v8.v8__MicrotaskQueue__New(self.isolate.handle, v8.kExplicit).?,
+    };
+}
+
 const DisabledApiNames = struct {
     navigator: v8.Eternal,
-    window: v8.Eternal,
     worker_global_scope: v8.Eternal,
     prototype: v8.Eternal,
     service_worker: v8.Eternal,
@@ -1097,7 +1124,6 @@ const DisabledApiNames = struct {
     fn init(isolate: *v8.Isolate) DisabledApiNames {
         var self: DisabledApiNames = undefined;
         intern(isolate, &self.navigator, "Navigator");
-        intern(isolate, &self.window, "Window");
         intern(isolate, &self.worker_global_scope, "WorkerGlobalScope");
         intern(isolate, &self.prototype, "prototype");
         intern(isolate, &self.service_worker, "serviceWorker");
@@ -1415,4 +1441,49 @@ test "Env: Frame context" {
     try testing.expectEqual(true, (try ls.local.exec("typeof Node !== 'undefined'", null)).isTrue());
     try testing.expectEqual(true, (try ls.local.exec("typeof WorkerGlobalScope === 'undefined'", null)).isTrue());
     try testing.expectEqual(true, (try ls.local.exec("typeof DedicatedWorkerGlobalScope === 'undefined'", null)).isTrue());
+}
+
+test "Env: a page that hits the context limit leaves nothing behind" {
+    const session = testing.test_session;
+    const frame = try testing.createFrame();
+    defer session.closeAllPages();
+
+    const env = frame.js.env;
+    const identity = &frame.page_group.identity;
+    const documents = &session.browser.documents;
+
+    const context_count = env.contexts.items.len;
+    try env.contexts.appendNTimes(env.allocator, frame.js, MAX_CONTEXTS - context_count);
+    defer env.contexts.shrinkRetainingCapacity(context_count);
+
+    collectGarbage(env);
+    const native_contexts = env.isolate.getHeapStatistics().number_of_native_contexts;
+    var live_documents = documents.items.items.len - documents.free.items.len;
+    const identities = identity.identity_map.count();
+
+    // Several, as an earlier test's context can still be collected below.
+    for (0..5) |_| {
+        // In a PageGroup of its own, then in one that stays.
+        try testing.expectError(error.TooManyContexts, session.createPage());
+        try testing.expectEqual(live_documents, documents.items.items.len - documents.free.items.len);
+        try testing.expectError(error.TooManyContexts, session.openPopup(frame, .{
+            .url = "about:blank",
+            .name = "",
+            .opener = frame.window,
+            .initiator_origin = null,
+        }));
+        live_documents += 1; // the group's, until it goes
+    }
+    try testing.expectEqual(identities, identity.identity_map.count());
+
+    collectGarbage(env);
+    try testing.expect(env.isolate.getHeapStatistics().number_of_native_contexts <= native_contexts);
+}
+
+// Env.memoryPressureNotification skips a small heap.
+fn collectGarbage(env: *Env) void {
+    var hs: js.HandleScope = undefined;
+    hs.init(env.isolate);
+    defer hs.deinit();
+    env.isolate.memoryPressureNotification(.critical);
 }

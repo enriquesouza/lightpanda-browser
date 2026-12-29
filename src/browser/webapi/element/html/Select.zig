@@ -311,7 +311,7 @@ fn optionDisabled(option: *const Option) bool {
     return false;
 }
 
-/// A select's box without a CSS size (its options are never laid out: see
+/// A select's content box without a CSS size (its options are never laid out: see
 /// StyleManager.inMenuList): as wide as its widest option, with room for the
 /// arrow; a menu list a line tall, a list box its size's rows (4 for a
 /// multiple one without a size).
