@@ -82,6 +82,12 @@
   testing.expectEqual("'.' is used at a wrong position in 'b..com'.", msg('a@b..com'));
   testing.expectEqual("Please enter an email address.", msg('a@-b.com'));
   testing.expectEqual("Please include an '@' in the email address. 'bad' is missing an '@'.", msg('ok@b.com, bad', true));
+  testing.expectEqual("Please enter a non-empty email address.", msg('a@b.com,,c@d.com', true));
+  testing.expectEqual("Please enter a non-empty email address.", msg('a@b.com,', true));
+  testing.expectEqual("A part followed by '@' should not contain the symbol 'é'.", msg('aé@b.com'));
+  testing.expectEqual("A part following '@' should not contain the symbol 'é'.", msg('a@bé.com'));
+  // Giant invalid email address is safely capped in validationMessage
+  testing.expectTrue(msg('a'.repeat(4000)).length < 512);
 }
 </script>
 

@@ -314,6 +314,11 @@ child_frames: std.ArrayList(*Frame) = .empty,
 // Workers created by this frame. Cleaned up when frame is destroyed.
 workers: std.ArrayList(*Worker) = .empty,
 
+// Stack-scoped tracker for <script> elements parsed during an active
+// Document.write() call so writeInternal() can clear _document_write_inserted
+// for exactly its own scripts on return (even if detached or nested).
+_document_write_scripts: ?*DocumentWriteScripts = null,
+
 // This is maybe not great. It's a counter on the number of events that we're
 // waiting on before triggering the "load" event. Essentially, we need all
 // synchronous scripts and all iframes to be loaded. Scripts are handled by the
@@ -346,6 +351,11 @@ referrer_policy: referrer.Policy = .default,
 const HttpHeader = struct {
     name: []const u8,
     value: []const u8,
+};
+
+pub const DocumentWriteScripts = struct {
+    allocator: Allocator,
+    list: std.ArrayList(*Element.Html.Script) = .empty,
 };
 
 pub const InitOpts = struct {
@@ -1317,6 +1327,17 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
     var nav_opts = opts;
     nav_opts.source_element = null;
     nav_opts.form_data = null;
+    if (nav_opts.referer) |r| {
+        nav_opts.referer = try arena.dupe(u8, r);
+    }
+    if (nav_opts.initiator_url) |*site| {
+        if (site.* == .url) {
+            site.* = .{ .url = try arena.dupe(u8, site.url) };
+        }
+    }
+    if (nav_opts.initiator_origin) |o| {
+        nav_opts.initiator_origin = try arena.dupe(u8, o);
+    }
     const referrer_source = originator.referrerSource();
     if (std.mem.startsWith(u8, referrer_source, "http")) {
         if (nav_opts.referer == null) {
@@ -3010,7 +3031,16 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
     // sheet (which would short-circuit every future re-fetch via the
     // `orelse` branch, leaving the sheet permanently unreachable through
     // `document.styleSheets`).
-    const sheet = link._sheet orelse blk: {
+    const sheet = if (link._sheet) |existing| blk: {
+        if (!link._sheet_attached) {
+            existing._disabled = link.getDisabled();
+            if (try StyleSheetList.forNode(element.asNode(), self)) |sheets| {
+                try sheets.add(existing, self);
+            }
+            link._sheet_attached = true;
+        }
+        break :blk existing;
+    } else blk: {
         const new_sheet = try CSSStyleSheet.initWithOwner(element, self);
         new_sheet._disabled = link.getDisabled();
         // parser-created, not inserted yet: Link.Build.connected lists it
@@ -3018,6 +3048,7 @@ pub fn loadExternalStylesheet(self: *Frame, link: *Element.Html.Link, href: []co
             try sheets.add(new_sheet, self);
         }
         link._sheet = new_sheet;
+        link._sheet_attached = true;
         break :blk new_sheet;
     };
 
@@ -3212,6 +3243,9 @@ pub fn adoptNodeTree(self: *Frame, node: *Node, old_owner: *Document, new_owner:
         // Another document, maybe another StyleManager: el's records stay behind
         el._style_slot = 0;
         el._attributes.adopt(node._owner, self);
+        if (el.is(Element.Html.Script)) |script| {
+            script._document_write_inserted = false;
+        }
         Element.Html.Custom.enqueueAdoptedCallbackOnElement(el, old_owner, new_owner, self);
 
         // The shadow tree follows its host across documents: re-own it and

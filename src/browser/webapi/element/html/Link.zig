@@ -42,6 +42,10 @@ _proto_canary: if (lp.IS_DEBUG) *HtmlElement else void = undefined,
 // old rules are dropped instead of accumulating in `document.styleSheets`.
 // Mirrors `Style._sheet`.
 _sheet: ?*CSSStyleSheet = null,
+// True while `_sheet` is actively attached to `document.styleSheets` for
+// `rel=stylesheet`. Detaching on `rel` change keeps `_sheet` cached for reuse
+// if `rel` toggles back, preventing unbounded sheet allocation.
+_sheet_attached: bool = false,
 // Bumped each time the link is (re)processed or disconnected. A queued
 // load/error from an earlier pass no longer matches and is dropped.
 _generation: u32 = 0,
@@ -88,7 +92,7 @@ pub fn setMedia(self: *Link, value: []const u8, frame: *Frame) !void {
 }
 
 pub fn getSheet(self: *Link) ?*CSSStyleSheet {
-    if (!self.asNode().isConnected()) {
+    if (!self.asNode().isConnected() or !self._sheet_attached) {
         return null;
     }
     return self._sheet;
@@ -104,8 +108,10 @@ fn setDisabled(self: *Link, disabled: bool, frame: *Frame) !void {
     } else {
         try self.asElement().removeAttribute(comptime .wrap("disabled"), frame);
     }
-    if (self._sheet) |sheet| {
-        sheet.setDisabled(disabled, frame);
+    if (self._sheet_attached) {
+        if (self._sheet) |sheet| {
+            sheet.setDisabled(disabled, frame);
+        }
     }
 }
 
@@ -246,26 +252,32 @@ pub const Build = struct {
         if (name.eql(comptime .wrap("media"))) {
             // regardless of the media, the sheet stays loaded, the media only
             // decides if its rules apply.
-            if (link._sheet) |sheet| {
-                sheet.rulesModified(frame);
+            if (link._sheet_attached) {
+                if (link._sheet) |sheet| {
+                    sheet.rulesModified(frame);
+                }
             }
             return;
         }
         if (name.eql(comptime .wrap("disabled"))) {
-            if (link._sheet) |sheet| {
-                sheet.setDisabled(element.hasAttributeInterned("disabled"), frame);
+            if (link._sheet_attached) {
+                if (link._sheet) |sheet| {
+                    sheet.setDisabled(element.hasAttributeInterned("disabled"), frame);
+                }
             }
             return;
         }
         const is_rel = name.eql(comptime .wrap("rel"));
         if (!is_rel and !name.eql(comptime .wrap("href"))) return;
         if (is_rel and !isStylesheet(value.str())) {
-            if (link._sheet) |sheet| {
-                link._sheet = null;
-                if (try StyleSheetList.forNode(element.asNode(), frame)) |sheets| {
-                    sheets.remove(sheet);
+            if (link._sheet_attached) {
+                link._sheet_attached = false;
+                if (link._sheet) |sheet| {
+                    if (try StyleSheetList.forNode(element.asNode(), frame)) |sheets| {
+                        sheets.remove(sheet);
+                    }
+                    sheet.rulesModified(frame);
                 }
-                sheet.rulesModified(frame);
             }
         }
         if (is_rel and std.mem.eql(u8, value.str(), link._processed_rel)) return;
@@ -284,7 +296,9 @@ pub const Build = struct {
 
     // A moved link keeps its sheet. That sheet takes the link's new position.
     pub fn connected(element: *Element, frame: *Frame) !void {
-        const sheet = element.as(Link)._sheet orelse return;
+        const link = element.as(Link);
+        if (!link._sheet_attached) return;
+        const sheet = link._sheet orelse return;
         const sheets = try StyleSheetList.forNode(element.asNode(), frame) orelse return;
         try sheets.reposition(sheet, frame);
         sheet.rulesModified(frame);

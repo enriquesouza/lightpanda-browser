@@ -212,7 +212,14 @@ const OpenContext = struct {
         }) catch |err| {
             log.debug(.storage, "idb reschedule open", .{ .err = err });
             if (self._upgrade) |txn| {
+                if (txn._begun) {
+                    txn._engine.rollback();
+                    txn._begun = false;
+                }
+                txn._settled = true;
                 self._upgrade = null;
+                self.request._txn = .none;
+                txn._db._txn = null;
                 const engine = txn._engine;
                 _ = engine.releaseGate(&self._gate_waiter);
                 txn.releaseRef(self.exec.page.group);

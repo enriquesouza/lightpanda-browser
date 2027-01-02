@@ -706,12 +706,14 @@ fn drainInner(self: *IDBTransaction) ?u32 {
         const start_resets = exec.js.scheduler.resets;
         self.deliverBatch(exec);
         if (exec.js.scheduler.resets != start_resets) {
-            if (self._begun and !self._settled) {
-                self._engine.rollback();
-                self._begun = false;
+            if (!self._settled) {
+                if (self._begun) {
+                    self._engine.rollback();
+                    self._begun = false;
+                }
+                self._settled = true;
+                _ = self._engine.releaseGate(&self._gate_waiter);
             }
-            self._settled = true;
-            _ = self._engine.releaseGate(&self._gate_waiter);
             return null;
         }
         if (self._settled) {
@@ -733,7 +735,15 @@ fn drainInner(self: *IDBTransaction) ?u32 {
             }
             self.scheduleDrain() catch |err| {
                 log.debug(.storage, "idb reschedule drain", .{ .err = err });
-                self.abortWith(exec, err) catch {};
+                self._committing = false;
+                self.abortWith(exec, err) catch {
+                    if (self._begun) {
+                        self._engine.rollback();
+                        self._begun = false;
+                    }
+                    self._settled = true;
+                    _ = self._engine.releaseGate(&self._gate_waiter);
+                };
             };
             return null;
         }

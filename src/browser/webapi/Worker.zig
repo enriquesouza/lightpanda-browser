@@ -347,17 +347,17 @@ fn _fireErrorEvent(self: *Worker, message: []const u8, error_value: ?js.Value.Gl
 
 pub fn terminate(self: *Worker) void {
     self._terminated = true;
-    // Abort any pending script fetch
-    if (self._http_transfer) |resp| {
-        resp.cancel();
-        self._http_transfer = null;
-    }
     if (self._worker_scope) |scope| {
         scope.close();
         for (scope._pending_messages.items) |message| {
             message.release();
         }
         scope._pending_messages.clearRetainingCapacity();
+    }
+    // Abort any pending script fetch
+    if (self._http_transfer) |resp| {
+        resp.cancel();
+        self._http_transfer = null;
     }
 }
 
@@ -423,6 +423,12 @@ const ReceiveMessageCallback = struct {
         defer self.message.releasePorts();
 
         const worker = self.worker;
+        if (worker._terminated) {
+            if (self.message.data) |d| {
+                d.release();
+            }
+            return null;
+        }
         const target = worker.asEventTarget();
         const frame = worker._frame.get() orelse {
             if (self.message.data) |d| {

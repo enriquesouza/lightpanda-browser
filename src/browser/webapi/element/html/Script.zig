@@ -153,14 +153,14 @@ pub const Build = struct {
             return;
         }
         const self = node.as(Script);
-        if (frame._parse_mode == .document_write) {
-            self._document_write_inserted = true;
-            self._parser_inserted = false;
-            self._force_async = false;
-            return;
-        }
         self._parser_inserted = false;
         self._force_async = self.asElement().getAttributeInterned("async") == null;
+        if (frame._parse_mode == .document_write and node.getDocument(frame)._frame != null) {
+            if (frame._document_write_scripts) |dw| {
+                try dw.list.append(dw.allocator, self);
+            }
+            self._document_write_inserted = true;
+        }
     }
 
     pub fn attributeChange(element: *Element, name: String, _: String, frame: *Frame) !void {

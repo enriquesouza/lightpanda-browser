@@ -1010,7 +1010,7 @@ fn textParent(self: *const Range) ?*Node.Element {
 // Text inside a `display: contents` element has a box even though the element
 // doesn't.
 fn measureText(parent: *Node.Element, text: []const u8, frame: *Frame) ?DOMRect.Data {
-    if (parent.isVisible(frame) == false) {
+    if (parent.hasLayoutBox(frame) == false) {
         return null;
     }
     const owner = parent.ownerFrame(frame) orelse return null;

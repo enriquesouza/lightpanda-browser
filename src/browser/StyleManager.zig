@@ -16693,10 +16693,14 @@ pub fn customPropertyValue(self: *StyleManager, allocator: Allocator, el: *Eleme
 // `el`, or its fallback. `reach`: the memos of the property this is for.
 // False for an invalid value: a variable nothing declares, a cycle.
 fn expandVars(self: *StyleManager, el: *Element, reach: Memos, value: []const u8, out: *Var.Out, depth: u8) bool {
-    return self.expandVarsFor(el, .none, reach, value, out, depth);
+    return self.expandVarsForVisiting(el, .none, reach, value, out, depth, &.{});
 }
 
 fn expandVarsFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, reach: Memos, value: []const u8, out: *Var.Out, depth: u8) bool {
+    return self.expandVarsForVisiting(el, pseudo, reach, value, out, depth, &.{});
+}
+
+fn expandVarsForVisiting(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, reach: Memos, value: []const u8, out: *Var.Out, depth: u8, visiting: []const properties.Id) bool {
     var rest = value;
     while (Var.find(rest)) |start| {
         const args_start = start + "var(".len;
@@ -16716,11 +16720,11 @@ fn expandVarsFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElemen
         }
         const mark = out.len;
         const pending = out.pending_comment;
-        if (self.expandVarFor(el, pseudo, reach, name, out, depth) == false) {
+        if (self.expandVarForVisiting(el, pseudo, reach, name, out, depth, visiting) == false) {
             out.len = mark;
             out.pending_comment = pending;
             const fallback = args[(comma orelse return false) + 1 ..];
-            if (self.expandVarsFor(el, pseudo, reach, std.mem.trim(u8, fallback, &std.ascii.whitespace), out, depth) == false) {
+            if (self.expandVarsForVisiting(el, pseudo, reach, std.mem.trim(u8, fallback, &std.ascii.whitespace), out, depth, visiting) == false) {
                 return false;
             }
         }
@@ -16742,17 +16746,26 @@ fn expandVarsFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElemen
 
 // Appends the value of the custom property `name` on `el` (or its `pseudo`
 // element first when `pseudo != .none`): the nearest declaration up the flat
-// tree, its own variables resolved where it's declared.
-fn expandVarFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, reach: Memos, name: []const u8, out: *Var.Out, depth: u8) bool {
-    if (depth == Var.max_depth or name.len < 3 or std.mem.startsWith(u8, name, "--") == false) {
+// tree, its own variables resolved where it's declared. Rejects cycles in
+// O(cycle_length) via the stack-allocated `visiting` set.
+fn expandVarForVisiting(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement, reach: Memos, name: []const u8, out: *Var.Out, depth: u8, visiting: []const properties.Id) bool {
+    if (depth == Var.max_depth or visiting.len >= Var.max_depth or name.len < 3 or std.mem.startsWith(u8, name, "--") == false) {
         return false;
     }
     const page = self.frame.page;
     // Numbered even when nothing declares it: what declares it later then
     // finds what it reaches.
     const id = (page.group.css_custom_names.intern(page.arena, name) catch return false) orelse return false;
+    for (visiting) |seen| {
+        if (seen == id) return false;
+    }
     const rules = self.parsedRules(self.lazy_rules.getPtr(id)) catch return false;
     self.varRead(id, reach, rules);
+
+    var next_buf: [Var.max_depth]properties.Id = undefined;
+    @memcpy(next_buf[0..visiting.len], visiting);
+    next_buf[visiting.len] = id;
+    const next_visiting = next_buf[0 .. visiting.len + 1];
 
     if (pseudo == .before or pseudo == .after) {
         if (self.cascade.declaredForPseudo(el, pseudo, id, self)) |decl| {
@@ -16761,7 +16774,7 @@ fn expandVarFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement
                     return false;
                 }
                 if (Var.in(decl.value)) {
-                    return self.expandVarsFor(el, pseudo, reach, decl.value, out, depth + 1);
+                    return self.expandVarsForVisiting(el, pseudo, reach, decl.value, out, depth + 1, next_visiting);
                 }
                 return out.append(decl.value);
             }
@@ -16778,7 +16791,7 @@ fn expandVarFor(self: *StyleManager, el: *Element, pseudo: Element.PseudoElement
             return false;
         }
         if (Var.in(declared)) {
-            return self.expandVars(elem, reach, declared, out, depth + 1);
+            return self.expandVarsForVisiting(elem, .none, reach, declared, out, depth + 1, next_visiting);
         }
         return out.append(declared);
     }

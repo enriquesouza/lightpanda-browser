@@ -800,14 +800,19 @@ fn emailValidationMessage(self: *const Input, frame: *Frame) []const u8 {
         return fallback;
     } else value;
 
+    if (address.len == 0) {
+        return "Please enter a non-empty email address.";
+    }
+
+    const shown_address = truncateEmailSnippet(address);
     const at = std.mem.findScalar(u8, address, '@') orelse {
-        return frame.local_arena.print("Please include an '@' in the email address. '{s}' is missing an '@'.", .{address}) catch fallback;
+        return frame.local_arena.print("Please include an '@' in the email address. '{s}' is missing an '@'.", .{shown_address}) catch fallback;
     };
     if (at == 0) {
-        return frame.local_arena.print("Please enter a part followed by '@'. '{s}' is incomplete.", .{address}) catch fallback;
+        return frame.local_arena.print("Please enter a part followed by '@'. '{s}' is incomplete.", .{shown_address}) catch fallback;
     }
     if (at == address.len - 1) {
-        return frame.local_arena.print("Please enter a part following '@'. '{s}' is incomplete.", .{address}) catch fallback;
+        return frame.local_arena.print("Please enter a part following '@'. '{s}' is incomplete.", .{shown_address}) catch fallback;
     }
 
     const local = address[0..at];
@@ -827,10 +832,20 @@ fn emailValidationMessage(self: *const Input, frame: *Frame) []const u8 {
     }
 
     if (domain[0] == '.' or domain[domain.len - 1] == '.' or std.mem.indexOf(u8, domain, "..") != null) {
-        return frame.local_arena.print("'.' is used at a wrong position in '{s}'.", .{domain}) catch fallback;
+        return frame.local_arena.print("'.' is used at a wrong position in '{s}'.", .{truncateEmailSnippet(domain)}) catch fallback;
     }
 
     return fallback;
+}
+
+// Cap echoed address/domain length in validationMessage to prevent unbounded
+// local_arena allocations on giant invalid email values.
+fn truncateEmailSnippet(slice: []const u8) []const u8 {
+    const max_bytes = 256;
+    if (slice.len <= max_bytes) return slice;
+    var end: usize = max_bytes;
+    while (end > 0 and (slice[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return slice[0..end];
 }
 
 fn utf8CharSlice(slice: []const u8, index: usize) []const u8 {

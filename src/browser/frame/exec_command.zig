@@ -630,6 +630,9 @@ fn parseFormatBlockTag(raw: []const u8) ?Element.Tag {
     return if (isFormattableBlock(tag)) tag else null;
 }
 
+// Verified against Chromium 1260: all 22 tags are accepted by
+// execCommand('formatBlock') and reported by queryCommandValue('formatBlock')
+// (while <li> returns "").
 fn isFormattableBlock(tag: Element.Tag) bool {
     return switch (tag) {
         .address, .article, .aside, .blockquote, .dd, .div, .dl, .dt, .footer, .h1, .h2, .h3, .h4, .h5, .h6, .header, .hgroup, .main, .nav, .p, .pre, .section => true,
@@ -640,30 +643,261 @@ fn isFormattableBlock(tag: Element.Tag) bool {
 fn isBlockSeparator(node: *Node) bool {
     const el = node.is(Element) orelse return false;
     return switch (el.getTag()) {
-        .address, .article, .aside, .blockquote, .dd, .details, .dialog, .div, .dl, .dt, .fieldset, .figcaption, .figure, .footer, .form, .h1, .h2, .h3, .h4, .h5, .h6, .header, .hgroup, .hr, .li, .main, .nav, .ol, .p, .pre, .section, .table, .ul => true,
+        .address, .article, .aside, .blockquote, .caption, .dd, .details, .dialog, .div, .dl, .dt, .fieldset, .figcaption, .figure, .footer, .form, .h1, .h2, .h3, .h4, .h5, .h6, .header, .hgroup, .hr, .li, .main, .nav, .ol, .p, .pre, .section, .table, .tbody, .td, .tfoot, .th, .thead, .tr, .ul => true,
         else => false,
     };
 }
 
-fn enclosingFormattableBlock(node: *Node, host: *Element) ?*Element {
+fn canContainFlowBlock(node: *Node, host_node: *Node) bool {
+    if (node == host_node) return true;
+    const el = node.is(Element) orelse return false;
+    return switch (el.getTag()) {
+        .caption, .dd, .details, .dialog, .dt, .fieldset, .figcaption, .figure, .form, .li, .td, .th => true,
+        else => false,
+    };
+}
+
+fn isNodeEditableInHost(node: *Node, host: *Element) bool {
+    const host_node = host.asNode();
+    var current: ?*Node = node;
+    while (current) |n| : (current = n.parentNode()) {
+        if (n == host_node) return true;
+        if (n.is(Element)) |el| {
+            if (!el.isRichlyEditable()) return false;
+        }
+    }
+    return false;
+}
+
+const HasSepCache = std.AutoHashMapUnmanaged(*Node, bool);
+
+fn hasDescendantBlockSeparator(root: *Node, cache: ?*HasSepCache, alloc: std.mem.Allocator) !bool {
+    if (cache) |c| {
+        if (c.get(root)) |cached| return cached;
+    }
+    var found = false;
+    var cur = root.firstChild();
+    while (cur) |n| {
+        if (isBlockSeparator(n)) {
+            found = true;
+            break;
+        }
+        if (cache) |c| {
+            if (c.get(n)) |cached| {
+                if (cached) {
+                    found = true;
+                    break;
+                }
+                cur = nextAfterSubtree(n, root);
+                continue;
+            }
+        }
+        cur = nextInPreOrder(n, root);
+    }
+    if (cache) |c| {
+        try c.put(alloc, root, found);
+    }
+    return found;
+}
+
+fn enclosingFormattableBlock(node: *Node, host: *Element, cache: ?*HasSepCache, alloc: std.mem.Allocator) !?*Element {
     const host_node = host.asNode();
     var current: ?*Node = node;
     while (current) |n| : (current = n.parentNode()) {
         if (n == host_node) return null;
         if (n.is(Element)) |el| {
+            if (!el.isRichlyEditable()) return null;
             if (isFormattableBlock(el.getTag())) {
-                return el;
+                return if (try hasDescendantBlockSeparator(n, cache, alloc)) null else el;
             }
+            if (isBlockSeparator(n)) return null;
         }
     }
     return null;
+}
+
+fn childAtOffset(parent: *Node, offset: u32) ?*Node {
+    var idx: u32 = 0;
+    var cur = parent.firstChild();
+    while (cur) |c| : (cur = c.nextSibling()) {
+        if (idx == offset) return c;
+        idx += 1;
+    }
+    return null;
+}
+
+// Next node after `node`'s entire subtree in pre-order within `root`.
+fn nextAfterSubtree(node: *Node, root: *Node) ?*Node {
+    var cur: ?*Node = node;
+    while (cur) |n| {
+        if (n == root) return null;
+        if (n.nextSibling()) |sib| return sib;
+        cur = n.parentNode();
+    }
+    return null;
+}
+
+// Next node in pre-order traversal bounded within `root`.
+fn nextInPreOrder(node: *Node, root: *Node) ?*Node {
+    if (node.firstChild()) |child| return child;
+    return nextAfterSubtree(node, root);
+}
+
+fn lastDescendantOrSelf(node: *Node) *Node {
+    var cur = node;
+    while (cur.lastChild()) |last| {
+        cur = last;
+    }
+    return cur;
+}
+
+// Immediately preceding node in pre-order strictly inside `root`.
+fn prevInPreOrder(node: *Node, root: *Node) ?*Node {
+    if (node == root) return null;
+    if (node.previousSibling()) |prev| return lastDescendantOrSelf(prev);
+    const parent = node.parentNode() orelse return null;
+    return if (parent == root) null else parent;
+}
+
+// Resolve the inclusive first node for a range start boundary within `host`.
+fn resolveStartTarget(container: *Node, offset: u32, collapsed: bool, host: *Element, cache: ?*HasSepCache, alloc: std.mem.Allocator) !?*Node {
+    const host_node = host.asNode();
+    if (container.is(Element) == null) return container;
+    if (childAtOffset(container, offset)) |child| return child;
+    if (collapsed) return container.lastChild() orelse container;
+    if (offset == 0 and container.firstChild() == null and (try enclosingFormattableBlock(container, host, cache, alloc)) != null) {
+        return container;
+    }
+    return nextAfterSubtree(container, host_node);
+}
+
+// Resolve the inclusive last node in pre-order for a non-collapsed range end boundary.
+fn resolveEndTarget(container: *Node, offset: u32, host_node: *Node) ?*Node {
+    if (container.is(Element) == null) return container;
+    if (offset == 0) return prevInPreOrder(container, host_node);
+    const child = childAtOffset(container, offset - 1) orelse container.lastChild() orelse return prevInPreOrder(container, host_node);
+    return lastDescendantOrSelf(child);
+}
+
+// True iff `a` comes before or equals `b` in pre-order within a shared tree.
+fn comesBeforeOrEqual(a: *Node, b: *Node) bool {
+    if (a == b) return true;
+    if (isDescendantOrSelf(b, a)) return true;
+    if (isDescendantOrSelf(a, b)) return false;
+    var anc = a.parentNode();
+    while (anc) |lca| : (anc = lca.parentNode()) {
+        if (isDescendantOrSelf(b, lca)) {
+            const child_a = directChildUnder(a, lca) orelse return false;
+            const child_b = directChildUnder(b, lca) orelse return false;
+            var cur = child_a.nextSibling();
+            while (cur) |s| : (cur = s.nextSibling()) {
+                if (s == child_b) return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+// Nearest block-separator ancestor inside `host` (or `host` itself).
+fn nearestBlockContainer(node: *Node, host_node: *Node) *Node {
+    var cur: ?*Node = node.parentNode();
+    while (cur) |n| : (cur = n.parentNode()) {
+        if (n == host_node) return host_node;
+        if (isBlockSeparator(n)) return n;
+    }
+    return host_node;
+}
+
+fn directChildUnder(node: *Node, ancestor: *Node) ?*Node {
+    var cur: ?*Node = node;
+    while (cur) |n| : (cur = n.parentNode()) {
+        if (n.parentNode() == ancestor) return n;
+    }
+    return null;
+}
+
+fn isDescendantOrSelf(node: *Node, ancestor: *Node) bool {
+    var cur: ?*Node = node;
+    while (cur) |n| : (cur = n.parentNode()) {
+        if (n == ancestor) return true;
+    }
+    return false;
+}
+
+const FormatTarget = union(enum) {
+    block: *Element,
+    inline_run: struct {
+        parent: *Node,
+        first: *Node,
+        last: *Node,
+    },
+};
+
+// Collects the target containing `node` and returns the last node covered by
+// that target (the leaf block or inline-run tail) so the caller can skip past
+// it in O(1) instead of rescanning every descendant/sibling in O(N^2).
+fn collectTargetForNode(
+    node: *Node,
+    host: *Element,
+    targets: *std.ArrayList(FormatTarget),
+    seen: *std.AutoHashMapUnmanaged(*Node, void),
+    has_sep: *HasSepCache,
+    alloc: std.mem.Allocator,
+) !?*Node {
+    const host_node = host.asNode();
+    if (!isNodeEditableInHost(node, host)) return null;
+    if (try enclosingFormattableBlock(node, host, has_sep, alloc)) |block| {
+        const block_node = block.asNode();
+        const gop = try seen.getOrPut(alloc, block_node);
+        if (!gop.found_existing) {
+            try targets.append(alloc, .{ .block = block });
+        }
+        return block_node;
+    }
+
+    if (node == host_node or isBlockSeparator(node)) return null;
+
+    const container = nearestBlockContainer(node, host_node);
+    if (!canContainFlowBlock(container, host_node) and !isFormattableBlock(container.as(Element).getTag())) return null;
+    const anchor = directChildUnder(node, container) orelse return null;
+    if (isBlockSeparator(anchor)) return null;
+
+    var run_first = anchor;
+    while (run_first.previousSibling()) |prev| {
+        if (isBlockSeparator(prev)) break;
+        run_first = prev;
+    }
+    var run_last = anchor;
+    while (run_last.nextSibling()) |next| {
+        if (isBlockSeparator(next)) break;
+        run_last = next;
+    }
+
+    const gop = try seen.getOrPut(alloc, run_first);
+    if (!gop.found_existing) {
+        try targets.append(alloc, .{ .inline_run = .{
+            .parent = container,
+            .first = run_first,
+            .last = run_last,
+        } });
+    }
+    return run_last;
 }
 
 fn formatBlockValue(frame: *Frame) []const u8 {
     const doc = frame.document;
     const host = formatHost(doc) orelse return "";
     const range = (doc._selection._range orelse return "").asAbstractRange();
-    const block = enclosingFormattableBlock(range.getStartContainer(), host) orelse return "";
+    const target = (resolveStartTarget(
+        range.getStartContainer(),
+        range.getStartOffset(),
+        range.getCollapsed(),
+        host,
+        null,
+        frame.local_arena,
+    ) catch return "") orelse range.getStartContainer();
+    const block = (enclosingFormattableBlock(target, host, null, frame.local_arena) catch return "") orelse return "";
     return @tagName(block.getTag());
 }
 
@@ -673,6 +907,7 @@ fn formatBlock(frame: *Frame, value: []const u8) !bool {
     const host = formatHost(doc) orelse return false;
     const selection = &doc._selection;
     const range = (selection._range orelse return false).asAbstractRange();
+    const collapsed = range.getCollapsed();
     const backward = selection._direction == .backward;
 
     var start_node = range.getStartContainer();
@@ -681,98 +916,137 @@ fn formatBlock(frame: *Frame, value: []const u8) !bool {
     var end_offset = range.getEndOffset();
 
     const host_node = host.asNode();
-    if (enclosingFormattableBlock(start_node, host)) |block| {
-        if (block.getTag() != tag) {
-            const parent = block.asNode().parentNode() orelse return false;
-            const replacement = (try Frame.node_factory.createElementNS(doc, .html, @tagName(tag), null)).as(Element);
-            _ = try parent.insertBefore(replacement.asNode(), block.asNode(), frame);
-            while (block.asNode().firstChild()) |child| {
-                _ = try replacement.asNode().appendChild(child, frame);
-            }
-            _ = try parent.removeChild(block.asNode(), frame);
-            if (start_node == block.asNode()) start_node = replacement.asNode();
-            if (end_node == block.asNode()) end_node = replacement.asNode();
+    var targets: std.ArrayList(FormatTarget) = .empty;
+    var seen_targets: std.AutoHashMapUnmanaged(*Node, void) = .empty;
+    var has_sep_cache: HasSepCache = .empty;
+
+    const start_target = try resolveStartTarget(start_node, start_offset, collapsed, host, &has_sep_cache, frame.call_arena);
+    if (collapsed) {
+        if (start_target) |target| {
+            _ = try collectTargetForNode(target, host, &targets, &seen_targets, &has_sep_cache, frame.call_arena);
         }
     } else {
-        // Find the direct child of `host` containing the caret/start, or wrap
-        // contiguous inline/text siblings at the caret position.
-        var anchor_child: ?*Node = null;
-        if (start_node == host_node) {
-            var idx: u32 = 0;
-            var cur = host_node.firstChild();
-            while (cur) |c| : (cur = c.nextSibling()) {
-                if (idx == start_offset) {
-                    anchor_child = c;
-                    break;
-                }
-                idx += 1;
-            }
-            if (anchor_child == null) anchor_child = host_node.lastChild();
-        } else {
-            var cur: ?*Node = start_node;
-            while (cur) |n| : (cur = n.parentNode()) {
-                if (n.parentNode() == host_node) {
-                    anchor_child = n;
-                    break;
+        const end_target = resolveEndTarget(end_node, end_offset, host_node);
+        if (start_target) |first_node| {
+            if (end_target) |last_node| {
+                if (comesBeforeOrEqual(first_node, last_node)) {
+                    var cur: ?*Node = first_node;
+                    while (cur) |n| {
+                        if (n.is(Element)) |el| {
+                            if (!el.isRichlyEditable()) {
+                                if (n == last_node or isDescendantOrSelf(last_node, n)) break;
+                                cur = nextAfterSubtree(n, host_node);
+                                continue;
+                            }
+                        }
+                        if (try collectTargetForNode(n, host, &targets, &seen_targets, &has_sep_cache, frame.call_arena)) |skip_to| {
+                            if (skip_to == last_node or isDescendantOrSelf(last_node, skip_to)) break;
+                            cur = nextAfterSubtree(skip_to, host_node);
+                            continue;
+                        }
+                        if (n == last_node) break;
+                        cur = nextInPreOrder(n, host_node);
+                    }
                 }
             }
         }
+    }
 
-        const replacement = (try Frame.node_factory.createElementNS(doc, .html, @tagName(tag), null)).as(Element);
-        if (anchor_child) |anchor| {
-            if (!isBlockSeparator(anchor)) {
-                var run_first = anchor;
-                while (run_first.previousSibling()) |prev| {
-                    if (isBlockSeparator(prev)) break;
-                    run_first = prev;
-                }
-                var run_last = anchor;
-                while (run_last.nextSibling()) |next| {
-                    if (isBlockSeparator(next)) break;
-                    run_last = next;
-                }
-
-                // Count index of run_first among host's children for host-offset remapping.
-                var first_idx: u32 = 0;
-                var scan = host_node.firstChild();
-                while (scan) |s| : (scan = s.nextSibling()) {
-                    if (s == run_first) break;
-                    first_idx += 1;
-                }
-                var moved_count: u32 = 0;
-
-                _ = try host_node.insertBefore(replacement.asNode(), run_first, frame);
-                var cur: ?*Node = run_first;
-                while (cur) |n| {
-                    const is_last = n == run_last;
-                    const next = n.nextSibling();
-                    _ = try replacement.asNode().appendChild(n, frame);
-                    moved_count += 1;
-                    if (is_last) break;
-                    cur = next;
-                }
-
-                if (start_node == host_node) {
-                    start_node = replacement.asNode();
-                    start_offset = @min(start_offset -| first_idx, moved_count);
-                }
-                if (end_node == host_node) {
-                    end_node = replacement.asNode();
-                    end_offset = @min(end_offset -| first_idx, moved_count);
-                }
-            } else {
-                _ = try host_node.insertBefore(replacement.asNode(), anchor, frame);
-                start_node = replacement.asNode();
-                start_offset = 0;
-                end_node = replacement.asNode();
-                end_offset = 0;
+    // Same-tag no-op: do not rewrite selection or fire a spurious input event.
+    if (targets.items.len > 0) {
+        var all_same_tag = true;
+        for (targets.items) |t| {
+            if (t != .block or t.block.getTag() != tag) {
+                all_same_tag = false;
+                break;
             }
+        }
+        if (all_same_tag) {
+            return true;
+        }
+    }
+
+    if (targets.items.len == 0) {
+        if (!collapsed) return true;
+        if (!isNodeEditableInHost(start_node, host)) return true;
+        // Empty container (e.g. empty editing host or empty <li>/<td>): insert
+        // a new block inside the nearest flow-block container at the caret offset.
+        const container = if (start_node == host_node or isBlockSeparator(start_node)) blk: {
+            if (!canContainFlowBlock(start_node, host_node)) return true;
+            break :blk start_node;
+        } else blk: {
+            const c = nearestBlockContainer(start_node, host_node);
+            if (!canContainFlowBlock(c, host_node)) return true;
+            break :blk c;
+        };
+        const replacement = (try Frame.node_factory.createElementNS(doc, .html, @tagName(tag), null)).as(Element);
+        const ref_child = if (start_node == container) childAtOffset(container, start_offset) else null;
+        if (ref_child) |before| {
+            _ = try container.insertBefore(replacement.asNode(), before, frame);
         } else {
-            _ = try host_node.appendChild(replacement.asNode(), frame);
-            start_node = replacement.asNode();
-            start_offset = 0;
-            end_node = replacement.asNode();
-            end_offset = 0;
+            _ = try container.appendChild(replacement.asNode(), frame);
+        }
+        start_node = replacement.asNode();
+        start_offset = 0;
+        end_node = replacement.asNode();
+        end_offset = 0;
+    } else {
+        for (targets.items) |target| {
+            switch (target) {
+                .block => |block| {
+                    if (block.getTag() == tag) continue;
+                    const parent = block.asNode().parentNode() orelse continue;
+                    const replacement = (try Frame.node_factory.createElementNS(doc, .html, @tagName(tag), null)).as(Element);
+                    _ = try parent.insertBefore(replacement.asNode(), block.asNode(), frame);
+                    while (block.asNode().firstChild()) |child| {
+                        _ = try replacement.asNode().appendChild(child, frame);
+                    }
+                    _ = try parent.removeChild(block.asNode(), frame);
+                    if (start_node == block.asNode()) start_node = replacement.asNode();
+                    if (end_node == block.asNode()) end_node = replacement.asNode();
+                },
+                .inline_run => |run| {
+                    // Verify run_first is still attached to parent (not moved by an earlier target).
+                    if (run.first.parentNode() != run.parent) continue;
+                    var first_idx: u32 = 0;
+                    var scan = run.parent.firstChild();
+                    while (scan) |s| : (scan = s.nextSibling()) {
+                        if (s == run.first) break;
+                        first_idx += 1;
+                    }
+
+                    const replacement = (try Frame.node_factory.createElementNS(doc, .html, @tagName(tag), null)).as(Element);
+                    _ = try run.parent.insertBefore(replacement.asNode(), run.first, frame);
+
+                    var moved_count: u32 = 0;
+                    var cur: ?*Node = run.first;
+                    while (cur) |n| {
+                        const is_last = n == run.last;
+                        const next = n.nextSibling();
+                        _ = try replacement.asNode().appendChild(n, frame);
+                        moved_count += 1;
+                        if (is_last) break;
+                        cur = next;
+                    }
+
+                    if (start_node == run.parent) {
+                        if (start_offset >= first_idx and start_offset <= first_idx + moved_count) {
+                            start_node = replacement.asNode();
+                            start_offset -= first_idx;
+                        } else if (start_offset > first_idx + moved_count) {
+                            start_offset -= moved_count - 1;
+                        }
+                    }
+                    if (end_node == run.parent) {
+                        if (end_offset >= first_idx and end_offset <= first_idx + moved_count) {
+                            end_node = replacement.asNode();
+                            end_offset -= first_idx;
+                        } else if (end_offset > first_idx + moved_count) {
+                            end_offset -= moved_count - 1;
+                        }
+                    }
+                },
+            }
         }
     }
 
@@ -782,11 +1056,12 @@ fn formatBlock(frame: *Frame, value: []const u8) !bool {
         try selection.setBaseAndExtent(start_node, start_offset, end_node, end_offset, frame);
     }
 
+    // Blink dispatches InputEvent with inputType "" (InputType::kNone) for formatBlock.
     const event = try InputEvent.initTrusted(comptime .wrap("input"), .{
         .bubbles = true,
         .composed = true,
         .data = null,
-        .inputType = "formatBlock",
+        .inputType = "",
     }, frame);
     try frame._event_manager.dispatch(host.asEventTarget(), event.asEvent());
     return true;

@@ -83,6 +83,11 @@ pub const GlobalSlot = struct {
     }
 
     pub fn resetTo(self: *GlobalSlot, value: Value) void {
+        if (comptime lp.IS_DEBUG) {
+            if (self.tracker) |t| {
+                std.debug.assert(self.gindex < t.list.items.len and t.list.items[self.gindex] == self);
+            }
+        }
         self.reset();
         v8.v8__Global__New(value.local.ctx.isolate.handle, value.handle, &self.handle);
     }

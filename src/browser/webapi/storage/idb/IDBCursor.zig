@@ -86,9 +86,12 @@ _plain_continues: u32 = 0,
 // Staged position for versionchange transactions (where seeks execute
 // synchronously in submit() to stay ordered with createIndex/put, but JS must
 // not observe the next record until the next success event is delivered).
-// Holds one record at a time, in buffers reused like the ones above.
+// Reuses dedicated staging buffers swapped in beforeDeliver() so upgrade scans
+// stay O(1) in arena memory and never copy or fail during delivery.
+_pending_key_buf: std.ArrayList(u8) = .empty,
+_pending_pk_buf: std.ArrayList(u8) = .empty,
+_pending_val_buf: std.ArrayList(u8) = .empty,
 _pending: ?Staged = null,
-_pending_buf: std.ArrayList(u8) = .empty,
 
 // Many cursors only want the first record or two, or delete as they go: these
 // never read ahead.
@@ -106,9 +109,7 @@ const Prefetch = struct {
 const Staged = union(enum) {
     exhausted,
     record: struct {
-        key: []const u8,
-        primary_key: []const u8,
-        value: ?[]const u8,
+        has_value: bool,
     },
 };
 
@@ -231,14 +232,24 @@ pub fn beforeDeliver(self: *IDBCursor) void {
                 self._key = null;
                 self._primary_key = null;
                 self._value = null;
+                self._request.setNull();
             },
             .record => |rec| {
-                self.applyPosition(rec.key, rec.primary_key, rec.value) catch {
-                    self.invalidateValue();
-                    self._key = null;
-                    self._primary_key = null;
+                self.invalidateValue();
+                std.mem.swap(std.ArrayList(u8), &self._key_buf, &self._pending_key_buf);
+                self._key = self._key_buf.items;
+                if (self._index_id != null) {
+                    std.mem.swap(std.ArrayList(u8), &self._pk_buf, &self._pending_pk_buf);
+                    self._primary_key = self._pk_buf.items;
+                } else {
+                    self._primary_key = self._key;
+                }
+                if (rec.has_value) {
+                    std.mem.swap(std.ArrayList(u8), &self._val_buf, &self._pending_val_buf);
+                    self._value = self._val_buf.items;
+                } else {
                     self._value = null;
-                };
+                }
             },
         }
     }
@@ -254,10 +265,9 @@ pub fn @"continue"(self: *IDBCursor, key_arg: ?js.Value, exec: *Execution) !void
         // Key conversion (DataError) must run before the got-value flag is
         // cleared, so a failing continue() leaves the cursor re-iterable.
         const encoded = try Key.encodeValue(self._txn._arena.allocator(), k);
-        // Key conversion may have executed user JS that moved/exhausted this cursor.
-        if (self._got_value == false) {
-            return error.InvalidStateError;
-        }
+        // Key conversion may have executed user JS that moved/exhausted this
+        // cursor, aborted the transaction, or deleted the source.
+        try self.assertIterable();
         const current_key = self._key orelse return error.InvalidStateError;
         // The target must move past the current key in the iteration direction.
         const order = std.mem.order(u8, encoded, current_key);
@@ -286,9 +296,7 @@ fn continuePrimaryKey(self: *IDBCursor, key_arg: js.Value, primary_key_arg: js.V
     // Key conversion (DataError) precedes clearing the got-value flag; see continue().
     const key = try Key.encodeValue(self._txn._arena.allocator(), key_arg);
     const primary_key = try Key.encodeValue(self._txn._arena.allocator(), primary_key_arg);
-    if (self._got_value == false) {
-        return error.InvalidStateError;
-    }
+    try self.assertIterable();
     const current_key = self._key orelse return error.InvalidStateError;
     const current_pk = self._primary_key orelse return error.InvalidStateError;
 
@@ -519,19 +527,18 @@ fn position(self: *IDBCursor, record: Engine.CursorBatch.Record, bytes: []const 
     const primary_key = record.primary_key.of(bytes);
     const value: ?[]const u8 = if (record.value) |v| v.of(bytes) else null;
     if (self._txn.getMode() == .versionchange) {
-        const buf = &self._pending_buf;
-        const value_len = if (value) |v| v.len else 0;
-        buf.clearRetainingCapacity();
-        try buf.ensureTotalCapacity(self._txn._arena.allocator(), key.len + primary_key.len + value_len);
-        buf.appendSliceAssumeCapacity(key);
-        buf.appendSliceAssumeCapacity(primary_key);
-        buf.appendSliceAssumeCapacity(value orelse "");
-        const rest = buf.items[key.len..];
-        self._pending = .{ .record = .{
-            .key = buf.items[0..key.len],
-            .primary_key = rest[0..primary_key.len],
-            .value = if (value == null) null else rest[primary_key.len..],
-        } };
+        const alloc = self._txn._arena.allocator();
+        self._pending_key_buf.clearRetainingCapacity();
+        try self._pending_key_buf.appendSlice(alloc, key);
+        if (self._index_id != null) {
+            self._pending_pk_buf.clearRetainingCapacity();
+            try self._pending_pk_buf.appendSlice(alloc, primary_key);
+        }
+        if (value) |v| {
+            self._pending_val_buf.clearRetainingCapacity();
+            try self._pending_val_buf.appendSlice(alloc, v);
+        }
+        self._pending = .{ .record = .{ .has_value = value != null } };
         self._request.setValueGlobal(self._js);
         return;
     }
@@ -564,7 +571,6 @@ fn exhaust(self: *IDBCursor) void {
     self.dropPrefetch();
     if (self._txn.getMode() == .versionchange) {
         self._pending = .exhausted;
-        self._request.setNull();
         return;
     }
     self.invalidateValue();
