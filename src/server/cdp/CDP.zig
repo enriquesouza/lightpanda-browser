@@ -210,16 +210,20 @@ pub fn onDeferred(self: *CDP, msg: *const Inbox.Message) void {
         return;
     }
     // no context, no paused request
-    const bc = &(self.browser_context orelse return);
+    if (self.browser_context == null) return;
     switch (msg.payload) {
         .guest_gone => |gone| {
             // By index: releasing a request can run JS, which can open a page
             // and so attach a session.
-            var i: usize = 0;
-            while (i < bc.attached_sessions.count()) : (i += 1) {
-                const attached = bc.attached_sessions.values()[i];
-                if (attached.link == gone.link) {
-                    attached.target.fetchDisableForSession(attached.id);
+            var ci: usize = 0;
+            while (ci < self.browser_contexts.items.len) : (ci += 1) {
+                const bc = self.browser_contexts.items[ci];
+                var i: usize = 0;
+                while (i < bc.attached_sessions.count()) : (i += 1) {
+                    const attached = bc.attached_sessions.values()[i];
+                    if (attached.link == gone.link) {
+                        attached.target.fetchDisableForSession(attached.id);
+                    }
                 }
             }
         },
@@ -235,9 +239,19 @@ pub fn onDeferred(self: *CDP, msg: *const Inbox.Message) void {
                 }
             }
             // The message_arena can be in use by the command that's waiting.
-            const arena = bc.acquireNotificationArena();
-            defer bc.releaseNotificationArena();
-            const command = self.newCommand(arena, .{ .link = c.link }, c.link, c.raw, c.input, null);
+            const arena = self.acquireNotificationArena();
+            defer self.releaseNotificationArena();
+            var command = self.newCommand(arena, .{ .link = c.link }, c.link, c.raw, c.input, null);
+            if (command.routing_session_id) |sid| {
+                if (self.contextForSession(sid)) |bc| command.browser_context = bc;
+            }
+            if (command.params(struct { sessionId: ?[]const u8 = null, targetId: ?[]const u8 = null }) catch null) |params| {
+                if (params.sessionId) |sid| {
+                    if (self.contextForSession(sid)) |bc| command.browser_context = bc;
+                } else if (params.targetId) |tid| {
+                    if (self.contextForTarget(tid)) |bc| command.browser_context = bc;
+                }
+            }
             @import("domains/target.zig").releaseDetachingFetch(&command);
         },
         else => {},
@@ -461,7 +475,7 @@ fn newCommand(self: *CDP, arena: Allocator, sender: Command.Sender, link: *Link,
         .link = link,
         .arena = arena,
         .sender = sender,
-        .browser_context = if (self.browser_context) |*bc| bc else null,
+        .browser_context = self.browser_context,
         .routing_session_id = input.sessionId orelse target_session_id,
     };
 }

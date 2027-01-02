@@ -73,7 +73,6 @@ arena: *lp.Arena,
 
 visibility: Group(Visibility) = .{},
 geometry: Group(Geometry) = .{},
-border: Group(Border) = .{},
 touch_action: Group(TouchAction) = .{},
 text: Group(Text) = .{},
 text_wrap: Group(TextWrap) = .{},
@@ -1244,7 +1243,35 @@ const GeneratedContent = struct {
             if (trimmed.len < 2 or (trimmed[0] != '"' and trimmed[0] != '\'')) {
                 return .empty;
             }
-            return if (isAllWhitespace(trimmed[1 .. trimmed.len - 1])) .empty else .text;
+            const raw = trimmed[1 .. trimmed.len - 1];
+            return if (isEscapedWhitespace(raw)) .empty else .text;
+        }
+
+        fn isEscapedWhitespace(raw: []const u8) bool {
+            var i: usize = 0;
+            while (i < raw.len) {
+                const c = raw[i];
+                i += 1;
+                if (c != '\\') {
+                    if (isAllWhitespace(&.{c}) == false) return false;
+                    continue;
+                }
+                if (i == raw.len) break;
+                if (raw[i] == '\r') {
+                    i += if (i + 1 < raw.len and raw[i + 1] == '\n') 2 else 1;
+                    continue;
+                }
+                if (raw[i] == '\n' or raw[i] == '\x0c') {
+                    i += 1;
+                    continue;
+                }
+                const decoded = escape.decode(raw[i..]);
+                i += decoded.len;
+                if (decoded.codepoint > 0x7f or isAllWhitespace(&.{@intCast(decoded.codepoint)}) == false) {
+                    return false;
+                }
+            }
+            return true;
         }
     };
 
@@ -2594,7 +2621,6 @@ fn ownValuesChanged(self: *StyleManager, el: *Element, groups: Memos) ?OwnChange
             const new = switch (comptime @field(Memo, field)) {
                 .visibility => self.visibilityProps(el),
                 .geometry => self.geometryProps(el),
-                .border => self.border.ownProps(self.arena.allocator(), el, frame),
                 .touch_action => self.touchActionProps(el),
                 .text => self.text.ownProps(self.arena.allocator(), el, frame),
                 .text_wrap => self.textWrapProps(el),
@@ -6314,7 +6340,7 @@ pub fn flexHeight(self: *StyleManager, el: *Element) FlexHeight {
     }
     if (row_props.display == .grid) {
         const height = self.geometry.ownProp(self.arena.allocator(), el, "height", self.frame);
-        if (height.percentage() != null) {
+        if (height.percentage() != null or (height.unit == .expr and self.heightPercent(el) != null)) {
             return .cell_percent;
         }
         if (height.unit != .auto) {
@@ -6331,16 +6357,6 @@ pub fn flexHeight(self: *StyleManager, el: *Element) FlexHeight {
     if (stretches) {
         const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
         stretches = top.unit != .auto and bottom.unit != .auto;
-    }
-    if (row_props.display == .grid) {
-        const geometry = self.geometryProps(el);
-        if (geometry.height.percentage() != null or (geometry.height.unit == .expr and self.heightPercent(el) != null)) {
-            return .grid_percent;
-        }
-        if (stretches and geometry.height.unit == .auto and geometry.aspect_ratio.isNone()) {
-            return .grid_stretch;
-        }
-        return if (geometry.min_height.percentage() != null or geometry.max_height.percentage() != null or geometry.min_height.unit == .expr or geometry.max_height.unit == .expr) .grid_limits else .none;
     }
     if (stretches == false) {
         return .none;
@@ -6901,7 +6917,7 @@ pub fn gridTracks(self: *StyleManager, el: *Element) GridTracks {
 // content's width when justify-content places it
 fn tracksIn(self: *StyleManager, el: *Element, grid: Grid.Computed) GridTracks {
     var tracks = tracksOf(grid);
-    if (tracks.sized == false and tracks.tracks == 0 and tracks.fills == false and self.visibilityProps(el).justify != .flex_start) {
+    if (tracks.sized == false and tracks.tracks == 0 and tracks.fills == false and self.visibilityProps(el).justify != .stretch) {
         tracks.sized = true;
     }
     return tracks;
@@ -6969,12 +6985,15 @@ const GridTrackExprCtx = struct {
 /// `width`, or auto when that's what they size.
 pub fn gridColumns(self: *StyleManager, el: *Element, before: u32, fill: u32, width: ?f64, result: []GridTrack) void {
     const template = self.gridTemplate(el);
-    const auto = self.gridTrack(el, template.auto_columns, width, .{ .axis = .auto_columns, .index = 0 });
     const props = self.gridProps(el);
     const declared = if (template.columns.len == 0) props.tracks else template.columns.count() + fill;
     for (result, 0..) |*track, i| {
         if (i < before or i - before >= declared) {
-            track.* = auto;
+            const col = @as(i64, @intCast(i)) - before;
+            const auto_i = if (col < 0) col else col - declared;
+            const total = template.auto_columns.count();
+            const idx: u32 = if (total == 0) 0 else @intCast(@mod(auto_i, total));
+            track.* = self.gridTrack(el, template.auto_columns.around(auto_i), width, .{ .axis = .auto_columns, .index = idx });
         } else if (template.columns.len == 0) {
             // Those whose sizes aren't known share the width
             track.* = .{ .min = .{ .px = 0 }, .max = .{ .fr = 1 } };
@@ -6992,20 +7011,19 @@ fn gridTrack(self: *StyleManager, el: *Element, track: GridTemplate.Track, width
     };
 }
 
-/// Where a grid puts the space its rows leave: .flex_start when it stretches its
+/// Where a grid puts the space its rows leave: .stretch when it stretches its
 /// auto ones instead.
 pub fn gridAlign(self: *StyleManager, el: *Element) Justify {
     self.assertOwns(el);
-    self.rebuildIfDirty() catch return .flex_start;
+    self.rebuildIfDirty() catch return .stretch;
     return self.gridProps(el).align_content;
 }
 
-/// Where a grid puts the space its columns leave: .flex_start when it
-/// stretches its auto ones instead (normal), never left or right. TODO:
-/// Justify.parse gives flex-start that value too, and it doesn't stretch them.
+/// Where a grid puts the space its columns leave: .stretch when it
+/// stretches its auto ones instead (normal), never left or right.
 pub fn gridJustify(self: *StyleManager, el: *Element) Justify {
     self.assertOwns(el);
-    self.rebuildIfDirty() catch return .flex_start;
+    self.rebuildIfDirty() catch return .stretch;
     const visibility = self.visibilityProps(el);
     return switch (visibility.justify) {
         .flex_end => .end,
@@ -7553,7 +7571,7 @@ const PseudoLengths = struct {
     fn border(self: *const PseudoLengths, width_id: properties.Id, style_id: properties.Id) f64 {
         const raw_style = self.style_manager.cascadedPseudoValue(self.arena, self.el, self.pseudo, style_id) orelse return 0;
         const trimmed_style = std.mem.trim(u8, raw_style, &std.ascii.whitespace);
-        if (Border.styleOf(.{ .text = trimmed_style }) != .line) return 0;
+        if (Border.Line.parse(trimmed_style).style != .line) return 0;
         const raw_width = self.style_manager.cascadedPseudoValue(self.arena, self.el, self.pseudo, width_id) orelse return 3;
         const trimmed = std.mem.trim(u8, raw_width, &std.ascii.whitespace);
         if (std.ascii.eqlIgnoreCase(trimmed, "thin")) return 1;
@@ -12993,230 +13011,6 @@ const Geometry = struct {
     };
 };
 
-/// Author CSS border widths and styles, kept in a separate group so elements
-/// without borders don't bloat `Geometry.Stored`.
-const Border = struct {
-    const Declared = struct {
-        const names = [_][]const u8{
-            "border",              "border-width",        "border-style",
-            "border-top",          "border-right",        "border-bottom",
-            "border-left",         "border-top-width",    "border-right-width",
-            "border-bottom-width", "border-left-width",   "border-top-style",
-            "border-right-style",  "border-bottom-style", "border-left-style",
-        };
-        const reaches = [_]Reach.Field{};
-
-        top_width: ?Length = null,
-        right_width: ?Length = null,
-        bottom_width: ?Length = null,
-        left_width: ?Length = null,
-        top_styled: ?bool = null,
-        right_styled: ?bool = null,
-        bottom_styled: ?bool = null,
-        left_styled: ?bool = null,
-
-        fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
-            switch (id) {
-                .border => {
-                    const b = parseBorderShorthand(value) orelse return;
-                    self.top_width = b.width;
-                    self.right_width = b.width;
-                    self.bottom_width = b.width;
-                    self.left_width = b.width;
-                    self.top_styled = b.styled;
-                    self.right_styled = b.styled;
-                    self.bottom_styled = b.styled;
-                    self.left_styled = b.styled;
-                },
-                .@"border-top" => {
-                    const b = parseBorderShorthand(value) orelse return;
-                    self.top_width = b.width;
-                    self.top_styled = b.styled;
-                },
-                .@"border-right" => {
-                    const b = parseBorderShorthand(value) orelse return;
-                    self.right_width = b.width;
-                    self.right_styled = b.styled;
-                },
-                .@"border-bottom" => {
-                    const b = parseBorderShorthand(value) orelse return;
-                    self.bottom_width = b.width;
-                    self.bottom_styled = b.styled;
-                },
-                .@"border-left" => {
-                    const b = parseBorderShorthand(value) orelse return;
-                    self.left_width = b.width;
-                    self.left_styled = b.styled;
-                },
-                .@"border-width" => {
-                    const sides = boxBorderWidths(value) orelse return;
-                    self.top_width = sides[0];
-                    self.right_width = sides[1];
-                    self.bottom_width = sides[2];
-                    self.left_width = sides[3];
-                },
-                .@"border-style" => {
-                    const sides = boxBorderStyles(value) orelse return;
-                    self.top_styled = sides[0];
-                    self.right_styled = sides[1];
-                    self.bottom_styled = sides[2];
-                    self.left_styled = sides[3];
-                },
-                .@"border-top-width" => if (parseBorderWidth(value)) |w| {
-                    self.top_width = w;
-                },
-                .@"border-right-width" => if (parseBorderWidth(value)) |w| {
-                    self.right_width = w;
-                },
-                .@"border-bottom-width" => if (parseBorderWidth(value)) |w| {
-                    self.bottom_width = w;
-                },
-                .@"border-left-width" => if (parseBorderWidth(value)) |w| {
-                    self.left_width = w;
-                },
-                .@"border-top-style" => if (parseBorderStyle(value)) |s| {
-                    self.top_styled = s;
-                },
-                .@"border-right-style" => if (parseBorderStyle(value)) |s| {
-                    self.right_styled = s;
-                },
-                .@"border-bottom-style" => if (parseBorderStyle(value)) |s| {
-                    self.bottom_styled = s;
-                },
-                .@"border-left-style" => if (parseBorderStyle(value)) |s| {
-                    self.left_styled = s;
-                },
-                else => {},
-            }
-        }
-
-        const BorderShorthand = struct {
-            width: Length = .{ .value = 3, .unit = .px },
-            styled: bool = false,
-        };
-
-        fn parseBorderWidth(value: []const u8) ?Length {
-            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-            if (trimmed.len == 0) return null;
-            if (std.ascii.eqlIgnoreCase(trimmed, "thin")) return .{ .value = 1, .unit = .px };
-            if (std.ascii.eqlIgnoreCase(trimmed, "medium") or std.ascii.eqlIgnoreCase(trimmed, "initial") or std.ascii.eqlIgnoreCase(trimmed, "unset") or std.ascii.eqlIgnoreCase(trimmed, "revert")) {
-                return .{ .value = 3, .unit = .px };
-            }
-            if (std.ascii.eqlIgnoreCase(trimmed, "thick")) return .{ .value = 5, .unit = .px };
-            if (Calc.isCalc(trimmed)) {
-                return Length.parseEdge(trimmed);
-            }
-            const parsed = units.parse(trimmed) catch return null;
-            if (parsed.value < 0) return null;
-            return switch (parsed.unit) {
-                .none => if (parsed.value == 0) .{ .value = 0, .unit = .px } else null,
-                .percentage, .deg, .grad, .rad, .turn => null,
-                else => Length.fromParsed(parsed),
-            };
-        }
-
-        fn parseBorderStyle(value: []const u8) ?bool {
-            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-            if (std.ascii.eqlIgnoreCase(trimmed, "none") or
-                std.ascii.eqlIgnoreCase(trimmed, "hidden") or
-                std.ascii.eqlIgnoreCase(trimmed, "initial") or
-                std.ascii.eqlIgnoreCase(trimmed, "unset") or
-                std.ascii.eqlIgnoreCase(trimmed, "revert"))
-            {
-                return false;
-            }
-            for ([_][]const u8{ "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset" }) |kw| {
-                if (std.ascii.eqlIgnoreCase(trimmed, kw)) return true;
-            }
-            return null;
-        }
-
-        fn parseBorderShorthand(value: []const u8) ?BorderShorthand {
-            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-            if (trimmed.len == 0) return null;
-            if (std.ascii.eqlIgnoreCase(trimmed, "none") or
-                std.ascii.eqlIgnoreCase(trimmed, "initial") or
-                std.ascii.eqlIgnoreCase(trimmed, "unset") or
-                std.ascii.eqlIgnoreCase(trimmed, "revert") or
-                std.mem.eql(u8, trimmed, "0"))
-            {
-                return .{};
-            }
-            var result: BorderShorthand = .{};
-            var got_width = false;
-            var got_style = false;
-            var count: usize = 0;
-            var it: Geometry.Declared.Components = .{ .value = trimmed };
-            while (it.next()) |token| {
-                count += 1;
-                if (count > 3) return null;
-                if (!got_style) {
-                    if (parseBorderStyle(token)) |s| {
-                        result.styled = s;
-                        got_style = true;
-                        continue;
-                    }
-                }
-                if (!got_width) {
-                    if (parseBorderWidth(token)) |w| {
-                        result.width = w;
-                        got_width = true;
-                        continue;
-                    }
-                }
-            }
-            return if (count > 0) result else null;
-        }
-
-        fn boxBorderWidths(value: []const u8) ?[4]Length {
-            var count: usize = 0;
-            var tokens: [4]Length = undefined;
-            var it: Geometry.Declared.Components = .{ .value = value };
-            while (it.next()) |token| : (count += 1) {
-                if (count == 4) return null;
-                tokens[count] = parseBorderWidth(token) orelse return null;
-            }
-            if (count == 0) return null;
-            const right = tokens[@min(count - 1, 1)];
-            return .{
-                tokens[0],
-                right,
-                tokens[if (count >= 3) 2 else 0],
-                if (count == 4) tokens[3] else right,
-            };
-        }
-
-        fn boxBorderStyles(value: []const u8) ?[4]bool {
-            var count: usize = 0;
-            var tokens: [4]bool = undefined;
-            var it: Geometry.Declared.Components = .{ .value = value };
-            while (it.next()) |token| : (count += 1) {
-                if (count == 4) return null;
-                tokens[count] = parseBorderStyle(token) orelse return null;
-            }
-            if (count == 0) return null;
-            const right = tokens[@min(count - 1, 1)];
-            return .{
-                tokens[0],
-                right,
-                tokens[if (count >= 3) 2 else 0],
-                if (count == 4) tokens[3] else right,
-            };
-        }
-    };
-
-    const Computed = packed struct(u148) {
-        top_width: Length = .{ .value = 3, .unit = .px },
-        right_width: Length = .{ .value = 3, .unit = .px },
-        bottom_width: Length = .{ .value = 3, .unit = .px },
-        left_width: Length = .{ .value = 3, .unit = .px },
-        top_styled: bool = false,
-        right_styled: bool = false,
-        bottom_styled: bool = false,
-        left_styled: bool = false,
-    };
-};
-
 /// The axes a touch may not pan along: touch-action, intersected with the
 /// ancestors' (an ancestor's `none` stops the pan too).
 const TouchAction = struct {
@@ -14772,6 +14566,16 @@ pub const Grid = struct {
             self.area_rows = areas.rows;
         }
 
+        fn hasKeyword(value: []const u8, keyword: []const u8) bool {
+            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+            while (it.next()) |token| {
+                if (std.ascii.eqlIgnoreCase(token, keyword)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         // Without an end, a named start is both
         fn setLines(self: *Declared, comptime axis: []const u8, start_value: []const u8, end_value: ?[]const u8) void {
             const start = Line.parse(start_value);
@@ -14894,9 +14698,8 @@ pub const Grid = struct {
         // `normal` is auto: no gap
         row_gap: Length = .{},
         column_gap: Length = .{},
-        // `normal` stretches
-        // .flex_start for `normal`: its auto rows stretch
-        align_content: Justify = .flex_start,
+        // `normal` stretches its auto rows
+        align_content: Justify = .stretch,
         justify_items: InlineAlignment = .{ .to = .stretch },
         justify_self: InlineAlignment = .{ .to = .auto },
         // A flex item's: here and not with its width, which every box has
@@ -14919,8 +14722,7 @@ pub const GridTemplate = struct {
         columns: ?Tracks = null,
         column_lines: ?LineNames = null,
         areas: ?Areas = null,
-        // The first one, when it's a list
-        auto_columns: ?Track = null,
+        auto_columns: ?AutoTracks = null,
         rows: ?Tracks = null,
         row_lines: ?LineNames = null,
         auto_rows: ?AutoTracks = null,
@@ -14933,7 +14735,7 @@ pub const GridTemplate = struct {
                     self.setColumns(template.columns orelse "none");
                     self.setRows(template.rows);
                     if (id == .grid) {
-                        self.auto_columns = autoFlowTrack(template.columns orelse "");
+                        self.auto_columns = .autoFlow(template.columns orelse "");
                         self.auto_rows = .autoFlow(template.rows);
                     }
                 },
@@ -14941,10 +14743,7 @@ pub const GridTemplate = struct {
                 .@"grid-template-areas" => self.areas = .parse(value),
                 .@"grid-template-rows" => self.setRows(value),
                 .@"grid-auto-rows" => self.auto_rows = .parse(value),
-                .@"grid-auto-columns" => {
-                    var it: TrackIterator = .{ .value = value };
-                    self.auto_columns = Track.parse(it.next() orelse "") orelse .{};
-                },
+                .@"grid-auto-columns" => self.auto_columns = .parse(value),
                 else => {},
             }
         }
@@ -14958,27 +14757,13 @@ pub const GridTemplate = struct {
             self.rows = .parse(value);
             self.row_lines = .parse(value);
         }
-
-        // The size after the grid shorthand's `auto-flow [dense]`, auto without
-        fn autoFlowTrack(columns: []const u8) Track {
-            var auto_flow = false;
-            var it: TrackIterator = .{ .value = columns };
-            while (it.next()) |token| {
-                if (std.ascii.eqlIgnoreCase(token, "auto-flow")) {
-                    auto_flow = true;
-                } else if (std.ascii.eqlIgnoreCase(token, "dense") == false) {
-                    return if (auto_flow) Track.parse(token) orelse .{} else .{};
-                }
-            }
-            return .{};
-        }
     };
 
     const Computed = struct {
         columns: Tracks = .{},
         column_lines: LineNames = .{},
         areas: Areas = .{},
-        auto_columns: Track = .{},
+        auto_columns: AutoTracks = .{},
         rows: Tracks = .{},
         row_lines: LineNames = .{},
         auto_rows: AutoTracks = .{},
@@ -15051,12 +14836,17 @@ pub const GridTemplate = struct {
                 if (value[it.pos] == '[') {
                     const close = std.mem.findScalarPos(u8, value, it.pos, ']') orelse return;
                     var names = std.mem.tokenizeAny(u8, value[it.pos + 1 .. close], &std.ascii.whitespace);
-                    while (names.next()) |name| {
+                    const line_start = self.len;
+                    next_name: while (names.next()) |name| {
+                        const hash: u24 = @truncate(nameHash(name));
+                        for (self.items[line_start..self.len]) |seen| {
+                            if (seen.name == hash) continue :next_name;
+                        }
                         if (self.len == self.items.len or line.* > 126) {
                             self.more = true;
                             break;
                         }
-                        self.items[self.len] = .{ .name = @truncate(nameHash(name)), .line = @intCast(line.*) };
+                        self.items[self.len] = .{ .name = hash, .line = @intCast(line.*) };
                         self.len += 1;
                     }
                     it.pos = close + 1;
@@ -15132,8 +14922,10 @@ pub const GridTemplate = struct {
                 if (it.next() == null) {
                     if (arguments(first, "repeat")) |args| {
                         const comma = std.mem.findScalar(u8, args, ',') orelse return .{};
-                        if (std.fmt.parseInt(u8, std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), 10)) |times| {
-                            if (self.append(args[comma + 1 ..], false) == false) {
+                        if (std.fmt.parseInt(u64, std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), 10)) |raw_times| {
+                            if (raw_times == 0) return .{};
+                            const times: u8 = @intCast(@min(raw_times, 255));
+                            if (self.append(args[comma + 1 ..], false) == false or self.len == 0) {
                                 return .{};
                             }
                             if (self.len == 1) {
@@ -15159,7 +14951,9 @@ pub const GridTemplate = struct {
                         if (repeats == false) {
                             return false;
                         }
-                        if (std.fmt.parseInt(u8, keyword, 10)) |times| {
+                        if (std.fmt.parseInt(u64, keyword, 10)) |raw_times| {
+                            if (raw_times == 0) return false;
+                            const times: u8 = @intCast(@min(raw_times, 255));
                             for (0..times) |_| {
                                 if (self.append(list, false) == false) return false;
                             }
@@ -15789,7 +15583,6 @@ const Declarations = struct {
     // Before geometry, which reads it: ownValuesChanged refills in this order
     border: Border.Declared = .{},
     geometry: Geometry.Declared = .{},
-    border: Border.Declared = .{},
     touch_action: TouchAction.Declared = .{},
     text: Text.Declared = .{},
     text_wrap: TextWrap.Declared = .{},
@@ -16264,22 +16057,6 @@ fn Slots(comptime Declared: type) type {
             if (value.len != 0) {
                 self.dropSides(id, important);
             }
-        }
-
-        // The slots holding a value, in the order they fold: as written, the
-        // !important ones last. Of a shorthand and a longhand, or a physical
-        // side and a logical one, the later wins.
-        fn ordered(self: *const Self, buf: *[Declared.names.len]u8) []const u8 {
-            var len: usize = 0;
-            var it = self.set.iterator(.{});
-            while (it.next()) |slot| : (len += 1) {
-                var i = len;
-                while (i > 0 and self.slots[slot].foldsBefore(&self.slots[buf[i - 1]])) : (i -= 1) {
-                    buf[i] = buf[i - 1];
-                }
-                buf[i] = @intCast(slot);
-            }
-            return buf[0..len];
         }
 
         // What a shorthand replaces goes: the sides a four-side one was
@@ -21811,16 +21588,20 @@ test "StyleManager: ruleInserted: a rule for a block ::before drops the memos it
     const empty = layout.boxHeight(b, frame);
 
     const version = frame.page_group.style_version;
-    _ = try sheet.insertRule(".b::before { content: \"b\" }", 1, frame);
-    _ = try sheet.insertRule(".b::before { height: 30px }", 2, frame);
+    _ = try sheet.insertRule(".b::before { color: red }", 1, frame);
     try testing.expectEqual(version, frame.page_group.style_version);
     try testing.expectEqual(20, layout.boxHeight(a, frame));
     try testing.expectEqual(empty, layout.boxHeight(b, frame));
 
+    // Inline ::before with text changes layout height, without rebuilding
+    _ = try sheet.insertRule(".b::before { content: \"b\" }", 2, frame);
+    try testing.expect(version != frame.page_group.style_version);
+    try testing.expect(layout.boxHeight(b, frame) > empty);
+
     _ = try sheet.insertRule(".a::before { height: 40px }", 3, frame);
     try testing.expectEqual(40, layout.boxHeight(a, frame));
-    // Its content and height were already there
-    _ = try sheet.insertRule(".b::before { display: block }", 4, frame);
+    _ = try sheet.insertRule(".b::before { height: 30px }", 4, frame);
+    _ = try sheet.insertRule(".b::before { display: block }", 5, frame);
     try testing.expectEqual(30, layout.boxHeight(b, frame));
 }
 

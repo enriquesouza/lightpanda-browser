@@ -1865,7 +1865,7 @@ test "cdp.Fetch: Fetch.enable and Fetch.disable keep their order during a synchr
 // A blocking script, a stylesheet or a sync XHR: the fetch pumps the inbox
 // itself until it completes, so the commands are queued before it starts.
 fn expectSyncFetchCompletes(ctx: anytype, bc: *CDP.BrowserContext, paused_on: []const u8) !void {
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.httpClient();
     // else a request that's never released hangs the test
     client.setWaitDeadline(lp.datetime.milliTimestamp(.boot) + 5000);
     defer client.setWaitDeadline(null);
@@ -1908,7 +1908,7 @@ test "cdp.Fetch: a queued detach releases a paused synchronous request, then det
             try expectSyncFetchCompletes(&ctx, bc, "SID-SW");
             try testing.expect(bc.attached_sessions.contains("SID-SW"));
 
-            _ = try bc.cdp.browser.http_client.tick(0);
+            _ = try bc.httpClient().tick(0);
             try ctx.expectSentResult(null, .{ .id = 2 });
             try testing.expectEqual(false, bc.attached_sessions.contains("SID-SW"));
         }
@@ -1925,7 +1925,7 @@ test "cdp.Fetch: a queued detach of a browser session releases a paused synchron
     try expectSyncFetchCompletes(&ctx, bc, "BSID-1");
     try testing.expect(bc.cdp.browser_sessions.contains("BSID-1"));
 
-    _ = try bc.cdp.browser.http_client.tick(0);
+    _ = try bc.httpClient().tick(0);
     try ctx.expectSentResult(null, .{ .id = 2 });
     try testing.expectEqual(false, bc.cdp.browser_sessions.contains("BSID-1"));
 }
@@ -1994,7 +1994,7 @@ test "cdp.Fetch: a queued detach whose release pumps the inbox runs once" {
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
     try enablePageFetch(&ctx, "Response");
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.httpClient();
 
     var pump: InboxPump = .{ .client = client };
     try pump.start(bc, "http://127.0.0.1:9582/xhr/redirect");
@@ -2029,7 +2029,7 @@ test "cdp.Fetch: a command whose error callback pumps the inbox is dispatched on
     defer ctx.deinit();
     const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
     try enablePageFetch(&ctx, "Request");
-    const client = &bc.cdp.browser.http_client;
+    const client = bc.httpClient();
 
     var pump: InboxPump = .{ .client = client };
     try pump.start(bc, "http://127.0.0.1:9582/xhr");

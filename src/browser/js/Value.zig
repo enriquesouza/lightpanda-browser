@@ -1296,6 +1296,7 @@ test "Value: reads persisted host object payloads" {
         .{ .tag = 11, .hex = "ff105c0b008080e8af04020105020102", .check = "v instanceof AudioData && v.format === 'u8' && v.sampleRate === 8000 && v.numberOfFrames === 2 && v.numberOfChannels === 1 && v.timestamp === 5" },
         .{ .tag = 12, .hex = "ff105c0c1301010401020304130101000001010101000005000001030102", .check = "v instanceof VideoFrame && v.format === 'RGBA' && v.codedWidth === 1 && v.codedHeight === 1 && v.timestamp === 5" },
         .{ .tag = 13, .hex = "ff105c0d0000010c040102030404484d414301075348412d323536000001200000", .check = "v instanceof CryptoKey && v.type === 'secret' && v.extractable && v.usages.join() === 'sign,verify' && v.algorithm.name === 'HMAC' && v.algorithm.hash.name === 'SHA-256'" },
+        .{ .tag = 14, .hex = "ff105c0e0402", .check = "v instanceof ImageBitmap && v.width === 4 && v.height === 2" },
     };
     comptime {
         for (cloneable_types) |cloneable| {

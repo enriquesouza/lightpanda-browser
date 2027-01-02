@@ -1633,12 +1633,6 @@ const BoxCollector = struct {
         const right_color = self.borderColor(el, "right", owner);
         const bottom_color = self.borderColor(el, "bottom", owner);
         const left_color = self.borderColor(el, "left", owner);
-        // Nothing inside sides of different colors is how triangles are made:
-        // whole sides would paint a square instead.
-        const hollow = outer.right - outer.left <= left + right and outer.bottom - outer.top <= top + bottom;
-        if (hollow and (top_color != right_color or top_color != bottom_color or top_color != left_color)) {
-            return;
-        }
         const inner: Clip = .{ .left = outer.left + left, .top = outer.top + top, .right = outer.right - right, .bottom = outer.bottom - bottom };
         for (
             [_]Clip{
@@ -3094,9 +3088,9 @@ test "browser.screenshot: layout png keeps a line whole in a box sized to it" {
 
 test "browser.screenshot: layout text colors" {
     try expectPainted(
-        \\ff000000 0,100 73.6x2
-        \\ff000000 71.6,102 2x22
-        \\ff000000 0,124 73.6x2
+        \\ff000000 0,100 63.04x2
+        \\ff000000 61.04,102 2x22
+        \\ff000000 0,124 63.04x2
         \\ff000000 0,102 2x22
         \\one |ff0000
         \\two |0000ff

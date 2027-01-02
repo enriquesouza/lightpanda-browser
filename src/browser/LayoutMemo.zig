@@ -104,17 +104,18 @@ pub const Entry = struct {
     // What its box parent makes of its height (see flexHeight): what it
     // depends on moves or restyles the element, which drops the entry
     flex: StyleManager.FlexHeight = .unknown,
-    // A flex or grid container's: whether its items have an `order`, or a
-    // place in the grid (see layout.hasOrder). Its children's offsets are then all cached at once,
-    // and go together. recheck: its children changed, the cached offsets only
-    // count if there's still no order.
-    // together: there is none, but its rows follow its own height (see
-    // setOffsetsTogether).
-    ordered: enum(u8) { unknown, no, yes, recheck, together } = .unknown,
 
     // In `cached`, past the measures: for a grid, that its rows only follow its
     // items (see layout.hasRows), as long as it's not definite (see rowless)
     const rowless_bit = 15;
+
+    // A flex or grid container's: whether its items have an `order`, or a
+    // place in the grid (see layout.hasOrder). Its children's offsets are then
+    // all cached at once, and go together. recheck: its children changed, the
+    // cached offsets only count if there's still no order.
+    // together: there is none, but its rows follow its own height (see
+    // setOffsetsTogether).
+    const Ordered = enum(u3) { unknown, no, yes, recheck, together };
 
     // Two bytes: the entry is at its size budget
     const Marks = packed struct(u16) {
@@ -147,7 +148,8 @@ pub const Entry = struct {
         // A box in it keeps InlineLines from breaking its content: without
         // that box, its lines can break
         holds_lines: bool = false,
-        _: u4 = 0,
+        ordered: Ordered = .unknown,
+        _: u1 = 0,
     };
 
     const Heights = packed struct(u8) {
@@ -444,7 +446,7 @@ pub fn checkGrids(self: *LayoutMemo) void {
     }
     for (changed_grids.keys(), changed_grids.values()) |grid, node| {
         const entry = self.map.getPtr(grid) orelse continue;
-        if (entry.ordered == .yes) {
+        if (entry.marks.ordered == .yes) {
             continue;
         }
         if (layout.startsPlacing(grid, node, sm.frame)) {
@@ -674,7 +676,7 @@ pub fn itemsOrdered(self: *LayoutMemo, container: *Element) ?bool {
         return null;
     }
     const entry = self.map.getPtr(container) orelse return null;
-    return switch (entry.ordered) {
+    return switch (entry.marks.ordered) {
         .unknown, .recheck => null,
         .no, .together => false,
         .yes => true,
@@ -698,10 +700,10 @@ pub fn setItemsOrdered(self: *LayoutMemo, container: *Element, ordered: bool) vo
         return;
     }
     const entry = self.layoutEntry(container) orelse return;
-    if (ordered == false and entry.ordered == .together) {
+    if (ordered == false and entry.marks.ordered == .together) {
         return;
     }
-    entry.ordered = if (ordered) .yes else .no;
+    entry.marks.ordered = if (ordered) .yes else .no;
     if (ordered) {
         self.plain_grid = null;
         // What was cached is in the source's order
@@ -815,7 +817,28 @@ pub fn setCacheItemHeight(self: *LayoutMemo, el: *Element, height: f64, content:
     entry.put(.box_height, height);
     entry.heights.fixed = content == false;
     entry.marks.sized_by_content = content;
-    entry.heights.definite = .yes;
+    entry.heights.definite = if (definite) .yes else .flexed;
+}
+
+/// Drops cached heights that read el while its grid was sizing rows (see
+/// layout.gridRowsHeight): el's area height is known now, so percentages
+/// inside el resolve against it instead of treating el as indefinite.
+pub fn dropCellReaders(self: *LayoutMemo, el: *Element) void {
+    if (self.fresh() == false) {
+        return;
+    }
+    const entry = self.map.getPtr(el) orelse return;
+    if (entry.heights.read) {
+        self.dropReaders(el);
+    }
+    const display = self.styleManager().visibilityProps(el).display;
+    if (display == .flex or display == .grid) {
+        entry.drop(.content_height);
+        self.itemsRedefined(el);
+    }
+    if (entry.heights.definite == .no) {
+        entry.heights.definite = .unknown;
+    }
 }
 
 /// el's content height wraps text at its computed width (see
@@ -967,7 +990,7 @@ pub fn getCachedPlacement(self: *LayoutMemo, el: *Element, parent: *Element) ?Ca
     const entry = self.map.getPtr(el) orelse return null;
     const offset = entry.get(.offset) orelse return null;
     const up = self.map.getPtr(parent) orelse return null;
-    if (up.ordered == .recheck) {
+    if (up.marks.ordered == .recheck) {
         return null;
     }
     return if (entry.position < up.placed) .{ .offset = offset, .position = entry.position, .column = entry.column } else null;
@@ -1215,7 +1238,7 @@ pub fn rowless(self: *LayoutMemo, grid: *Element) bool {
         return false;
     }
     const entry = self.map.getPtr(grid) orelse return false;
-    return entry.cached.isSet(Entry.rowless_bit) and entry.heights.definite == .no and entry.ordered != .yes and entry.ordered != .recheck;
+    return entry.cached.isSet(Entry.rowless_bit) and entry.heights.definite == .no and entry.marks.ordered != .yes and entry.marks.ordered != .recheck;
 }
 
 pub fn setRowless(self: *LayoutMemo, grid: *Element) void {
@@ -1228,8 +1251,8 @@ pub fn setRowless(self: *LayoutMemo, grid: *Element) void {
 /// source's order, go together too
 pub fn setOffsetsTogether(self: *LayoutMemo, grid: *Element) void {
     if (self.layoutEntry(grid)) |entry| {
-        if (entry.ordered != .yes) {
-            entry.ordered = .together;
+        if (entry.marks.ordered != .yes) {
+            entry.marks.ordered = .together;
         }
     }
 }
@@ -1645,13 +1668,9 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
     // Whether el's items changed, not only what's in them: their order can too
     var items_changed = sm.mayOrder();
     while (true) {
-        if (following == el) {
-            following = null;
-            heights = true;
-        }
         var entry_: ?*Entry = null;
         if (self.map.getPtr(el)) |entry| {
-            if (entry.ordered == .together) {
+            if (entry.marks.ordered == .together) {
                 self.forgetOffsetsFrom(el, 0, null, restyled);
             }
         }
@@ -1662,13 +1681,13 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
                 // A child that comes first now moves all the others. Whether one
                 // does is found out at the next read.
                 if (self.map.getPtr(el)) |entry| {
-                    if (display == .grid and entry.ordered != .yes and entry.ordered != .recheck) {
-                        self.gridChanged(el, if (entry.ordered == .unknown) null else changed);
+                    if (display == .grid and entry.marks.ordered != .yes and entry.marks.ordered != .recheck) {
+                        self.gridChanged(el, if (entry.marks.ordered == .unknown) null else changed);
                     } else {
-                        if (entry.ordered == .yes) {
+                        if (entry.marks.ordered == .yes) {
                             self.forgetOffsetsFrom(el, 0, null, restyled);
                         }
-                        entry.ordered = .recheck;
+                        entry.marks.ordered = .recheck;
                     }
                 }
             }
@@ -1700,7 +1719,6 @@ pub fn boxesMoved(self: *LayoutMemo, parent: *Element, index: ?u32, at: ?*Node, 
             entry.forgetEscapes();
             entry_ = entry;
         }
-        direct = direct and sm.memoizedContents(el);
         if (heights) {
             if (entry_) |entry| {
                 if (entry.heights.sizes_items) {
@@ -1829,7 +1847,7 @@ fn forgetOffsetsFrom(self: *LayoutMemo, parent: *Element, index_: u32, next_: ?*
     const sm = self.styleManager();
     const entry = self.map.getPtr(parent) orelse return;
     // Positions are in the items' order there, not their source's
-    const ordered = entry.ordered == .yes or entry.ordered == .together;
+    const ordered = entry.marks.ordered == .yes or entry.marks.ordered == .together;
     const index = if (ordered) 0 else index_;
     const next = if (ordered) parent.asNode().flatFirstChild(sm.frame) else next_;
     if (entry.placed <= index) {

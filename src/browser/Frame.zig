@@ -1332,7 +1332,7 @@ fn scheduleNavigationWithArena(originator: *Frame, arena: *lp.Arena, request_url
     }
     if (nav_opts.initiator_url) |*site| {
         if (site.* == .url) {
-            site.* = .{ .url = try arena.dupe(u8, site.url) };
+            site.* = .{ .url = try arena.dupeSentinel(u8, site.url, 0) };
         }
     }
     if (nav_opts.initiator_origin) |o| {

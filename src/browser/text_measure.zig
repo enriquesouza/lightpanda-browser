@@ -303,12 +303,12 @@ test "fallback metrics count utf-16 units and ignore combining marks" {
     try std.testing.expectError(error.IndexSizeError, substringWidth("", 0, 0, 10));
 
     try std.testing.expectApproxEqAbs(@as(f64, 0), try charStartOffset("A🌍B", 0, 10), 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 6), try charStartOffset("A🌍B", 1, 10), 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 6), try charStartOffset("A🌍B", 2, 10), 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 16), try charStartOffset("A🌍B", 3, 10), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 6.8), try charStartOffset("A🌍B", 1, 10), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 6.8), try charStartOffset("A🌍B", 2, 10), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 16.8), try charStartOffset("A🌍B", 3, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 0), try charStartOffset("A\u{0301}界", 0, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 0), try charStartOffset("A\u{0301}界", 1, 10), 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f64, 6), try charStartOffset("A\u{0301}界", 2, 10), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f64, 6.8), try charStartOffset("A\u{0301}界", 2, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 0), try charStartOffset("\u{0301}A", 0, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f64, 0), try charStartOffset("\u{0301}A", 1, 10), 0.0001);
     try std.testing.expectError(error.IndexSizeError, charStartOffset("A🌍B", 4, 10));

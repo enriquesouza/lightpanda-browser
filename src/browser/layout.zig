@@ -976,13 +976,13 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
         // (CSS Flexbox §4.5, §9.2)
         const start = switch (basis) {
             .auto => unreachable,
-            .content => contentWidth(self, .full, owner) + edges.total,
-            .px => |px| edges.outer(px),
+            .content => snapWidth(contentWidth(self, .full, owner) + edges.total),
+            .px => |px| floorWidth(edges.outer(px)),
             .percent => |percent| edges.outer(percentWidth(percent, row_width)),
             .expr => if (style_manager.evalMathExpr(self, .@"flex-basis", row_width)) |px|
                 edges.outer(@max(0, px))
             else
-                contentWidth(self, .full, owner) + edges.total,
+                snapWidth(contentWidth(self, .full, owner) + edges.total),
         };
         const limit = if (own.explicit) edges.outer(own.value) else switch (sizing) {
             .percent => |percent| edges.outer(percentWidth(percent, row_width)),
@@ -991,7 +991,7 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
             else => if (self.getTag().isReplacedOrControl()) @max(own.value, edges.total) else std.math.inf(f64),
         };
         const min = flexMinWidth(self, limit, edges.total, owner);
-        const base = clampWidth(self, @max(start, min), .box, edges, owner);
+        const base = floorWidth(clampWidth(self, @max(start, min), .box, edges, owner));
         return .{
             .base = base,
             .floor = if (style_manager.flexShrinks(self)) @min(base, clampWidth(self, min, .box, edges, owner)) else base,
@@ -1001,12 +1001,12 @@ fn flexBase(self: *Element, row_width: f64, owner: *Frame) FlexBase {
     const width = if (own.explicit) edges.outer(own.value) else switch (sizing) {
         .fixed => |width| edges.outer(width),
         .percent => |percent| edges.outer(percentWidth(percent, row_width)),
-        .expr => if (style_manager.evalMathExpr(self, .width, row_width)) |px| edges.outer(@max(0, px)) else @max(own.value, contentWidth(self, .full, owner) + edges.total),
-        .shrink, .grow, .intrinsic, .fill => @max(own.value, contentWidth(self, .full, owner) + edges.total),
+        .expr => if (style_manager.evalMathExpr(self, .width, row_width)) |px| edges.outer(@max(0, px)) else snapWidth(@max(own.value, contentWidth(self, .full, owner) + edges.total)),
+        .shrink, .grow, .intrinsic, .fill => snapWidth(@max(own.value, contentWidth(self, .full, owner) + edges.total)),
         .contents => unreachable,
     };
-    const base = clampWidth(self, width, .box, edges, owner);
-    const grow_base = if (own.explicit == false and sizing == .grow) clampWidth(self, contentWidth(self, .full, owner) + edges.total, .box, edges, owner) else base;
+    const base = floorWidth(clampWidth(self, width, .box, edges, owner));
+    const grow_base = if (own.explicit == false and sizing == .grow) floorWidth(clampWidth(self, snapWidth(contentWidth(self, .full, owner) + edges.total), .box, edges, owner)) else base;
     if (style_manager.flexShrinks(self) == false) {
         return .{ .base = base, .floor = base, .grow_base = grow_base };
     }
@@ -1798,7 +1798,24 @@ fn gridRowsHeight(grid: *Element, owner: *Frame) f64 {
         }
     }
     const placed = placedItems(grid, owner);
-    return measureRows(grid, &placed, null, owner) catch 0;
+    if (memo.sizingItems(grid)) {
+        return measureRows(grid, &placed, null, owner) catch 0;
+    }
+    if (memo.beginSizingItems(grid) == false) {
+        return measureRows(grid, &placed, null, owner) catch 0;
+    }
+    const height = blk: {
+        defer memo.endSizingItems(grid);
+        break :blk measureRows(grid, &placed, null, owner) catch 0;
+    };
+    for (placed.items) |item| {
+        if (item.item != .el) continue;
+        const el = item.item.el;
+        if (flexOf(el, memo.getCachedHeights(el), owner).inCell()) {
+            memo.dropCellReaders(el);
+        }
+    }
+    return height;
 }
 
 // Measures a grid's rows in its content height, `space` (null when it follows
@@ -1833,7 +1850,7 @@ fn measureRows(grid: *Element, placed: *const PlacedItems, space: ?f64, owner: *
     const tracks = try arena.alloc(StyleManager.GridTrack, placed.placement.rows);
     const gap = style_manager.gap(grid, .height);
     const alignment = style_manager.gridAlign(grid);
-    const stretch = alignment == .flex_start;
+    const stretch = alignment == .stretch;
     style_manager.gridRows(grid, before, space, tracks);
     var rows: GridRows = try .init(arena, tracks, items, gap);
     var heights = try rows.sizes(space, stretch);
@@ -1920,7 +1937,7 @@ fn sizeGridItems(grid: *Element, space: f64, owner: *Frame) ?f64 {
         const el = item.item.el;
         if (flexOf(el, memo.getCachedHeights(el), owner).inCell()) {
             const row = memo.gridRow(grid, item.cell) orelse return null;
-            memo.setCacheItemHeight(el, heightInArea(el, row.height, owner), true);
+            memo.setCacheItemHeight(el, heightInArea(el, row.height, owner), true, true);
             memo.setHeightFrom(el, grid);
         }
     }
@@ -5162,7 +5179,14 @@ fn findDefinite(self: *Element, owner: *Frame) ?bool {
             if (style_manager.layout_memo.sizingItems(grid)) {
                 return null;
             }
-            return knownDefiniteFor(self, grid, .item, owner);
+            if (knownDefiniteFor(self, grid, .item, owner) orelse return null) {
+                return true;
+            }
+            if (hasRows(grid, owner) and areaHeight(self, grid, true, owner) != null) {
+                style_manager.layout_memo.setHeightFrom(self, grid);
+                return true;
+            }
+            return false;
         },
         .unknown, .none, .line => return false,
     }
@@ -5384,7 +5408,7 @@ fn sizeColumn(column: *Element, around: ?FlexSpace, owner: *Frame) bool {
     // A column whose own height follows its content measured all of theirs
     const follows = style_manager.layout_memo.heightIsFixed(column) == false;
     for (items.items) |item| {
-        style_manager.layout_memo.setCacheItemHeight(item.el, @max(0, item.size), item.content or follows);
+        style_manager.layout_memo.setCacheItemHeight(item.el, @max(0, item.size), item.content or follows, definite);
         // All of them, not only the one whose read sized the column
         style_manager.layout_memo.setHeightFrom(item.el, column);
     }
@@ -6681,7 +6705,7 @@ fn sizedColumns(grid: *Element, tracks: u32, gap: f64, owner: *Frame) ?LayoutMem
     const count: f64 = @floatFromInt(tracks);
     const room = inner - gap * (count - 1);
     const justify = style_manager.gridJustify(grid);
-    var columns: LayoutMemo.SizedColumns.Columns = .{ .widths = measured.widths(room, justify == .flex_start, owner) catch return null, .lead = 0, .gap = gap };
+    var columns: LayoutMemo.SizedColumns.Columns = .{ .widths = measured.widths(room, justify == .stretch, owner) catch return null, .lead = 0, .gap = gap };
     // Below 0 when they overflow, which center and end do on the other side
     const free = room - sum(columns.widths);
     switch (justify) {
@@ -6911,12 +6935,31 @@ const GridColumns = struct {
                 break;
             }
             const share = free / growing;
-            for (result[0..count], limits[0..count]) |*width, limit| {
-                if (width.* < limit) {
-                    const more = @min(share, limit - width.*);
-                    // Not by adding: a rounding error would leave it growing
-                    width.* = if (more < share) limit else width.* + more;
-                    free -= more;
+            if (growing == 1) {
+                for (result[0..count], limits[0..count], 0..) |*width, limit, idx| {
+                    if (width.* < limit) {
+                        const more = @min(share, limit - width.*);
+                        if (more < share) {
+                            width.* = limit;
+                        } else {
+                            var others: f64 = 0;
+                            for (result[0..count], 0..) |w, j| {
+                                if (j != idx) others += w;
+                            }
+                            width.* = @max(width.*, room - others);
+                        }
+                        free -= more;
+                        break;
+                    }
+                }
+            } else {
+                for (result[0..count], limits[0..count]) |*width, limit| {
+                    if (width.* < limit) {
+                        const more = @min(share, limit - width.*);
+                        // Not by adding: a rounding error would leave it growing
+                        width.* = if (more < share) limit else width.* + more;
+                        free -= more;
+                    }
                 }
             }
         }
