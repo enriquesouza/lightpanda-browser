@@ -161,6 +161,12 @@ pub fn naturalSize(self: *const Input, comptime axis: Element.Axis, font_size: f
         .month => temporalSize(axis, font_size, 9.5, 9),
         .week => temporalSize(axis, font_size, 8.82, 8.8),
         .@"datetime-local" => temporalSize(axis, font_size, 10.73, 14.7),
+        // A button of its label, its padding and border from the UA's, as
+        // Chrome draws it: clicks find it there
+        .submit, .reset, .button => switch (axis) {
+            .width => text_measure.width(self.buttonLabel(), font_size),
+            .height => font_size * text_measure.LINE_HEIGHT,
+        },
         else => null,
     };
 }
@@ -172,6 +178,19 @@ fn temporalSize(comptime axis: Element.Axis, font_size: f64, em: f64, px: f64) f
     return switch (axis) {
         .width => font_size * em + px,
         .height => font_size * text_measure.LINE_HEIGHT + 2,
+    };
+}
+
+// What a button input shows: its value, or a submit or reset button's
+// default label
+fn buttonLabel(self: *const Input) []const u8 {
+    if (self._default_value) |value| {
+        return value;
+    }
+    return switch (self._input_type) {
+        .submit => "Submit",
+        .reset => "Reset",
+        else => "",
     };
 }
 
@@ -933,6 +952,14 @@ pub fn requiredApplies(self: *const Input) bool {
     return switch (self._input_type) {
         .hidden, .range, .color, .submit, .reset, .button, .image => false,
         else => true,
+    };
+}
+
+/// Whether its placeholder attribute shows as a hint while it's empty.
+pub fn placeholderApplies(self: *const Input) bool {
+    return switch (self._input_type) {
+        .text, .search, .url, .tel, .email, .password, .number => true,
+        else => false,
     };
 }
 

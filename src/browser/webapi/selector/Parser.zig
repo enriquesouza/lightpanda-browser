@@ -465,11 +465,12 @@ fn inList(name: []const u8, list: []const []const u8) bool {
     return false;
 }
 
-fn pseudoElement(self: *Parser) !Node.Element.PseudoElement {
+fn pseudoElement(self: *Parser) !Selector.PseudoElement {
     var current = try self.onePseudoElement();
-    var chained = false;
+    var kind: Selector.PseudoElement = if (current.functional) .other else if (current.is("before")) .before else if (current.is("after")) .after else .other;
     while (self.peek() == ':') {
-        chained = true;
+        // ::before::marker, ::before:hover: not that box, or not always
+        kind = .other;
         if (self.isPseudoElementStart()) {
             const next = try self.onePseudoElement();
             if (!current.allowsPseudoElement(next)) return error.InvalidSelector;
@@ -491,10 +492,7 @@ fn pseudoElement(self: *Parser) !Node.Element.PseudoElement {
         }
     }
     if (self.skipSpaces()) return error.InvalidSelector;
-    if (chained or current.functional) return .other;
-    if (current.is("before")) return .before;
-    if (current.is("after")) return .after;
-    return .other;
+    return kind;
 }
 
 fn isUnknownWebkit(name: []const u8) bool {
@@ -838,6 +836,22 @@ fn pseudoClass(self: *Parser, arena: Allocator) !Selector.PseudoClass {
             self.input = self.input[1..];
 
             return .{ .lang = lang };
+        }
+
+        // https://drafts.csswg.org/selectors-4/#the-dir-pseudo
+        if (std.mem.eql(u8, name, "dir")) {
+            _ = self.skipSpaces();
+            const start = self.input;
+            var i: usize = 0;
+            while (i < start.len and start[i] != ')') : (i += 1) {}
+            if (i == start.len) return error.InvalidPseudoClass;
+
+            const dir = std.mem.trim(u8, start[0..i], &std.ascii.whitespace);
+            if (dir.len == 0 or std.mem.indexOfAny(u8, dir, &std.ascii.whitespace) != null) {
+                return error.InvalidPseudoClass;
+            }
+            self.input = start[i + 1 ..];
+            return .{ .dir = try arena.dupe(u8, dir) };
         }
 
         return error.UnknownPseudoClass;

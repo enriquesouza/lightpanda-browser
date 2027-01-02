@@ -230,7 +230,7 @@ fn optimizeSelector(root: *Node, selector: *const Selector.Selector, nth: *NthCa
     // ancestors match it. We construct a selector up to and including the ID segment.
     const prefix_selector: Selector.Selector = .init(selector.first(), selector.segments()[0 .. seg_idx + 1]);
 
-    if (!matches(id_node, prefix_selector, id_node, nth, frame)) {
+    if (!matches(id_node, prefix_selector, root, nth, frame)) {
         return .none;
     }
 
@@ -719,6 +719,21 @@ fn isRequired(el: *Node.Element) bool {
     return el.is(Node.Element.Html.Select) != null or el.is(Node.Element.Html.TextArea) != null;
 }
 
+// An input or textarea with a placeholder, empty: the hint shows
+fn isPlaceholderShown(el: *Node.Element) bool {
+    // An empty placeholder too, as Chrome has it
+    if (el.hasAttributeInterned("placeholder") == false) {
+        return false;
+    }
+    if (el.is(Node.Element.Html.Input)) |input| {
+        return input.placeholderApplies() and input.getValue().len == 0;
+    }
+    if (el.is(Node.Element.Html.TextArea)) |textarea| {
+        return textarea.valueIsEmpty();
+    }
+    return false;
+}
+
 fn isOptional(el: *Node.Element) bool {
     if (el.is(Node.Element.Html.Input) == null and
         el.is(Node.Element.Html.Select) == null and
@@ -832,7 +847,7 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, ctx: Cont
         .optional => return isOptional(el),
         .in_range => return isInRange(el) == true,
         .out_of_range => return isInRange(el) == false,
-        .placeholder_shown => return false,
+        .placeholder_shown => return isPlaceholderShown(el),
         .read_only => return !isReadWrite(el),
         .read_write => return isReadWrite(el),
         .default => return isDefault(el, frame),
@@ -958,6 +973,11 @@ fn matchesPseudoClass(el: *Node.Element, pseudo: Selector.PseudoClass, ctx: Cont
                 return false;
             }
             return lang.len == expected.len or lang[expected.len] == '-';
+        },
+        .dir => |expected| {
+            const rtl = std.ascii.eqlIgnoreCase(expected, "rtl");
+            if (!rtl and !std.ascii.eqlIgnoreCase(expected, "ltr")) return false;
+            return directionIsRtl(el) == rtl;
         },
         .not => |selectors| {
             for (selectors) |selector| {
@@ -1589,4 +1609,30 @@ test "Selector.List: matching in a shadow tree's context" {
         try testing.expectEqual(case[2], matchesIn(case[1], selector, in_tree, null, frame));
         try testing.expectEqual(case[3], matchesIn(case[1], selector, in_document, null, frame));
     }
+}
+
+/// An element's directionality: the nearest ancestor-or-self HTML element
+/// with dir="ltr" or dir="rtl", a shadow tree's host included, else left to
+/// right. An <input type=tel> is left to right. dir=auto and <bdi> would take
+/// the direction of their first strong character; like the direction property's
+/// mapping of dir, they inherit instead.
+/// https://html.spec.whatwg.org/multipage/dom.html#the-directionality
+fn directionIsRtl(el: *Node.Element) bool {
+    var current: ?*Node = el.asNode();
+    while (current) |node| {
+        if (node.is(ShadowRoot)) |root| {
+            current = root.getHost().asNode();
+            continue;
+        }
+        current = node.parentNode();
+        const cur = node.is(Node.Element) orelse continue;
+        if (cur._type != .html) continue;
+        if (cur.getDir()) |dir| {
+            if (std.ascii.eqlIgnoreCase(dir, "rtl")) return true;
+            if (std.ascii.eqlIgnoreCase(dir, "ltr")) return false;
+        } else if (cur.is(Node.Element.Html.Input)) |input| {
+            if (input._input_type == .tel) return false;
+        }
+    }
+    return false;
 }

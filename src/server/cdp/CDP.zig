@@ -114,9 +114,9 @@ pending_permissions: PermissionOverrides = .{},
 pending_geolocation_override: ?Geolocation.Override = null,
 disable_set_cache_disabled: bool = false,
 
-// Re-used arena for processing a message. Nested dispatches (e.g.
-// Page.handleJavaScriptDialog or peer-pumping ticks) allocate their own
-// temporary arena so they never reset an outer command's allocations.
+// Re-used arena for processing a message. Retained until the outermost message
+// is processed.
+message_depth: u32 = 0,
 message_arena: std.heap.ArenaAllocator,
 
 // Retained until the outermost notification handler returns.
@@ -185,10 +185,10 @@ pub fn deinit(self: *CDP) void {
 // fatal frame error) so the loop drops the link from its poll set.
 //
 // Called in the Worker to dispatch a single CDP message bubbled up by
-// HttpClient.drainInbox. The Server run loop already parsed the JSON
+// Driver.drain. The Server run loop already parsed the JSON
 // when it pushed the message to the inbox, so we skip straight to
 // dispatchParsed without re-parsing. `c.raw` and `c.arena` outlive
-// this call (they're owned by the inbox Message which drainInbox
+// this call (they're owned by the inbox Message which the drain
 // frees right after we return), so `c.input`'s string slices stay
 // valid for the duration of dispatch.
 pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
@@ -197,28 +197,99 @@ pub fn onMessage(self: *CDP, c: *Inbox.Message.Cdp) anyerror!void {
         return;
     }
 
-    if (self.dispatch_depth > 0) {
-        var nested: std.heap.ArenaAllocator = .init(self.allocator);
-        defer nested.deinit();
-        return self.dispatchParsed(nested.allocator(), .{ .link = c.link }, c.link, c.raw, c.input, null);
+    const arena = self.acquireMessageArena();
+    defer self.releaseMessageArena();
+    return self.dispatchParsed(arena, .{ .link = c.link }, c.link, c.raw, c.input, null);
+}
+
+// A detach has to wait for the end of a sync wait: JS on the stack may be using
+// the session. The wait can itself be for a request that session paused, so its
+// Fetch ends now.
+pub fn onDeferred(self: *CDP, msg: *const Inbox.Message) void {
+    if (self.browser.env.terminatePending()) {
+        return;
     }
-    const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
-    return self.dispatchParsed(arena.allocator(), .{ .link = c.link }, c.link, c.raw, c.input, null);
+    // no context, no paused request
+    const bc = &(self.browser_context orelse return);
+    switch (msg.payload) {
+        .guest_gone => |gone| {
+            // By index: releasing a request can run JS, which can open a page
+            // and so attach a session.
+            var i: usize = 0;
+            while (i < bc.attached_sessions.count()) : (i += 1) {
+                const attached = bc.attached_sessions.values()[i];
+                if (attached.link == gone.link) {
+                    attached.target.fetchDisableForSession(attached.id);
+                }
+            }
+        },
+        .cdp => |c| {
+            if (std.mem.eql(u8, c.input.method, "Target.detachFromTarget") == false) {
+                // currently we don't pre-handle any other message during a sync
+                // request
+                return;
+            }
+            if (c.input.sessionId) |session_id| {
+                if (std.mem.eql(u8, session_id, "STARTUP") or self.canRouteTo(session_id, c.link) == false) {
+                    return;
+                }
+            }
+            // The message_arena can be in use by the command that's waiting.
+            const arena = bc.acquireNotificationArena();
+            defer bc.releaseNotificationArena();
+            const command = self.newCommand(arena, .{ .link = c.link }, c.link, c.raw, c.input, null);
+            @import("domains/target.zig").releaseDetachingFetch(&command);
+        },
+        else => {},
+    }
+}
+
+// See Driver.runsDuringSync. The Fetch commands: they mutate transfer state via
+// the interception gate, they don't touch page / session / V8 state.
+pub fn runsDuringSync(c: *const Inbox.Message.Cdp) bool {
+    const method = c.input.method;
+    // If we're going to allow Fetch.disable (which we should), then we kind
+    // of need to allow Fetch.enable to make sure they are processed in the
+    // intended order.
+    return std.mem.eql(u8, method, "Fetch.enable") or
+        std.mem.eql(u8, method, "Fetch.disable") or
+        std.mem.eql(u8, method, "Fetch.continueRequest") or
+        std.mem.eql(u8, method, "Fetch.continueResponse") or
+        std.mem.eql(u8, method, "Fetch.getResponseBody") or
+        std.mem.eql(u8, method, "Fetch.failRequest") or
+        std.mem.eql(u8, method, "Fetch.fulfillRequest") or
+        std.mem.eql(u8, method, "Fetch.continueWithAuth");
+}
+
+// See Driver.interruptsSync.
+pub fn interruptsSync(c: *const Inbox.Message.Cdp) bool {
+    const method = c.input.method;
+    const teardown = std.mem.eql(u8, method, "Target.closeTarget") or
+        std.mem.eql(u8, method, "Target.disposeBrowserContext") or
+        std.mem.eql(u8, method, "Page.close");
+    // a guest's is refused (guest_commands): it mustn't cut a fetch short
+    return teardown and c.link.guest == false;
 }
 
 // Parse + dispatch a raw JSON CDP message. Used by tests (which
 // don't go through the Network thread / inbox pipeline) and by any
 // caller that has bytes rather than a pre-parsed InputMessage.
 pub fn processMessage(self: *CDP, msg: []const u8) !void {
-    if (self.dispatch_depth > 0) {
-        var nested: std.heap.ArenaAllocator = .init(self.allocator);
-        defer nested.deinit();
-        return self.dispatch(nested.allocator(), .{ .link = &self.link }, &self.link, msg, null);
+    const arena = self.acquireMessageArena();
+    defer self.releaseMessageArena();
+    return self.dispatch(arena, .{ .link = &self.link }, &self.link, msg, null);
+}
+
+fn acquireMessageArena(self: *CDP) Allocator {
+    self.message_depth += 1;
+    return self.message_arena.allocator();
+}
+
+fn releaseMessageArena(self: *CDP) void {
+    self.message_depth -= 1;
+    if (self.message_depth == 0) {
+        _ = self.message_arena.reset(.{ .retain_with_limit = 1024 * 16 });
     }
-    const arena = &self.message_arena;
-    defer _ = arena.reset(.{ .retain_with_limit = 1024 * 16 });
-    return self.dispatch(arena.allocator(), .{ .link = &self.link }, &self.link, msg, null);
 }
 
 // The worker adopts a connection that joined its browser.
@@ -321,21 +392,7 @@ fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, link: *L
     defer self.dispatch_depth -= 1;
     lp.metrics.serve_commands.incr(.cdp);
 
-    var command = Command{
-        .input = .{
-            .json = str,
-            .id = input.id,
-            .action = "",
-            .params = input.params,
-            .session_id = input.sessionId,
-        },
-        .cdp = self,
-        .link = link,
-        .arena = arena,
-        .sender = sender,
-        .browser_context = self.browser_context,
-        .routing_session_id = input.sessionId orelse target_session_id,
-    };
+    var command = self.newCommand(arena, sender, link, str, input, target_session_id);
 
     if (command.routing_session_id) |sid| {
         if (self.contextForSession(sid)) |bc| command.browser_context = bc;
@@ -350,7 +407,7 @@ fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, link: *L
     if (input.sessionId) |input_session_id| {
         if (std.mem.eql(u8, input_session_id, "STARTUP")) {
             is_startup = true;
-        } else if (self.isValidSessionId(input_session_id) == false or self.attachedElsewhere(input_session_id, link)) {
+        } else if (self.canRouteTo(input_session_id, link) == false) {
             // as in Chrome, a connection only reaches the sessions it attached
             return command.sendError(-32001, "Unknown sessionId", .{});
         }
@@ -389,6 +446,28 @@ fn dispatchParsed(self: *CDP, arena: Allocator, sender: Command.Sender, link: *L
             }
         };
     }
+}
+
+fn newCommand(self: *CDP, arena: Allocator, sender: Command.Sender, link: *Link, str: []const u8, input: InputMessage, target_session_id: ?[]const u8) Command {
+    return .{
+        .input = .{
+            .json = str,
+            .id = input.id,
+            .action = "",
+            .params = input.params,
+            .session_id = input.sessionId,
+        },
+        .cdp = self,
+        .link = link,
+        .arena = arena,
+        .sender = sender,
+        .browser_context = if (self.browser_context) |*bc| bc else null,
+        .routing_session_id = input.sessionId orelse target_session_id,
+    };
+}
+
+fn canRouteTo(self: *const CDP, session_id: []const u8, link: *const Link) bool {
+    return self.isValidSessionId(session_id) and self.attachedElsewhere(session_id, link) == false;
 }
 
 // A CDP session isn't 100% fully driven by the driver. There's are
@@ -1815,6 +1894,24 @@ test "cdp: run sends a close frame on pending terminate" {
     try testing.expectEqualSlices(u8, &WS.CLOSE_GOING_AWAY, buf[0..n]);
 }
 
+test "cdp: a disconnect drained by a pending terminate latches" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    const cdp = ctx.cdp();
+    const client = &cdp.browser.http_client;
+    {
+        const arena = try client.arena_factory.acquire("test disconnect");
+        ctx.inbox.push(arena, .{ .disconnect = null });
+    }
+    cdp.browser.env.requestTerminate();
+    // see "run sends a close frame on pending terminate"
+    defer cdp.browser.env.cancelTerminate();
+
+    ctx.driver.run();
+    try testing.expectError(error.ClientDisconnected, client.tick(0));
+}
+
 test "cdp: syncRequest short-circuits after disconnect" {
     var ctx = try testing.context();
     defer ctx.deinit();
@@ -1843,6 +1940,86 @@ test "cdp: syncRequest short-circuits after disconnect" {
         .shutdown_callback = HttpClient.noopShutdown,
     }, null);
     try testing.expectError(error.ClientDisconnected, transfer.submitSync(.{}));
+}
+
+test "cdp: runsDuringSync" {
+    for ([_][]const u8{
+        "Fetch.enable",
+        "Fetch.disable",
+        "Fetch.continueRequest",
+        "Fetch.continueResponse",
+        "Fetch.getResponseBody",
+        "Fetch.failRequest",
+        "Fetch.fulfillRequest",
+        "Fetch.continueWithAuth",
+    }) |method| {
+        try testing.expectEqual(true, runsDuringSync(&.{ .raw = "", .input = .{ .method = method }, .link = undefined }));
+    }
+
+    for ([_][]const u8{
+        "",
+        "Page.navigate",
+        "Runtime.evaluate",
+        "Target.createTarget",
+        "Target.detachFromTarget",
+        // strict-equality check: a prefix of a valid name, trailing space
+        "Fetch.continueReq",
+        "Fetch.continueRequest ",
+    }) |method| {
+        try testing.expectEqual(false, runsDuringSync(&.{ .raw = "", .input = .{ .method = method }, .link = undefined }));
+    }
+}
+
+test "cdp: interruptsSync" {
+    // only its guest flag is read
+    var link: Link = undefined;
+
+    for ([_]struct { []const u8, bool }{
+        .{ "Target.closeTarget", true },
+        .{ "Target.disposeBrowserContext", true },
+        .{ "Page.close", true },
+        .{ "Page.navigate", false },
+        .{ "Runtime.evaluate", false },
+        .{ "Target.createTarget", false },
+        .{ "Fetch.continueRequest", false },
+        .{ "", false },
+    }) |case| {
+        const c: Inbox.Message.Cdp = .{ .raw = "", .input = .{ .method = case[0] }, .link = &link };
+        link.guest = false;
+        try testing.expectEqual(case[1], interruptsSync(&c));
+        // a guest's is refused, so it doesn't interrupt
+        link.guest = true;
+        try testing.expectEqual(false, interruptsSync(&c));
+    }
+}
+
+test "cdp: a sync drain leaves what it can't handle in the inbox, in order" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    _ = try ctx.loadBrowserContext(.{ .id = "BID-SD", .session_id = "SID-SD" });
+    const client = &ctx.cdp().browser.http_client;
+
+    try ctx.queueMessage(.{ .id = 1, .method = "Target.getTargets" });
+    try ctx.queueMessage(.{ .id = 2, .method = "Fetch.disable", .sessionId = "SID-SD" });
+    {
+        const arena = try client.arena_factory.acquire("test ping");
+        ctx.inbox.push(arena, .{ .ping = .{ .link = &ctx.cdp().link, .body = "" } });
+    }
+    try ctx.queueMessage(.{ .id = 3, .method = "Target.getBrowserContexts" });
+    {
+        const arena = try client.arena_factory.acquire("test disconnect");
+        ctx.inbox.push(arena, .{ .disconnect = null });
+    }
+
+    try testing.expectError(error.ClientDisconnected, client._tick(0, .sync_wait));
+
+    for ([_][]const u8{ "Target.getTargets", "Target.getBrowserContexts" }) |method| {
+        const msg = ctx.inbox.pop().?;
+        defer msg.deinit();
+        try testing.expectEqualSlices(u8, method, msg.payload.cdp.input.method);
+    }
+    try testing.expectEqual(true, ctx.inbox.isEmpty());
+    try testing.expectEqual(0, ctx.inbox.queuedBytes());
 }
 
 test "cdp: --cookie-jar saves on dispose and --cookie loads it back" {

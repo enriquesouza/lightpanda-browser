@@ -188,7 +188,7 @@ pub const DownloadBehavior = enum {
     stream,
 };
 
-const CancelHook = struct {
+pub const CancelHook = struct {
     context: *anyopaque,
     check: *const fn (*anyopaque) bool,
 };
@@ -212,7 +212,7 @@ pub fn init(self: *Session, browser: *Browser, notification: *Notification) !voi
         .arena = arena,
         .arena_factory = arena_factory,
         .storage_shed = .{},
-        .idb = IdbManager.init(allocator),
+        .idb = IdbManager.init(allocator, .memory),
         .cache_store = CacheStore.init(allocator),
         .browser = browser,
         .http_client = &browser.http_client,
@@ -560,6 +560,7 @@ pub const OpenPopupOpts = struct {
 // A new top-level browsing context, opened by `opener`'s script
 pub fn openPopup(self: *Session, opener: *Frame, opts: OpenPopupOpts) !*Frame {
     const opener_page = opener.page;
+    const initiator_site = try opener.initiatorSite(opener.call_arena);
     const frame_id = self.nextFrameId();
     const group = if (opts.opener != null) opener_page.group else null;
     const popup = try self.installNewActivePage(frame_id, group, null);
@@ -596,7 +597,7 @@ pub fn openPopup(self: *Session, opener: *Frame, opts: OpenPopupOpts) !*Frame {
         .reason = .script,
         .referer = opts.referer,
         .referrer_policy = opts.referrer_policy,
-        .initiator_url = opts.initiator_url,
+        .initiator_url = opts.initiator_url orelse initiator_site,
         .initiator_origin = opts.initiator_origin,
     };
     var popup_event: Notification.PopupOpened = .{ .popup = popup, .opener = opener };

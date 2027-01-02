@@ -512,6 +512,8 @@ fn viewportSize(name: []const u8, viewport: Viewport) ?f64 {
     return switch (features.get(name) orelse return null) {
         .width => @floatFromInt(viewport.width),
         .height => @floatFromInt(viewport.height),
+        .device_width => @floatFromInt(viewport.screen_width orelse viewport.width),
+        .device_height => @floatFromInt(viewport.screen_height orelse viewport.height),
         else => null,
     };
 }
@@ -523,6 +525,12 @@ const Feature = enum {
     height,
     min_height,
     max_height,
+    device_width,
+    min_device_width,
+    max_device_width,
+    device_height,
+    min_device_height,
+    max_device_height,
     orientation,
     prefers_color_scheme,
     prefers_reduced_motion,
@@ -534,23 +542,21 @@ const Feature = enum {
     dynamic_range,
 };
 
-// The deprecated `device-*` features map onto their viewport counterparts.
-// `device-width` is the width of the output device; we have no separate
-// screen geometry, and `window.screen.width` already reports the viewport
-// (see webapi/Screen.zig), so both stay consistent.
+// The deprecated `device-*` features are the screen's dimensions, the same as
+// window.screen's (see webapi/Screen.zig).
 const features = std.StaticStringMapWithEql(Feature, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
     .{ "width", .width },
-    .{ "device-width", .width },
+    .{ "device-width", .device_width },
     .{ "min-width", .min_width },
-    .{ "min-device-width", .min_width },
+    .{ "min-device-width", .min_device_width },
     .{ "max-width", .max_width },
-    .{ "max-device-width", .max_width },
+    .{ "max-device-width", .max_device_width },
     .{ "height", .height },
-    .{ "device-height", .height },
+    .{ "device-height", .device_height },
     .{ "min-height", .min_height },
-    .{ "min-device-height", .min_height },
+    .{ "min-device-height", .min_device_height },
     .{ "max-height", .max_height },
-    .{ "max-device-height", .max_height },
+    .{ "max-device-height", .max_device_height },
     .{ "orientation", .orientation },
     .{ "prefers-color-scheme", .prefers_color_scheme },
     .{ "prefers-reduced-motion", .prefers_reduced_motion },
@@ -570,6 +576,8 @@ const features = std.StaticStringMapWithEql(Feature, std.static_string_map.eqlAs
 fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) ?bool {
     const width: f64 = @floatFromInt(viewport.width);
     const height: f64 = @floatFromInt(viewport.height);
+    const device_width: f64 = @floatFromInt(viewport.screen_width orelse viewport.width);
+    const device_height: f64 = @floatFromInt(viewport.screen_height orelse viewport.height);
     return switch (features.get(name) orelse return null) {
         .width => width == (parseLengthPx(value, viewport) orelse return null),
         .min_width => width >= (parseLengthPx(value, viewport) orelse return null),
@@ -577,6 +585,12 @@ fn evalNameValue(name: []const u8, value: []const u8, viewport: Viewport) ?bool 
         .height => height == (parseLengthPx(value, viewport) orelse return null),
         .min_height => height >= (parseLengthPx(value, viewport) orelse return null),
         .max_height => height <= (parseLengthPx(value, viewport) orelse return null),
+        .device_width => device_width == (parseLengthPx(value, viewport) orelse return null),
+        .min_device_width => device_width >= (parseLengthPx(value, viewport) orelse return null),
+        .max_device_width => device_width <= (parseLengthPx(value, viewport) orelse return null),
+        .device_height => device_height == (parseLengthPx(value, viewport) orelse return null),
+        .min_device_height => device_height >= (parseLengthPx(value, viewport) orelse return null),
+        .max_device_height => device_height <= (parseLengthPx(value, viewport) orelse return null),
         .orientation => {
             if (std.ascii.eqlIgnoreCase(value, "landscape")) return viewport.width >= viewport.height;
             if (std.ascii.eqlIgnoreCase(value, "portrait")) return viewport.height > viewport.width;
@@ -614,6 +628,8 @@ fn evalBoolean(name: []const u8, viewport: Viewport) bool {
     return switch (features.get(name) orelse return false) {
         .width => viewport.width > 0,
         .height => viewport.height > 0,
+        .device_width => (viewport.screen_width orelse viewport.width) > 0,
+        .device_height => (viewport.screen_height orelse viewport.height) > 0,
         .orientation, .prefers_color_scheme, .color_gamut, .dynamic_range, .pointer => true,
         // `no-preference` and `none` are the false values of these features in
         // a boolean context (Media Queries 5).
@@ -623,6 +639,7 @@ fn evalBoolean(name: []const u8, viewport: Viewport) bool {
         .forced_colors => false,
         // A range prefix needs a value.
         .min_width, .max_width, .min_height, .max_height => false,
+        .min_device_width, .max_device_width, .min_device_height, .max_device_height => false,
     };
 }
 
@@ -827,6 +844,18 @@ test "MediaQuery: device-width / device-height" {
     const small = Viewport{ .width = 375, .height = 667 };
     try testing.expect(!matches("(min-device-width: 1024px)", small));
     try testing.expect(matches("(max-device-width: 480px) and (orientation: portrait)", small));
+}
+
+test "MediaQuery: device-* is the screen, not the viewport" {
+    const v: Viewport = .{ .width = 300, .height = 200, .screen_width = 375, .screen_height = 667 };
+    try testing.expect(matches("(device-width: 375px) and (device-height: 667px)", v));
+    try testing.expect(!matches("(device-width: 300px)", v));
+    try testing.expect(matches("(max-device-width: 375px)", v));
+    try testing.expect(matches("(min-device-height: 667px)", v));
+    try testing.expect(matches("(device-width >= 375px)", v));
+    // vw is still the viewport's
+    try testing.expect(!matches("(device-width: 100vw)", v));
+    try testing.expect(matches("(width: 300px) and (orientation: landscape)", v));
 }
 
 test "MediaQuery: orientation" {

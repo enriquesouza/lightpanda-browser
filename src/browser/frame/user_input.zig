@@ -363,6 +363,9 @@ fn dispatchPointer(
                 popover.lightDismiss(node, std.mem.eql(u8, typ, "pointerdown"), owner) catch |err| {
                     log.debug(.frame, "popover light dismiss", .{ .err = err, .type = typ });
                 };
+                Element.Html.Dialog.lightDismiss(node, std.mem.eql(u8, typ, "pointerdown"), owner) catch |err| {
+                    log.debug(.frame, "dialog light dismiss", .{ .err = err, .type = typ });
+                };
             }
         }
     }
@@ -823,7 +826,7 @@ fn inBox(x: f64, y: f64, width: f64, height: f64) bool {
 const Point = struct { x: f64, y: f64 };
 
 /// Where `frame`'s viewport sits in the top-level viewport. The faux layout
-/// has no transform scaling and client borders are zero; this uses the same
+/// has no transform scaling; this uses the same
 /// rects as hit testing, including each parent's scroll.
 fn viewportOrigin(frame: *Frame) Point {
     var point: Point = .{ .x = 0, .y = 0 };
@@ -1781,7 +1784,8 @@ pub fn findClickActivationTarget(target: *Node, event: *Event) ?*Node {
 
 // Runs a javascript: URL's script, `source` being the URL without its scheme.
 // It is percent-decoded first, as the "evaluate a javascript: URL" steps do.
-pub fn runJavascriptUrl(frame: *Frame, source: []const u8) !void {
+// The task checks the origins: `frame` can get another document before it runs.
+pub fn runJavascriptUrl(initiator: *const Frame, frame: *Frame, source: []const u8) !void {
     const arena = try frame.getArena("javascript-url");
     errdefer arena.release();
 
@@ -1790,6 +1794,7 @@ pub fn runJavascriptUrl(frame: *Frame, source: []const u8) !void {
         .frame = frame,
         .arena = arena,
         .source = std.Uri.percentDecodeInPlace(try arena.dupe(u8, source)),
+        .initiator_origin = try arena.dupe(u8, initiator.js.origin.key),
     };
     try frame.js.scheduler.add(task, JavascriptUrlTask.run, 0, .{
         .name = "javascript-url",
@@ -1801,11 +1806,19 @@ const JavascriptUrlTask = struct {
     frame: *Frame,
     arena: *lp.Arena,
     source: []const u8,
+    // The key of the initiator's js.Origin when it navigated. An opaque origin
+    // has a unique one.
+    initiator_origin: []const u8,
 
     fn run(ptr: *anyopaque) !?u32 {
         const self: *JavascriptUrlTask = @ptrCast(@alignCast(ptr));
         const frame = self.frame;
         defer self.deinit();
+
+        // https://html.spec.whatwg.org/multipage/browsing-the-web.html#navigate-to-a-javascript:-url
+        if (std.mem.eql(u8, self.initiator_origin, frame.js.origin.key) == false) {
+            return null;
+        }
 
         var ls: js.Local.Scope = undefined;
         frame.js.localScope(&ls);
@@ -4976,25 +4989,37 @@ fn moveFocus(frame: *Frame, forward: bool) !void {
             continue;
         }
 
-        if (edge == null or focusOrderBefore(candidate, candidate_tab_index, edge.?, edge_tab_index) == forward) {
-            edge = candidate;
-            edge_tab_index = candidate_tab_index;
-        }
-
-        const cur = current orelse continue;
-
-        if (candidate == cur) {
-            continue;
-        }
+        const better_edge = edge == null or focusOrderBefore(candidate, candidate_tab_index, edge.?, edge_tab_index) == forward;
 
         // Equal ordering indices select document order, while keeping the
         // actual tabindex for the sequential wraparound edge above.
         const order_tab_index = if (dom_order) 0 else candidate_tab_index;
-        const past = if (forward) focusOrderBefore(cur, current_tab_index, candidate, order_tab_index) else focusOrderBefore(candidate, order_tab_index, cur, current_tab_index);
-        if (!past) {
+
+        const better_chosen = blk: {
+            const cur = current orelse break :blk false;
+            if (candidate == cur) {
+                break :blk false;
+            }
+            const past = if (forward) focusOrderBefore(cur, current_tab_index, candidate, order_tab_index) else focusOrderBefore(candidate, order_tab_index, cur, current_tab_index);
+            if (!past) {
+                break :blk false;
+            }
+            break :blk chosen == null or focusOrderBefore(candidate, order_tab_index, chosen.?, chosen_tab_index) == forward;
+        };
+
+        if (!better_edge and !better_chosen) {
             continue;
         }
-        if (chosen == null or focusOrderBefore(candidate, order_tab_index, chosen.?, chosen_tab_index) == forward) {
+
+        if (!candidate.isFocusable(frame)) {
+            continue;
+        }
+
+        if (better_edge) {
+            edge = candidate;
+            edge_tab_index = candidate_tab_index;
+        }
+        if (better_chosen) {
             chosen = candidate;
             chosen_tab_index = order_tab_index;
         }
@@ -5509,6 +5534,32 @@ test "user_input: mouse hit testing descends nested iframe viewports" {
         \\events.map(e => e.type).join(',') === 'pointerover,mouseover,pointermove,mousemove,pointerdown,mousedown,pointerup,mouseup,click' &&
         \\events.every(e => e.trusted && e.x === target.getBoundingClientRect().x + 1 && e.y === target.getBoundingClientRect().y + 1)
     , null)).isTrue());
+}
+
+test "user_input: an iframe's border is its own, and offsets what's inside" {
+    const page = try testing.pageTest("input_mouse_frames.html", .{});
+    defer page.close();
+    const main = page.frame().?;
+    const child = main.child_frames.items[0];
+    const iframe = child.iframe.?.asElement();
+    try iframe.setAttributeSafe(comptime .wrap("style"), .wrap("width: 300px; height: 300px; border: 6px solid"), main);
+    const middle = child.document.getElementById("middle").?;
+    const rect = iframe.boundingClientRectValues(main);
+    const inner = middle.boundingClientRectValues(child);
+
+    const on_border = try mouseHitTest(main, rect.x + 5, rect.y + 5);
+    try testing.expect(on_border.frame == main);
+    try testing.expect(on_border.target == iframe);
+
+    const inside = try mouseHitTest(main, rect.x + 6 + inner.x + 1, rect.y + 6 + inner.y + 1);
+    try testing.expect(inside.frame == child);
+    try testing.expect(inside.target == middle);
+    try testing.expectEqual(inner.x + 1, inside.x);
+    try testing.expectEqual(inner.y + 1, inside.y);
+
+    const point = pointInFrame(child, main, inner.x, inner.y);
+    try testing.expectEqual(rect.x + 6 + inner.x, point.x);
+    try testing.expectEqual(rect.y + 6 + inner.y, point.y);
 }
 
 test "user_input: mouse release in another document does not click" {

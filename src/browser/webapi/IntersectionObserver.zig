@@ -351,8 +351,8 @@ fn calculateIntersection(self: *const IntersectionObserver, target: *Element, fr
             const styles = &owner._style_manager;
             if (styles.isScrollContainer(root)) {
                 // What it shows is inside its border
-                root_rect.x += styles.borderStart(root, .width);
-                root_rect.y += styles.borderStart(root, .height);
+                root_rect.x += layout.borderStart(root, .width, owner);
+                root_rect.y += layout.borderStart(root, .height, owner);
                 root_rect.width = @max(0, root_rect.width - styles.boxEdges(root, .width).border);
                 root_rect.height = @max(0, root_rect.height - styles.boxEdges(root, .height).border);
             }

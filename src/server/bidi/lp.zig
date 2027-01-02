@@ -58,6 +58,28 @@ pub fn processNetworkMessage(cmd: *BiDi.Command, action: []const u8) !void {
     }
 }
 
+// The "lp:session" module.
+pub fn processSessionMessage(cmd: *BiDi.Command, action: []const u8) !void {
+    const command = std.meta.stringToEnum(enum {
+        configure,
+    }, action) orelse return error.UnknownCommand;
+
+    switch (command) {
+        .configure => return configure(cmd),
+    }
+}
+
+// The "lp:browser" module.
+pub fn processBrowserMessage(cmd: *BiDi.Command, action: []const u8) !void {
+    const command = std.meta.stringToEnum(enum {
+        configureLoading,
+    }, action) orelse return error.UnknownCommand;
+
+    switch (command) {
+        .configureLoading => return configureLoading(cmd),
+    }
+}
+
 // The BiDi version of CDP's LP.dump: the page, or one node of it, as html,
 // markdown, png or pdf. png and pdf come back base64.
 //
@@ -277,6 +299,61 @@ fn getContentSignal(cmd: *BiDi.Command) !void {
         .available = signals != null,
         .contentSignals = signals orelse empty,
     });
+}
+
+// The BiDi version of CDP's LP.configureCDP: network settings for the whole
+// session. A setting left out keeps its value.
+//
+// CDP's disableSetCacheDisabled has no equivalent, because
+// network.setCacheBehavior isn't implemented.
+fn configure(cmd: *BiDi.Command) !void {
+    const p = try cmd.params(struct {
+        obeyRobots: ?bool = null,
+        httpVersion: ?lp.Config.HttpVersion = null,
+    });
+
+    const client = &cmd.bidi.browser.http_client;
+    // First, because it can fail: an error changes nothing.
+    if (p.obeyRobots) |value| {
+        client.obeyRobots(value) catch |err| switch (err) {
+            error.InflightConnection => return cmd.sendError("unsupported operation", "obeyRobots can't change while a request or WebSocket is open"),
+        };
+    }
+    if (p.httpVersion) |value| {
+        client.setHttpVersion(value);
+    }
+    return cmd.sendDone();
+}
+
+// The BiDi version of CDP's LP.configureLoading: which sub-resources a user
+// context loads. A resource type left out keeps its setting.
+//
+// The settings live as long as the user context: they outlive its pages, and a
+// new user context starts with the startup options.
+fn configureLoading(cmd: *BiDi.Command) !void {
+    const p = try cmd.params(struct {
+        userContext: []const u8 = "default",
+        subFrame: ?bool = null,
+        worker: ?bool = null,
+        externalStylesheets: ?bool = null,
+        images: ?bool = null,
+        beacon: ?bool = null,
+        media: ?bool = null,
+    });
+
+    const user_context = &cmd.bidi.user_context;
+    if (std.mem.eql(u8, p.userContext, user_context.id()) == false) {
+        return cmd.sendError("no such user context", "unknown user context");
+    }
+
+    const load_resources = &user_context.session.load_resources;
+    if (p.subFrame) |v| load_resources.iframe = v;
+    if (p.worker) |v| load_resources.worker = v;
+    if (p.externalStylesheets) |v| load_resources.stylesheet = v;
+    if (p.images) |v| load_resources.image = v;
+    if (p.beacon) |v| load_resources.beacon = v;
+    if (p.media) |v| load_resources.media = v;
+    return cmd.sendDone();
 }
 
 // The BiDi version of CDP's LP.handleJavaScriptDialog.
@@ -651,6 +728,127 @@ test "bidi.lp: getContentSignal" {
     try ctx.expectSentError("invalid argument", null, .{ .id = 3 });
     try ctx.processMessage(.{ .id = 4, .method = "lp:network.nope", .params = .{} });
     try ctx.expectSentError("unknown command", null, .{ .id = 4 });
+}
+
+test "bidi.lp: configure" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+
+    try ctx.processMessage(.{ .id = 1, .method = "lp:session.configure", .params = .{ .httpVersion = "1.1" } });
+    try ctx.expectSentError("invalid session id", null, .{ .id = 1 });
+
+    try ctx.startSession();
+    const client = &ctx.bidi().browser.http_client;
+    const obey_robots = client.obey_robots;
+    try testing.expectEqual(.auto, client.http_version);
+
+    try ctx.processMessage(.{ .id = 2, .method = "lp:session.configure", .params = .{ .httpVersion = "1.1" } });
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try testing.expectEqual(.@"1.1", client.http_version);
+    try testing.expectEqual(obey_robots, client.obey_robots);
+
+    // Unsupported versions are rejected, not silently ignored.
+    try ctx.processMessage(.{ .id = 3, .method = "lp:session.configure", .params = .{ .httpVersion = "3" } });
+    try ctx.expectSentError("invalid argument", null, .{ .id = 3 });
+    try testing.expectEqual(.@"1.1", client.http_version);
+
+    try ctx.processMessage(.{ .id = 4, .method = "lp:session.configure", .params = .{ .obeyRobots = !obey_robots } });
+    try ctx.expectSentResult(null, .{ .id = 4 });
+    try testing.expectEqual(!obey_robots, client.obey_robots);
+
+    // A setting left out keeps its value.
+    try ctx.processMessage(.{ .id = 5, .method = "lp:session.configure", .params = struct {}{} });
+    try ctx.expectSentResult(null, .{ .id = 5 });
+    try testing.expectEqual(.@"1.1", client.http_version);
+    try testing.expectEqual(!obey_robots, client.obey_robots);
+
+    // obeyRobots can't change during a request, and then nothing changes.
+    {
+        client.http_active += 1;
+        defer client.http_active -= 1;
+        try ctx.processMessage(.{ .id = 6, .method = "lp:session.configure", .params = .{ .obeyRobots = obey_robots, .httpVersion = "auto" } });
+        try ctx.expectSentError("unsupported operation", null, .{ .id = 6 });
+        try testing.expectEqual(.@"1.1", client.http_version);
+        try testing.expectEqual(!obey_robots, client.obey_robots);
+    }
+
+    try ctx.processMessage(.{ .id = 7, .method = "lp:session.configure", .params = .{ .obeyRobots = obey_robots, .httpVersion = "auto" } });
+    try ctx.expectSentResult(null, .{ .id = 7 });
+    try testing.expectEqual(.auto, client.http_version);
+    try testing.expectEqual(obey_robots, client.obey_robots);
+
+    try ctx.processMessage(.{ .id = 8, .method = "lp:session.nope", .params = struct {}{} });
+    try ctx.expectSentError("unknown command", null, .{ .id = 8 });
+}
+
+test "bidi.lp: configureLoading" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    try ctx.startSession();
+
+    const bidi = ctx.bidi();
+    const startup = bidi.user_context.session.load_resources;
+
+    // Each param changes its own resource type only. No page is needed.
+    var id: usize = 1;
+    inline for (.{
+        .{ "subFrame", "iframe" },
+        .{ "worker", "worker" },
+        .{ "externalStylesheets", "stylesheet" },
+        .{ "images", "image" },
+        .{ "beacon", "beacon" },
+        .{ "media", "media" },
+    }) |names| {
+        const param, const field = names;
+        var expected = startup;
+        for ([_]bool{ !@field(startup, field), @field(startup, field) }) |value| {
+            @field(expected, field) = value;
+            try ctx.processMessage(try testing.arena.print(
+                \\{{"id":{d},"method":"lp:browser.configureLoading","params":{{"{s}":{}}}}}
+            , .{ id, param, value }));
+            try ctx.expectSentResult(null, .{ .id = id });
+            try testing.expectEqual(expected, bidi.user_context.session.load_resources);
+            id += 1;
+        }
+    }
+
+    var changed = startup;
+    changed.iframe = !startup.iframe;
+    changed.image = !startup.image;
+    try ctx.processMessage(.{ .id = 20, .method = "lp:browser.configureLoading", .params = .{ .userContext = "default", .subFrame = changed.iframe, .images = changed.image } });
+    try ctx.expectSentResult(null, .{ .id = 20 });
+    try testing.expectEqual(changed, bidi.user_context.session.load_resources);
+
+    // None of these changes anything.
+    try ctx.processMessage(.{ .id = 21, .method = "lp:browser.configureLoading", .params = struct {}{} });
+    try ctx.expectSentResult(null, .{ .id = 21 });
+    try ctx.processMessage(.{ .id = 22, .method = "lp:browser.configureLoading", .params = .{ .userContext = "nope", .subFrame = startup.iframe } });
+    try ctx.expectSentError("no such user context", null, .{ .id = 22 });
+    try ctx.processMessage(.{ .id = 23, .method = "lp:browser.configureLoading", .params = .{ .subFrame = startup.iframe, .images = "yes" } });
+    try ctx.expectSentError("invalid argument", null, .{ .id = 23 });
+    try ctx.processMessage(.{ .id = 24, .method = "lp:browser.nope", .params = struct {}{} });
+    try ctx.expectSentError("unknown command", null, .{ .id = 24 });
+    try testing.expectEqual(changed, bidi.user_context.session.load_resources);
+
+    // The settings outlive the page.
+    for (0..2) |i| {
+        try ctx.processMessage(.{ .id = 30 + i, .method = "browsingContext.create", .params = .{ .type = "tab" } });
+        const context_id = try testing.arena.dupe(u8, &(bidi.browsing_context orelse return error.NoBrowsingContext).id);
+        try testing.expectEqual(changed, bidi.user_context.session.load_resources);
+        try ctx.processMessage(.{ .id = 40 + i, .method = "browsingContext.close", .params = .{ .context = context_id } });
+        try testing.expectEqual(null, bidi.browsing_context);
+    }
+
+    // A new user context starts with the startup options, and replaces the
+    // default one.
+    try ctx.processMessage(.{ .id = 50, .method = "browser.createUserContext", .params = struct {}{} });
+    try testing.expectEqual(startup, bidi.user_context.session.load_resources);
+    try ctx.processMessage(.{ .id = 51, .method = "lp:browser.configureLoading", .params = .{ .subFrame = changed.iframe } });
+    try ctx.expectSentError("no such user context", null, .{ .id = 51 });
+    try testing.expectEqual(startup, bidi.user_context.session.load_resources);
+    try ctx.processMessage(.{ .id = 52, .method = "lp:browser.configureLoading", .params = .{ .userContext = bidi.user_context.id(), .subFrame = changed.iframe, .images = changed.image } });
+    try ctx.expectSentResult(null, .{ .id = 52 });
+    try testing.expectEqual(changed, bidi.user_context.session.load_resources);
 }
 
 fn nodeDetails(ctx: *testing.TestContext, id: i64) !std.json.ObjectMap {

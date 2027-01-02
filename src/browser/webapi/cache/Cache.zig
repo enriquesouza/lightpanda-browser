@@ -102,7 +102,7 @@ fn delete(self: *Cache, input: Request.Input, opts_: ?QueryOptions, exec: *const
 }
 
 fn keys(self: *Cache, exec: *const Execution) !js.Promise {
-    const entries = self._bucket.entries.items;
+    const entries = self._bucket.entries.values();
 
     // call_arena: resolving runs microtasks, and a nested native call resets
     // local_arena before the defer below gets to run.
@@ -114,7 +114,7 @@ fn keys(self: *Cache, exec: *const Execution) !js.Promise {
 
     for (entries) |entry| {
         const url = try exec.call_arena.dupeSentinel(u8, entry.url, 0);
-        const request = try Request.init(.{ .url = url }, .{ .headers = .{ .strings = entry.request_headers } }, exec);
+        const request = try Request.init(.{ .url = url }, .{ .headers = .{ .strings = try toPairs(exec.call_arena, entry.request_headers) } }, exec);
         request.acquireRef();
         requests.appendAssumeCapacity(request);
     }
@@ -177,7 +177,7 @@ const Batch = struct {
     const Slot = struct {
         batch: *Batch,
         url: []const u8,
-        headers: []const [2][]const u8,
+        headers: []const Store.Header,
     };
 
     fn init(cache: *const Cache, resolver: js.PromiseResolver.Global, requests: []const *Request, exec: *const Execution) !*Batch {
@@ -278,7 +278,7 @@ const Batch = struct {
 const Key = struct {
     url: [:0]const u8,
     method: http.Method,
-    headers: []const [2][]const u8,
+    headers: []const Store.Header,
 
     fn init(input: Request.Input, exec: *const Execution) !Key {
         return switch (input) {
@@ -323,55 +323,88 @@ fn unstorable(response: *const Response) ?[]const u8 {
     if (response._body == .errored) {
         return "Response body is errored";
     }
+    // Only the visible headers: Chrome stores a cors response whose Vary: *
+    // was filtered out (it then never matches, unless ignoreVary is set).
     for (response._headers._list._entries.items) |*header| {
-        if (std.ascii.eqlIgnoreCase(header.name.str(), "vary") == false) {
-            continue;
-        }
-        var it = std.mem.splitScalar(u8, header.value.str(), ',');
-        while (it.next()) |value| {
-            if (std.mem.eql(u8, std.mem.trim(u8, value, " \t"), "*")) {
-                return "Vary header contains *";
-            }
+        if (std.ascii.eqlIgnoreCase(header.name.str(), "vary") and varyHasStar(header.value.str())) {
+            return "Vary header contains *";
         }
     }
     return null;
 }
 
-fn combinedHeaders(allocator: Allocator, headers_: ?*const Headers) ![]const [2][]const u8 {
+fn varyHasStar(vary: []const u8) bool {
+    var it = std.mem.splitScalar(u8, vary, ',');
+    while (it.next()) |value| {
+        if (std.mem.eql(u8, std.mem.trim(u8, value, " \t"), "*")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The internal response's Vary: _headers can be CORS filtered, so _vary wins.
+fn varyOf(allocator: Allocator, response: *const Response) ![]const u8 {
+    if (response._vary) |vary| {
+        return allocator.dupe(u8, vary);
+    }
+    var vary: std.ArrayList(u8) = .empty;
+    for (response._headers._list._entries.items) |*header| {
+        if (std.ascii.eqlIgnoreCase(header.name.str(), "vary") == false) {
+            continue;
+        }
+        if (vary.items.len > 0) {
+            try vary.appendSlice(allocator, ", ");
+        }
+        try vary.appendSlice(allocator, header.value.str());
+    }
+    return vary.items;
+}
+
+fn combinedHeaders(allocator: Allocator, headers_: ?*const Headers) ![]const Store.Header {
     const headers = headers_ orelse return &.{};
     const source = headers._list._entries.items;
-    var combined: std.ArrayList([2][]const u8) = try .initCapacity(allocator, source.len);
+    var combined: std.ArrayList(Store.Header) = try .initCapacity(allocator, source.len);
     outer: for (source) |*header| {
         const name = header.name.str();
         const value = header.value.str();
-        for (combined.items) |*kv| {
-            if (std.mem.eql(u8, kv[0], name)) {
-                kv[1] = try std.mem.join(allocator, ", ", &.{ kv[1], value });
+        for (combined.items) |*existing| {
+            if (std.mem.eql(u8, existing.name, name)) {
+                existing.value = try std.mem.join(allocator, ", ", &.{ existing.value, value });
                 continue :outer;
             }
         }
-        combined.appendAssumeCapacity(.{ name, value });
+        combined.appendAssumeCapacity(.{ .name = name, .value = value });
     }
     return combined.items;
 }
 
-fn dupeHeaders(allocator: Allocator, source: []const [2][]const u8) ![]const [2][]const u8 {
-    const headers = try allocator.alloc([2][]const u8, source.len);
-    for (source, headers) |kv, *copy| {
-        copy.* = .{ try allocator.dupe(u8, kv[0]), try allocator.dupe(u8, kv[1]) };
+fn dupeHeaders(allocator: Allocator, source: []const Store.Header) ![]const Store.Header {
+    const headers = try allocator.alloc(Store.Header, source.len);
+    for (source, headers) |header, *copy| {
+        copy.* = .{ .name = try allocator.dupe(u8, header.name), .value = try allocator.dupe(u8, header.value) };
     }
     return headers;
 }
 
-fn toEntry(allocator: Allocator, url: []const u8, request_headers: []const [2][]const u8, response: *const Response, body: []const u8) !*Store.Entry {
+// Headers.init takes name/value pairs.
+fn toPairs(allocator: Allocator, headers: []const Store.Header) ![]const [2][]const u8 {
+    const pairs = try allocator.alloc([2][]const u8, headers.len);
+    for (headers, pairs) |header, *pair| {
+        pair.* = .{ header.name, header.value };
+    }
+    return pairs;
+}
+
+fn toEntry(allocator: Allocator, url: []const u8, request_headers: []const Store.Header, response: *const Response, body: []const u8) !*Store.Entry {
     const entry = try Store.Entry.create(allocator, url);
     errdefer entry.deinit();
 
     const arena = entry.arena.allocator();
     const source = response._headers._list._entries.items;
-    const headers = try arena.alloc([2][]const u8, source.len);
-    for (source, headers) |*header, *kv| {
-        kv.* = .{ try arena.dupe(u8, header.name.str()), try arena.dupe(u8, header.value.str()) };
+    const headers = try arena.alloc(Store.Header, source.len);
+    for (source, headers) |*header, *copy| {
+        copy.* = .{ .name = try arena.dupe(u8, header.name.str()), .value = try arena.dupe(u8, header.value.str()) };
     }
 
     entry.response_url = try arena.dupeSentinel(u8, response._url, 0);
@@ -380,6 +413,7 @@ fn toEntry(allocator: Allocator, url: []const u8, request_headers: []const [2][]
     entry.response_type = response._type;
     entry.is_redirected = response._is_redirected;
     entry.headers = headers;
+    entry.vary = try varyOf(arena, response);
     entry.request_headers = try dupeHeaders(arena, request_headers);
     entry.body = try arena.dupe(u8, body);
     return entry;
@@ -398,10 +432,11 @@ fn toResponse(entry: *const Store.Entry, exec: *const Execution) !*Response {
         ._body = .{ .bytes = try arena.dupe(u8, entry.body) },
         ._type = entry.response_type,
         ._is_redirected = entry.is_redirected,
+        ._vary = if (entry.response_type == .cors) try arena.dupe(u8, entry.vary) else null,
         // pretty sure, by the spec, this should be .immutable, but both Firefox
         // and Chrome allow mutation to the header, and I found no WPT tests that
         // checks either way.
-        ._headers = try .initGuarded(.{ .strings = entry.headers }, .response, exec),
+        ._headers = try .initGuarded(.{ .strings = try toPairs(exec.call_arena, entry.headers) }, .response, exec),
     };
     arena.report();
     return response;

@@ -54,6 +54,7 @@ const DOMImplementation = @import("DOMImplementation.zig");
 const Selection = @import("Selection.zig");
 const ModelContext = @import("ModelContext.zig");
 const Sanitizer = @import("Sanitizer.zig");
+const global_event_handlers = @import("global_event_handlers.zig");
 const XPathResult = @import("XPathResult.zig");
 const XPathExpression = @import("XPathExpression.zig");
 
@@ -126,13 +127,16 @@ _open_popovers: std.ArrayList(*Element) = .empty,
 // Ordered stack of dialogs opened with showModal(), topmost last. Stands in
 // for the top layer and the close watchers those dialogs establish.
 _modal_dialogs: std.ArrayList(*Element.Html.Dialog) = .empty,
-// Close watchers for open auto/hint popovers and modal dialogs, oldest first.
+// Close watchers for open auto/hint popovers and dialogs, oldest first.
 // Escape closes the last one, so a popover shown over a dialog wins and the
 // other way around.
 _close_watchers: std.ArrayList(*Element) = .empty,
 // Popover light dismiss remembers the popover under the pointerdown so the
 // matching pointerup can close what was pressed outside of.
 _popover_pointerdown_target: ?*Element = null,
+// The same for dialog light dismiss: the open dialog under the pointerdown,
+// null when outside all of them
+_dialog_pointerdown_target: ?*Element.Html.Dialog = null,
 
 // https://html.spec.whatwg.org/multipage/dynamic-markup-insertion.html#throw-on-dynamic-markup-insertion-counter
 // Incremented during custom element reactions when parsing. When > 0,
@@ -461,22 +465,20 @@ fn createElementNode(self: *Document, ns: Element.Namespace, name: []const u8) !
 
 fn createAttribute(self: *const Document, name: String.Global, frame: *Frame) !?*Element.Attribute {
     try Element.Attribute.validateAttributeName(name.str);
+    const lowercase = self._type == .html and Element.Attribute.needsLowerCasing(name.str.str());
     return frame._factory.node(self, Element.Attribute{
-        ._name = name.str,
+        ._name = if (lowercase) try Element.Attribute.normalizeNameForLookupAlloc(frame.page_arena, name.str) else name.str,
         ._value = String.empty,
         ._element = null,
     });
 }
 
-pub fn createAttributeNS(self: *const Document, namespace: []const u8, name: String.Global, frame: *Frame) !?*Element.Attribute {
-    if (std.mem.eql(u8, namespace, "http://www.w3.org/1999/xhtml") == false) {
-        log.debug(.not_implemented, "document.createAttributeNS", .{ .namespace = namespace });
-    }
-
-    try Element.Attribute.validateAttributeName(name.str);
+pub fn createAttributeNS(self: *const Document, namespace: ?[]const u8, name: String.Global, frame: *Frame) !?*Element.Attribute {
+    const extracted = try validateAndExtract(namespace, name.str.str(), .attribute);
     return frame._factory.node(self, Element.Attribute{
         ._name = name.str,
         ._value = String.empty,
+        ._namespace = try .intern(extracted.namespace, frame),
         ._element = null,
     });
 }
@@ -584,7 +586,7 @@ pub fn scrollSize(self: *Document) Extent {
     const frame = self._frame orelse return .{ .width = 0, .height = 0 };
     const size = self.extent();
     const positioned = self.positionedScrollExtent(frame);
-    const viewport = frame.page.getViewport();
+    const viewport = frame.getViewport();
     return .{
         .width = @max(size.width, positioned.width, @as(f64, @floatFromInt(viewport.width))),
         .height = @max(size.height, positioned.height, @as(f64, @floatFromInt(viewport.height))),
@@ -625,8 +627,14 @@ fn positionedScrollExtent(self: *Document, frame: *Frame) Extent {
             if (!clips.x and !clips.y) continue;
             const clip = layout.boxOrigin(box, frame, frame);
             // A clip on one axis must not hide overflow on the other.
-            if (clips.x) right = std.math.clamp(right, clip.x, clip.x + layout.boxWidth(box, frame));
-            if (clips.y) bottom = std.math.clamp(bottom, clip.y, clip.y + layout.boxHeight(box, frame));
+            if (clips.x) {
+                const start, const end = layout.paddingSpan(box, .width, clip.x, frame);
+                right = std.math.clamp(right, start, end);
+            }
+            if (clips.y) {
+                const start, const end = layout.paddingSpan(box, .height, clip.y, frame);
+                bottom = std.math.clamp(bottom, start, end);
+            }
         }
         if (right <= 0 or bottom <= 0) continue;
         size.width = @max(size.width, @ceil(right));
@@ -1086,7 +1094,7 @@ fn elementFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) !?*Element {
 /// DocumentOrShadowRoot.elementFromPoint for `scope`, this document or one of
 /// its shadow roots.
 pub fn elementFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: *Frame) !?*Element {
-    const point = viewportPoint(x, y, frame) orelse return null;
+    const point = self.viewportPoint(x, y, frame) orelse return null;
     const hit = (try self.hitTest(point.x, point.y, frame)) orelse return null;
     return retarget(hit, scope);
 }
@@ -1094,8 +1102,8 @@ pub fn elementFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: 
 const ViewportPoint = struct { x: f64, y: f64 };
 
 // elementFromPoint/elementsFromPoint find nothing outside the viewport
-fn viewportPoint(x: f64, y: f64, frame: *Frame) ?ViewportPoint {
-    const viewport = frame.page.getViewport();
+fn viewportPoint(self: *const Document, x: f64, y: f64, frame: *Frame) ?ViewportPoint {
+    const viewport = (self._frame orelse frame).getViewport();
     const rx = @round(x);
     const ry = @round(y);
     const inside = rx >= 0 and ry >= 0 and
@@ -1387,7 +1395,7 @@ const HitLevel = struct {
         return clipped;
     }
 
-    // The point is outside the box at `index`, where its scroll containers
+    // The point is outside the padding box of the box at `index`, where its scroll containers
     // show it, on an axis it clips. A box
     // holding the point clips nothing away from it, and most do: their
     // overflow isn't read.
@@ -1398,10 +1406,12 @@ const HitLevel = struct {
         // also counts its own scroll, which moves only its children
         const moved = if (level.facts.contents) level.shift else level.shift.minus(layout.ownScroll(element, owner));
         const top = level.top - moved.y;
-        const y_out = point.y < top or point.y > top + layout.boxHeight(element, owner);
+        const from_y, const to_y = layout.paddingSpan(element, .height, top, owner);
+        const y_out = point.y < from_y or point.y > to_y;
         const x_out = if (point.ignore_x) false else blk: {
             const left = leftOfLevel(levels, index, owner, frame) - moved.x;
-            break :blk point.x < left or point.x > left + element.boxAxis(frame, .width);
+            const from_x, const to_x = layout.paddingSpan(element, .width, left, owner);
+            break :blk point.x < from_x or point.x > to_x;
         };
         if (y_out == false and x_out == false) {
             return false;
@@ -1480,33 +1490,19 @@ const HitLevel = struct {
             x += layout.marginOn(element, .left, owner);
         }
 
-        const level = &levels[index];
+        const placing = flowLevel(levels, index);
+        const level = &levels[placing];
         const parent = level.element orelse return x;
         x += level.content_left orelse blk: {
             const start = layout.contentStart(parent, .width, owner);
             level.content_left = start;
             break :blk start;
         };
-        const parent_x = leftOfLevel(levels, index, owner, frame);
+        const parent_x = leftOfLevel(levels, placing, owner, frame);
         const doc_x = blk: {
-            if (facts.contents == false and facts.position != .absolute and facts.position != .fixed) {
-                if (level.facts.grid) {
-                    // StyleManager.gridOf: in one of its parent's columns
-                    break :blk x + layout.gridItemLeft(element, parent, owner) + parent_x;
-                }
-                if (level.facts.contents) {
-                    if (owner._style_manager.gridOf(element)) |grid| {
-                        var gi = index;
-                        while (levels[gi].element != grid) : (gi = levels[gi].up) {
-                            if (gi == 0) {
-                                break :blk x + layout.gridItemLeft(element, grid, owner) + grid.horizontalPosition(frame) + layout.contentStart(grid, .width, owner);
-                            }
-                        }
-                        break :blk x + layout.gridItemLeft(element, grid, owner) + leftOfLevel(levels, gi, owner, frame);
-                    }
-                }
-            } else if (level.facts.grid and facts.contents) {
-                break :blk x + parent_x;
+            if (level.facts.grid and facts.contents == false and facts.position != .absolute and facts.position != .fixed) {
+                // StyleManager.Alongside.grid
+                break :blk x + layout.gridItemLeft(element, parent, owner) + parent_x;
             }
             // Element.LineCursor.Mode.of, from what the walk already read
             const line_mode: ?Element.LineCursor.Mode = switch (facts.position) {
@@ -1551,6 +1547,16 @@ const HitLevel = struct {
         return doc_x;
     }
 
+    // The level whose children a child of the element at `index` sits among
+    // (see StyleManager.Place)
+    fn flowLevel(levels: []const HitLevel, index: u32) u32 {
+        var i = index;
+        while (levels[i].facts.contents) {
+            i = levels[i].up;
+        }
+        return i;
+    }
+
     fn leftOfLevel(levels: []HitLevel, index: u32, owner: *Frame, frame: *Frame) f64 {
         const level = &levels[index];
         if (level.left) |left| {
@@ -1570,7 +1576,7 @@ fn elementsFromPoint(self: *Document, x: f64, y: f64, frame: *Frame) ![]const *E
 /// hit and its flat-tree ancestors that can be hit, each retargeted against
 /// `scope` with repeats dropped, then the root element.
 pub fn elementsFromPointIn(self: *Document, scope: *Node, x: f64, y: f64, frame: *Frame) ![]const *Element {
-    const point = viewportPoint(x, y, frame) orelse return &.{};
+    const point = self.viewportPoint(x, y, frame) orelse return &.{};
     const hit = (try self.hitTest(point.x, point.y, frame)) orelse return &.{};
     const style_manager = &(self.asNode().ownerFrame(frame) orelse return &.{})._style_manager;
     var result: std.ArrayList(*Element) = .empty;
@@ -1668,7 +1674,7 @@ pub fn getTitle(self: *Document, frame: *Frame) ![]const u8 {
     const title_element = walker.next() orelse return "";
 
     var buf = std.Io.Writer.Allocating.init(frame.local_arena);
-    try title_element.asNode().getTextContent(&buf.writer);
+    try title_element.asNode().getChildTextContent(&buf.writer);
     const text = buf.written();
 
     if (text.len == 0) {
@@ -2000,6 +2006,7 @@ pub fn open(self: *Document, call_frame: *Frame) !*Document {
     self._modal_dialogs = .empty;
     self._close_watchers = .empty;
     self._popover_pointerdown_target = null;
+    self._dialog_pointerdown_target = null;
     self._style_sheets = null;
     self._implementation = null;
     self._ready_state = .loading;
@@ -2444,104 +2451,12 @@ pub const JsApi = struct {
         return Sanitizer.parseHTML(html, options, false, frame);
     }
 
-    // GlobalEventHandlers and DocumentAndElementEventHandlers: the same on*
-    // set as HTMLElement.
-    pub const onabort = EventTarget.handlerAccessor(Document, "abort");
-    pub const onanimationcancel = EventTarget.handlerAccessor(Document, "animationcancel");
-    pub const onanimationend = EventTarget.handlerAccessor(Document, "animationend");
-    pub const onanimationiteration = EventTarget.handlerAccessor(Document, "animationiteration");
-    pub const onanimationstart = EventTarget.handlerAccessor(Document, "animationstart");
-    pub const onauxclick = EventTarget.handlerAccessor(Document, "auxclick");
-    pub const onbeforeinput = EventTarget.handlerAccessor(Document, "beforeinput");
-    pub const onbeforematch = EventTarget.handlerAccessor(Document, "beforematch");
-    pub const onbeforetoggle = EventTarget.handlerAccessor(Document, "beforetoggle");
-    pub const onblur = EventTarget.handlerAccessor(Document, "blur");
-    pub const oncancel = EventTarget.handlerAccessor(Document, "cancel");
-    pub const oncanplay = EventTarget.handlerAccessor(Document, "canplay");
-    pub const oncanplaythrough = EventTarget.handlerAccessor(Document, "canplaythrough");
-    pub const onchange = EventTarget.handlerAccessor(Document, "change");
-    pub const onclick = EventTarget.handlerAccessor(Document, "click");
-    pub const onclose = EventTarget.handlerAccessor(Document, "close");
-    pub const oncommand = EventTarget.handlerAccessor(Document, "command");
-    pub const oncontentvisibilityautostatechange = EventTarget.handlerAccessor(Document, "contentvisibilityautostatechange");
-    pub const oncontextlost = EventTarget.handlerAccessor(Document, "contextlost");
-    pub const oncontextmenu = EventTarget.handlerAccessor(Document, "contextmenu");
-    pub const oncontextrestored = EventTarget.handlerAccessor(Document, "contextrestored");
+    pub const GlobalEventHandlers = global_event_handlers.mixin;
     pub const oncopy = EventTarget.handlerAccessor(Document, "copy");
-    pub const oncuechange = EventTarget.handlerAccessor(Document, "cuechange");
     pub const oncut = EventTarget.handlerAccessor(Document, "cut");
-    pub const ondblclick = EventTarget.handlerAccessor(Document, "dblclick");
-    pub const ondrag = EventTarget.handlerAccessor(Document, "drag");
-    pub const ondragend = EventTarget.handlerAccessor(Document, "dragend");
-    pub const ondragenter = EventTarget.handlerAccessor(Document, "dragenter");
-    pub const ondragleave = EventTarget.handlerAccessor(Document, "dragleave");
-    pub const ondragover = EventTarget.handlerAccessor(Document, "dragover");
-    pub const ondragstart = EventTarget.handlerAccessor(Document, "dragstart");
-    pub const ondrop = EventTarget.handlerAccessor(Document, "drop");
-    pub const ondurationchange = EventTarget.handlerAccessor(Document, "durationchange");
-    pub const onemptied = EventTarget.handlerAccessor(Document, "emptied");
-    pub const onended = EventTarget.handlerAccessor(Document, "ended");
-    pub const onerror = EventTarget.handlerAccessor(Document, "error");
-    pub const onfocus = EventTarget.handlerAccessor(Document, "focus");
-    pub const onformdata = EventTarget.handlerAccessor(Document, "formdata");
     pub const onfullscreenchange = EventTarget.handlerAccessor(Document, "fullscreenchange");
     pub const onfullscreenerror = EventTarget.handlerAccessor(Document, "fullscreenerror");
-    pub const ongotpointercapture = EventTarget.handlerAccessor(Document, "gotpointercapture");
-    pub const oninput = EventTarget.handlerAccessor(Document, "input");
-    pub const oninvalid = EventTarget.handlerAccessor(Document, "invalid");
-    pub const onkeydown = EventTarget.handlerAccessor(Document, "keydown");
-    pub const onkeypress = EventTarget.handlerAccessor(Document, "keypress");
-    pub const onkeyup = EventTarget.handlerAccessor(Document, "keyup");
-    pub const onload = EventTarget.handlerAccessor(Document, "load");
-    pub const onloadeddata = EventTarget.handlerAccessor(Document, "loadeddata");
-    pub const onloadedmetadata = EventTarget.handlerAccessor(Document, "loadedmetadata");
-    pub const onloadstart = EventTarget.handlerAccessor(Document, "loadstart");
-    pub const onlostpointercapture = EventTarget.handlerAccessor(Document, "lostpointercapture");
-    pub const onmousedown = EventTarget.handlerAccessor(Document, "mousedown");
-    pub const onmouseenter = EventTarget.handlerAccessor(Document, "mouseenter");
-    pub const onmouseleave = EventTarget.handlerAccessor(Document, "mouseleave");
-    pub const onmousemove = EventTarget.handlerAccessor(Document, "mousemove");
-    pub const onmouseout = EventTarget.handlerAccessor(Document, "mouseout");
-    pub const onmouseover = EventTarget.handlerAccessor(Document, "mouseover");
-    pub const onmouseup = EventTarget.handlerAccessor(Document, "mouseup");
     pub const onpaste = EventTarget.handlerAccessor(Document, "paste");
-    pub const onpause = EventTarget.handlerAccessor(Document, "pause");
-    pub const onplay = EventTarget.handlerAccessor(Document, "play");
-    pub const onplaying = EventTarget.handlerAccessor(Document, "playing");
-    pub const onpointercancel = EventTarget.handlerAccessor(Document, "pointercancel");
-    pub const onpointerdown = EventTarget.handlerAccessor(Document, "pointerdown");
-    pub const onpointerenter = EventTarget.handlerAccessor(Document, "pointerenter");
-    pub const onpointerleave = EventTarget.handlerAccessor(Document, "pointerleave");
-    pub const onpointermove = EventTarget.handlerAccessor(Document, "pointermove");
-    pub const onpointerout = EventTarget.handlerAccessor(Document, "pointerout");
-    pub const onpointerover = EventTarget.handlerAccessor(Document, "pointerover");
-    pub const onpointerrawupdate = EventTarget.handlerAccessor(Document, "pointerrawupdate");
-    pub const onpointerup = EventTarget.handlerAccessor(Document, "pointerup");
-    pub const onprogress = EventTarget.handlerAccessor(Document, "progress");
-    pub const onratechange = EventTarget.handlerAccessor(Document, "ratechange");
-    pub const onreset = EventTarget.handlerAccessor(Document, "reset");
-    pub const onresize = EventTarget.handlerAccessor(Document, "resize");
-    pub const onscroll = EventTarget.handlerAccessor(Document, "scroll");
-    pub const onscrollend = EventTarget.handlerAccessor(Document, "scrollend");
-    pub const onsecuritypolicyviolation = EventTarget.handlerAccessor(Document, "securitypolicyviolation");
-    pub const onseeked = EventTarget.handlerAccessor(Document, "seeked");
-    pub const onseeking = EventTarget.handlerAccessor(Document, "seeking");
-    pub const onselect = EventTarget.handlerAccessor(Document, "select");
-    pub const onselectionchange = EventTarget.handlerAccessor(Document, "selectionchange");
-    pub const onselectstart = EventTarget.handlerAccessor(Document, "selectstart");
-    pub const onslotchange = EventTarget.handlerAccessor(Document, "slotchange");
-    pub const onstalled = EventTarget.handlerAccessor(Document, "stalled");
-    pub const onsubmit = EventTarget.handlerAccessor(Document, "submit");
-    pub const onsuspend = EventTarget.handlerAccessor(Document, "suspend");
-    pub const ontimeupdate = EventTarget.handlerAccessor(Document, "timeupdate");
-    pub const ontoggle = EventTarget.handlerAccessor(Document, "toggle");
-    pub const ontransitioncancel = EventTarget.handlerAccessor(Document, "transitioncancel");
-    pub const ontransitionend = EventTarget.handlerAccessor(Document, "transitionend");
-    pub const ontransitionrun = EventTarget.handlerAccessor(Document, "transitionrun");
-    pub const ontransitionstart = EventTarget.handlerAccessor(Document, "transitionstart");
-    pub const onvolumechange = EventTarget.handlerAccessor(Document, "volumechange");
-    pub const onwaiting = EventTarget.handlerAccessor(Document, "waiting");
-    pub const onwheel = EventTarget.handlerAccessor(Document, "wheel");
     pub const onreadystatechange = EventTarget.handlerAccessor(Document, "readystatechange");
     pub const onvisibilitychange = EventTarget.handlerAccessor(Document, "visibilitychange");
     pub const URL = bridge.accessor(Document.getURL, null, .{});

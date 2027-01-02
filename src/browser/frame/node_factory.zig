@@ -1319,14 +1319,14 @@ fn populateElementAttributes(frame: *Frame, element: *Element, list: anytype) !v
     if (@TypeOf(list) == *Element.Attribute.List or @TypeOf(list) == *const Element.Attribute.List) {
         // from cloneNode
         try element._attributes.cloneFrom(list, frame);
-        element.noteStyleAttribute();
+        element.noteStyleAttribute(frame);
         return noteEventHandlerAttributes(element, frame);
     }
 
     if (@TypeOf(list) == Parser.RebuiltAttributes) {
         // from the parser, rebuilding an element in another document
         try element._attributes.cloneFrom(list.list, frame);
-        element.noteStyleAttribute();
+        element.noteStyleAttribute(frame);
         return noteEventHandlerAttributes(element, frame);
     }
 
@@ -1342,24 +1342,23 @@ fn populateElementAttributes(frame: *Frame, element: *Element, list: anytype) !v
     try attributes.ensureTotalCapacity(count, frame);
     while (list.next()) |attr| {
         const name = try parserAttributeName(frame, attr.name);
-        _ = try attributes.putNew(name, attr.value.slice(), frame);
+        const namespace: Element.Attribute.Namespace = try .intern(attr.name.ns.slice(), frame);
+        _ = try attributes.putNew(namespace, name, attr.value.slice(), frame);
     }
-    element.noteStyleAttribute();
+    element.noteStyleAttribute(frame);
     try noteEventHandlerAttributes(element, frame);
 }
 
 // Register the on* attribute handlers with the event manager
 fn noteEventHandlerAttributes(element: *Element, frame: *Frame) !void {
-    const html = element.is(Element.Html) orelse return;
     for (element._attributes.entries()) |*entry| {
-        // entry must be by-ref
-        try html.eventHandlerAttributeChanged(entry.name(), entry.value(), frame);
+        try element.eventHandlerAttributeChanged(entry.name(), frame);
     }
 }
 
-// Attributes are keyed by qualified name (no namespace model), so a prefixed
-// attribute (`xlink:href` in foreign content, `xml:id` in XML) must keep its
-// prefix — that is what `getAttribute("xlink:href")` and `Attr.name` see in
+// Attributes are stored by qualified name, so a prefixed attribute
+// (`xlink:href` in foreign content, `xml:id` in XML) must keep its prefix —
+// that is what `getAttribute("xlink:href")` and `Attr.name` see in
 // browsers. The joined name only has to outlive putNew, which canonicalizes
 // it into the frame arena.
 fn parserAttributeName(frame: *Frame, qname: Parser.QualName) ![]const u8 {

@@ -354,6 +354,27 @@ pub fn onMessage(self: *BiDi, msg: *const Inbox.Message.Bidi) anyerror!void {
     return self.dispatch(msg.raw, msg.input);
 }
 
+// See Driver.runsDuringSync. The network commands that release a blocked request.
+pub fn runsDuringSync(b: *const Inbox.Message.Bidi) bool {
+    const input = b.input orelse return false;
+    const method = input.method orelse return false;
+    return std.mem.eql(u8, method, "network.continueRequest") or
+        std.mem.eql(u8, method, "network.failRequest") or
+        std.mem.eql(u8, method, "network.provideResponse") or
+        std.mem.eql(u8, method, "network.continueResponse") or
+        std.mem.eql(u8, method, "network.continueWithAuth");
+}
+
+// See Driver.interruptsSync. The commands that close the page.
+pub fn interruptsSync(b: *const Inbox.Message.Bidi) bool {
+    const input = b.input orelse return false;
+    const method = input.method orelse return false;
+    return std.mem.eql(u8, method, "browsingContext.close") or
+        std.mem.eql(u8, method, "session.end") or
+        std.mem.eql(u8, method, "browser.close") or
+        std.mem.eql(u8, method, "browser.removeUserContext");
+}
+
 // Parse + dispatch a raw frame. Used by tests, which don't go through the
 // Network thread.
 pub fn processMessage(self: *BiDi, data: []const u8) anyerror!void {
@@ -407,8 +428,10 @@ fn dispatch(self: *BiDi, json: []const u8, input_: ?InputMessage) anyerror!void 
         // An implementation may define extension modules. These must have a
         // module name that contains a single colon ":" character.
         // https://www.w3.org/TR/webdriver-bidi/#protocol-modules
+        @"lp:browser",
         @"lp:browsingContext",
         @"lp:network",
+        @"lp:session",
     }, method[0..i]) orelse return unknownCommand(&cmd, method);
 
     // Only the session module is reachable without a session (it's what
@@ -427,8 +450,10 @@ fn dispatch(self: *BiDi, json: []const u8, input_: ?InputMessage) anyerror!void 
         .storage => @import("storage.zig").processMessage(&cmd, action),
         .emulation => @import("emulation.zig").processMessage(&cmd, action),
         .network => @import("network.zig").processMessage(&cmd, action),
+        .@"lp:browser" => @import("lp.zig").processBrowserMessage(&cmd, action),
         .@"lp:browsingContext" => @import("lp.zig").processMessage(&cmd, action),
         .@"lp:network" => @import("lp.zig").processNetworkMessage(&cmd, action),
+        .@"lp:session" => @import("lp.zig").processSessionMessage(&cmd, action),
     };
     result catch |err| {
         if (err == error.UnknownCommand and cmd.answered == false) {
@@ -650,4 +675,41 @@ fn respondHTTPStatus(self: *BiDi, status: std.http.Status, value: anytype) !void
 fn sendJSON(self: *BiDi, message: anytype) !void {
     const l = self.link orelse return;
     return l.sendJSON(message, .{});
+}
+
+const testing = @import("testing.zig");
+test "bidi: runsDuringSync" {
+    for ([_]struct { ?[]const u8, bool }{
+        .{ "network.continueRequest", true },
+        .{ "network.failRequest", true },
+        .{ "network.provideResponse", true },
+        .{ "network.continueResponse", true },
+        .{ "network.continueWithAuth", true },
+        .{ "network.addIntercept", false },
+        .{ "script.evaluate", false },
+        .{ null, false },
+    }) |case| {
+        try testing.expectEqual(case[1], runsDuringSync(&.{ .raw = "", .input = .{ .id = 1, .method = case[0] } }));
+    }
+
+    // A frame that isn't valid JSON.
+    try testing.expectEqual(false, runsDuringSync(&.{ .raw = "", .input = null }));
+}
+
+test "bidi: interruptsSync" {
+    for ([_]struct { ?[]const u8, bool }{
+        .{ "browsingContext.close", true },
+        .{ "session.end", true },
+        .{ "browser.close", true },
+        .{ "browser.removeUserContext", true },
+        .{ "browsingContext.navigate", false },
+        .{ "network.continueRequest", false },
+        .{ "session.subscribe", false },
+        .{ null, false },
+    }) |case| {
+        try testing.expectEqual(case[1], interruptsSync(&.{ .raw = "", .input = .{ .id = 1, .method = case[0] } }));
+    }
+
+    // A frame that isn't valid JSON.
+    try testing.expectEqual(false, interruptsSync(&.{ .raw = "", .input = null }));
 }

@@ -31,6 +31,7 @@ const SelectorParser = @import("../webapi/selector/Parser.zig");
 
 const color = @import("../color.zig");
 const grammar = @import("grammar.zig");
+const CssParser = @import("Parser.zig");
 const properties = @import("properties.zig");
 const shorthands = @import("shorthands.zig");
 const DeclarationBlock = @import("DeclarationBlock.zig");
@@ -171,14 +172,17 @@ pub const Declared = struct {
     as: ?properties.Id = null,
 };
 
-// Rules by the id, class or tag their subject must have: an element only
-// checks the ones filed under its own.
+// Rules by the id, class, tag or attribute their subject must have: an
+// element only checks the ones filed under its own.
 const Index = struct {
     rules: std.ArrayList(Rule) = .empty,
     id: std.StringHashMapUnmanaged(RuleIds) = .empty,
     class: std.StringHashMapUnmanaged(RuleIds) = .empty,
     tag: std.AutoHashMapUnmanaged(Element.Tag, RuleIds) = .empty,
     other: RuleIds = .empty,
+    // By attribute name (see attributeKey). Without case, as a foreign
+    // element's names are stored as written.
+    attribute: std.HashMapUnmanaged([]const u8, RuleIds, StyleManager.AttributeNameContext, std.hash_map.default_max_load_percentage) = .empty,
     // The attributes the rules' selectors read, besides class and id
     attribute_names: std.HashMapUnmanaged([]const u8, void, StyleManager.AttributeNameContext, std.hash_map.default_max_load_percentage) = .empty,
 };
@@ -384,6 +388,13 @@ fn sheetWinner(self: *Cascade, el: *Element, pseudo: Element.PseudoElement, id: 
         .trees = style_manager.elementTrees(el),
     };
     lookup.check(index.other.items);
+    if (index.attribute.count() != 0) {
+        for (el.attributeEntries()) |*entry| {
+            if (index.attribute.get(entry.name())) |rules| {
+                lookup.check(rules.items);
+            }
+        }
+    }
     if (el.getId()) |el_id| {
         if (index.id.get(el_id)) |rules| {
             lookup.check(rules.items);
@@ -507,6 +518,11 @@ const Wanted = struct {
                 len += 1;
                 bits |= idBit(shorthand);
             }
+            if (properties.resetByAll(named)) {
+                ids[len] = .all;
+                len += 1;
+                bits |= idBit(.all);
+            }
         }
         if (alias == null) {
             alias_at = len;
@@ -582,9 +598,46 @@ fn sideAlias(el: *Element, id: properties.Id, style_manager: *StyleManager) ?pro
 }
 
 /// The mode `id`'s grammar is checked in.
-pub fn grammarMode(id: properties.Id, frame: *Frame) grammar.Mode {
+pub fn grammarMode(id: properties.Id, frame: *const Frame) grammar.Mode {
     // The document's walk only for the few the quirk changes
     return if (grammar.isQuirky(id) and frame.document.isQuirksMode()) .quirks else .standards;
+}
+
+/// Whether a declaration of `id` is kept, as far as lengths go: an invalid one
+/// is dropped, and an earlier one still holds. True for any other property.
+pub fn acceptsLength(id: properties.Id, value: []const u8, frame: *const Frame) bool {
+    if (grammar.isPlainLength(value) or grammar.isLengthProperty(id) == false) {
+        return true;
+    }
+    // The document's mode is a walk: only for what the quirk could save
+    return grammar.accepts(id, value, .standards) or
+        color.usesSubstitution(value) or
+        (grammar.accepts(id, value, .quirks) and grammarMode(id, frame) == .quirks);
+}
+
+/// Whether CSSStyleDeclaration would keep a declaration, as far as its shorthands
+/// and lengths go
+pub fn keepsDeclaration(id: properties.Id, value: []const u8, frame: *const Frame) bool {
+    if (value.len == 0) {
+        return true;
+    }
+    if (properties.boxShorthand(id)) |shorthand| {
+        return keepsSides(shorthand, value, frame) or color.usesSubstitution(value);
+    }
+    if (shorthands.isShorthand(id)) {
+        return shorthands.accepts(id, value) or color.usesSubstitution(value);
+    }
+    return acceptsLength(id, value, frame);
+}
+
+fn keepsSides(shorthand: properties.BoxShorthand, value: []const u8, frame: *const Frame) bool {
+    const values = CssParser.splitBoxSides(value) orelse return false;
+    for (shorthand.sides, values) |side, side_value| {
+        if (acceptsLength(side, side_value, frame) == false) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // A rule declares a few of hundreds of ids: one bit each, shared mod 64, tells
@@ -761,8 +814,12 @@ fn keep(self: *Cascade, source: *const Source, order: u32) !void {
         const list = switch (key) {
             .id => |id| (try target_index.id.getOrPutValue(arena, id, .empty)).value_ptr,
             .class => |class| (try target_index.class.getOrPutValue(arena, class, .empty)).value_ptr,
-            .tag => |tag| (try target_index.tag.getOrPutValue(arena, tag, .empty)).value_ptr,
-            .other => &target_index.other,
+            .tag, .other => if (attributeKey(matched.rightmost(), key == .tag)) |name|
+                (try target_index.attribute.getOrPutValue(arena, name, .empty)).value_ptr
+            else switch (key) {
+                .tag => |tag| (try target_index.tag.getOrPutValue(arena, tag, .empty)).value_ptr,
+                else => &target_index.other,
+            },
         };
         try list.append(arena, rule_id);
     }
@@ -777,17 +834,41 @@ fn stripPseudoElement(arena: Allocator, selector: Selector.Selector) Allocator.E
     const segments = selector.segments();
     if (segments.len == 0) {
         const parts = selector.first().parts;
-        const stripped = parts[0 .. parts.len - 1];
+        const stripped = parts[0..parts.len -| 1];
         return .init(.{ .parts = if (stripped.len == 0) &universal_parts else stripped }, &.{});
     }
     const new_segments = try arena.dupe(Selector.Segment, segments);
     const last = &new_segments[new_segments.len - 1];
     const parts = last.compound().parts;
-    const stripped = parts[0 .. parts.len - 1];
+    const stripped = parts[0..parts.len -| 1];
     last.* = .init(last.combinator, .{ .parts = if (stripped.len == 0) &universal_parts else stripped });
     return .init(selector.first(), new_segments);
 }
 
+// The lowercased name of an attribute the compound's subject must have. Most
+// elements have a class, so the tag is the better key than one of those.
+fn attributeKey(compound: Selector.Compound, has_tag: bool) ?[]const u8 {
+    var common: ?[]const u8 = null;
+    for (compound.parts) |*part| {
+        switch (part.*) {
+            .attribute => |attr| {
+                const name = attr.name.str();
+                if (common_attributes.has(name) == false) {
+                    return name;
+                }
+                common = name;
+            },
+            else => {},
+        }
+    }
+    return if (has_tag) null else common;
+}
+
+const common_attributes = std.StaticStringMap(void).initComptime(.{
+    .{ "class", {} },
+    .{ "id", {} },
+    .{ "style", {} },
+});
 // Like StyleManager.collectAttributeNames, into our own set.
 fn collectAttributeNames(arena: Allocator, index: *Index, selector: Selector.Selector) Allocator.Error!void {
     try collectCompoundAttributeNames(arena, index, selector.first());
@@ -842,6 +923,10 @@ test "Cascade: getComputedStyle reads the sheets" {
         // a sheet with a url, for the url()s in its rules
         .load_resources = .{ .worker = true, .iframe = true, .stylesheet = true },
     });
+}
+
+test "Cascade: list-style-type from the UA sheet, the type attribute and the list-style shorthand" {
+    try testing.htmlRunner("css/list_style.html", .{});
 }
 
 test "Cascade: a quirks mode document's unitless lengths" {

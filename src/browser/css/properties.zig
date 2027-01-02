@@ -63,6 +63,35 @@ pub const Id = blk: {
 
 pub const known_count = properties.keys().len;
 
+/// The names a style object lists, sorted: marginTop for margin-top.
+pub const attribute_names: []const []const u8 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const keys = properties.keys();
+    var names: [keys.len][]const u8 = undefined;
+    for (keys, &names) |key, *name| {
+        name.* = camelCase(key);
+    }
+    std.mem.sort([]const u8, &names, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    const final = names;
+    break :blk &final;
+};
+
+fn camelCase(comptime name: []const u8) []const u8 {
+    comptime {
+        var result: []const u8 = "";
+        var parts = std.mem.tokenizeScalar(u8, name, '-');
+        while (parts.next()) |part| {
+            const first = if (result.len == 0) part[0] else std.ascii.toUpper(part[0]);
+            result = result ++ .{first} ++ part[1..];
+        }
+        return result;
+    }
+}
+
 /// The id of a known property, null for any other name.
 pub fn idOf(name: []const u8) ?Id {
     const index = properties.getIndex(name) orelse return null;
@@ -136,6 +165,59 @@ pub fn sideGroup(id: Id) ?SideGroup {
         .@"padding-block", .@"padding-block-start", .@"padding-block-end" => .{ .kind = .padding, .logical = true },
         else => null,
     };
+}
+
+/// What a border property sets, a bit per side and kind (width, style,
+/// color); null for any other property but `all`. border-image isn't in it.
+pub fn borderParts(id: Id) ?u12 {
+    const top: u12 = 0b0001_0001_0001;
+    const right = top << 1;
+    const bottom = top << 2;
+    const left = top << 3;
+    const width: u12 = 0b0000_0000_1111;
+    const style = width << 4;
+    const color = width << 8;
+    return switch (id) {
+        .border, .all => width | style | color,
+        .@"border-width" => width,
+        .@"border-style" => style,
+        .@"border-color" => color,
+        .@"border-block" => top | bottom,
+        .@"border-block-width" => (top | bottom) & width,
+        .@"border-block-style" => (top | bottom) & style,
+        .@"border-block-color" => (top | bottom) & color,
+        .@"border-inline" => left | right,
+        .@"border-inline-width" => (left | right) & width,
+        .@"border-inline-style" => (left | right) & style,
+        .@"border-inline-color" => (left | right) & color,
+        .@"border-top", .@"border-block-start" => top,
+        .@"border-top-width", .@"border-block-start-width" => top & width,
+        .@"border-top-style", .@"border-block-start-style" => top & style,
+        .@"border-top-color", .@"border-block-start-color" => top & color,
+        .@"border-right", .@"border-inline-end" => right,
+        .@"border-right-width", .@"border-inline-end-width" => right & width,
+        .@"border-right-style", .@"border-inline-end-style" => right & style,
+        .@"border-right-color", .@"border-inline-end-color" => right & color,
+        .@"border-bottom", .@"border-block-end" => bottom,
+        .@"border-bottom-width", .@"border-block-end-width" => bottom & width,
+        .@"border-bottom-style", .@"border-block-end-style" => bottom & style,
+        .@"border-bottom-color", .@"border-block-end-color" => bottom & color,
+        .@"border-left", .@"border-inline-start" => left,
+        .@"border-left-width", .@"border-inline-start-width" => left & width,
+        .@"border-left-style", .@"border-inline-start-style" => left & style,
+        .@"border-left-color", .@"border-inline-start-color" => left & color,
+        else => null,
+    };
+}
+
+/// Whether `all` resets it here: those the UA gives controls. The others
+/// don't see it.
+pub fn resetByAll(id: Id) bool {
+    if (id == .@"box-sizing" or (id != .all and borderParts(id) != null)) {
+        return true;
+    }
+    const group = sideGroup(id) orelse return false;
+    return group.kind == .padding;
 }
 
 pub const AxisLonghand = struct {

@@ -1835,6 +1835,227 @@ test "cdp.Fetch: Fetch.disable releases the paused requests" {
     try expectPauseReleasedBy(.{ .id = 2, .method = "Fetch.disable", .sessionId = "SID-RP" });
 }
 
+test "cdp.Fetch: Fetch.disable releases a paused synchronous request" {
+    inline for ([_][]const u8{ "Request", "Response" }) |stage| {
+        var ctx = try testing.context();
+        defer ctx.deinit();
+        const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
+        try enablePageFetch(&ctx, stage);
+
+        try ctx.queueMessage(.{ .id = 2, .method = "Fetch.disable", .sessionId = "SID-SW" });
+        try expectSyncFetchCompletes(&ctx, bc, "SID-SW");
+        try ctx.expectSentResult(null, .{ .id = 2 });
+    }
+}
+
+test "cdp.Fetch: Fetch.enable and Fetch.disable keep their order during a synchronous request" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
+    try enablePageFetch(&ctx, "Request");
+
+    try ctx.queueMessage(.{ .id = 2, .method = "Fetch.enable", .sessionId = "SID-SW" });
+    try ctx.queueMessage(.{ .id = 3, .method = "Fetch.disable", .sessionId = "SID-SW" });
+    try expectSyncFetchCompletes(&ctx, bc, "SID-SW");
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try ctx.expectSentResult(null, .{ .id = 3 });
+    try testing.expectEqual(null, (try testing.firstTarget(bc)).fetch_session_id);
+}
+
+// A blocking script, a stylesheet or a sync XHR: the fetch pumps the inbox
+// itself until it completes, so the commands are queued before it starts.
+fn expectSyncFetchCompletes(ctx: anytype, bc: *CDP.BrowserContext, paused_on: []const u8) !void {
+    const client = &bc.cdp.browser.http_client;
+    // else a request that's never released hangs the test
+    client.setWaitDeadline(lp.datetime.milliTimestamp(.boot) + 5000);
+    defer client.setWaitDeadline(null);
+
+    const transfer = try client.newRequest(.{
+        .frame_id = (try bc.session.createPage()).frame_id,
+        .loader_id = 7,
+        .method = .GET,
+        .url = "http://127.0.0.1:9582/xhr",
+        .origin = (try testing.firstTarget(bc)).security_origin,
+        .credentials_mode = .omit,
+        .request_mode = .no_cors,
+        .resource_type = .script,
+        .notification = bc.session.notification,
+        .shutdown_callback = HttpClient.noopShutdown,
+    }, null);
+    var response = try transfer.submitSync(.{});
+    defer response.deinit();
+
+    try testing.expectEqual(200, response.status);
+    try testing.expectEqualSlices(u8, repeat("1234567890", 10), response.body.items());
+    try testing.expectEqual(0, client.intercepted);
+    try ctx.expectSentEvent("Fetch.requestPaused", .{ .requestId = "INT-0000000001" }, .{ .session_id = paused_on });
+}
+
+test "cdp.Fetch: a queued detach releases a paused synchronous request, then detaches" {
+    // by session, by target, and by the session it's sent through
+    inline for (.{
+        .{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-SW" } },
+        .{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .targetId = "FID-000000000Z" } },
+        .{ .id = 2, .method = "Target.detachFromTarget", .sessionId = "SID-SW" },
+    }) |detach| {
+        inline for ([_][]const u8{ "Request", "Response" }) |stage| {
+            var ctx = try testing.context();
+            defer ctx.deinit();
+            const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW", .target_id = "FID-000000000Z".* });
+            try enablePageFetch(&ctx, stage);
+
+            try ctx.queueMessage(detach);
+            try expectSyncFetchCompletes(&ctx, bc, "SID-SW");
+            try testing.expect(bc.attached_sessions.contains("SID-SW"));
+
+            _ = try bc.cdp.browser.http_client.tick(0);
+            try ctx.expectSentResult(null, .{ .id = 2 });
+            try testing.expectEqual(false, bc.attached_sessions.contains("SID-SW"));
+        }
+    }
+}
+
+test "cdp.Fetch: a queued detach of a browser session releases a paused synchronous request" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
+    try enableBrowserFetch(&ctx, "Request");
+
+    try ctx.queueMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "BSID-1" } });
+    try expectSyncFetchCompletes(&ctx, bc, "BSID-1");
+    try testing.expect(bc.cdp.browser_sessions.contains("BSID-1"));
+
+    _ = try bc.cdp.browser.http_client.tick(0);
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try testing.expectEqual(false, bc.cdp.browser_sessions.contains("BSID-1"));
+}
+
+test "cdp.Fetch: a queued detach keeps its order with Fetch.enable during a synchronous request" {
+    {
+        // the session's own Fetch.enable, ahead of its detach
+        var ctx = try testing.context();
+        defer ctx.deinit();
+        const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
+        try enablePageFetch(&ctx, "Request");
+
+        try ctx.queueMessage(.{ .id = 2, .method = "Fetch.enable", .sessionId = "SID-SW" });
+        try ctx.queueMessage(.{ .id = 3, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-SW" } });
+        try expectSyncFetchCompletes(&ctx, bc, "SID-SW");
+    }
+    {
+        // another session's, behind it
+        var ctx = try testing.context();
+        defer ctx.deinit();
+        const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
+        _ = try bc.attachSession(try testing.firstTarget(bc), "SID-NEXT", null, &bc.cdp.link);
+        try enablePageFetch(&ctx, "Request");
+
+        try ctx.queueMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-SW" } });
+        try ctx.queueMessage(.{ .id = 3, .method = "Fetch.enable", .sessionId = "SID-NEXT" });
+        try expectSyncFetchCompletes(&ctx, bc, "SID-SW");
+        try testing.expectEqualSlices(u8, "SID-NEXT", (try testing.firstTarget(bc)).fetch_session_id.?);
+    }
+}
+
+// An async request whose error callback pumps the inbox, like an XHR's onerror
+// doing a sync XHR.
+const InboxPump = struct {
+    client: *HttpClient,
+    errors: usize = 0,
+
+    fn errorCallback(raw: *anyopaque, _: anyerror) void {
+        const self: *InboxPump = @ptrCast(@alignCast(raw));
+        self.errors += 1;
+        _ = self.client._tick(0, .sync_wait) catch {};
+    }
+
+    fn start(self: *InboxPump, bc: *CDP.BrowserContext, url: [:0]const u8) !void {
+        try self.client.request(.{
+            .frame_id = (try bc.session.createPage()).frame_id,
+            .loader_id = 7,
+            .method = .GET,
+            .url = url,
+            .origin = (try testing.firstTarget(bc)).security_origin,
+            .credentials_mode = .omit,
+            .request_mode = .no_cors,
+            .resource_type = .xhr,
+            .notification = bc.session.notification,
+            .ctx = self,
+            .error_callback = errorCallback,
+            .shutdown_callback = HttpClient.noopShutdown,
+        }, null);
+    }
+};
+
+test "cdp.Fetch: a queued detach whose release pumps the inbox runs once" {
+    testing.expectLog(&.{.cdp});
+
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
+    try enablePageFetch(&ctx, "Response");
+    const client = &bc.cdp.browser.http_client;
+
+    var pump: InboxPump = .{ .client = client };
+    try pump.start(bc, "http://127.0.0.1:9582/xhr/redirect");
+    try ResponseStageProbe.tickUntilPaused(bc, 1);
+
+    // releasing the redirect fails the request inline
+    client.test_fail_submit = error.TestSubmitFailure;
+    defer client.test_fail_submit = null;
+    try ctx.queueMessage(.{ .id = 2, .method = "Target.detachFromTarget", .params = .{ .sessionId = "SID-SW" } });
+    // for the nested drain, and releases nothing itself
+    try ctx.queueMessage(.{ .id = 3, .method = "Fetch.getResponseBody", .sessionId = "SID-SW", .params = .{ .requestId = "INT-0000000009" } });
+    _ = try client._tick(0, .sync_wait);
+    try testing.expectEqual(1, pump.errors);
+    try testing.expect(bc.attached_sessions.contains("SID-SW"));
+
+    // the next sync drain leaves it alone, else Fetch would be off again
+    try enablePageFetch(&ctx, "Request");
+    _ = try client._tick(0, .sync_wait);
+    try testing.expect((try testing.firstTarget(bc)).fetch_session_id != null);
+
+    _ = try client.tick(0);
+    try testing.expectEqual(true, ctx.inbox.isEmpty());
+    try testing.expectEqual(0, ctx.inbox.queuedBytes());
+    try testing.expectEqual(false, bc.attached_sessions.contains("SID-SW"));
+    try ctx.expectSentResult(null, .{ .id = 2 });
+    try ctx.expectSentError(-32000, "Can only get response body on requests captured after headers received.", .{ .id = 3 });
+    try testing.expectEqual(1, sentEventCount(&ctx, "Target.detachedFromTarget"));
+}
+
+test "cdp.Fetch: a command whose error callback pumps the inbox is dispatched once" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SW", .session_id = "SID-SW" });
+    try enablePageFetch(&ctx, "Request");
+    const client = &bc.cdp.browser.http_client;
+
+    var pump: InboxPump = .{ .client = client };
+    try pump.start(bc, "http://127.0.0.1:9582/xhr");
+    try ResponseStageProbe.tickUntilPaused(bc, 1);
+
+    // the redirect can't be followed, which fails the request inline
+    try ctx.queueMessage(.{ .id = 2, .method = "Fetch.fulfillRequest", .sessionId = "SID-SW", .params = .{
+        .requestId = "INT-0000000001",
+        .responseCode = 302,
+        .responseHeaders = .{.{ .name = "Location", .value = "http://[" }},
+    } });
+    try ctx.queueMessage(.{ .id = 3, .method = "Fetch.disable", .sessionId = "SID-SW" });
+    _ = try client._tick(0, .sync_wait);
+
+    try testing.expectEqual(1, pump.errors);
+    try testing.expectEqual(true, ctx.inbox.isEmpty());
+    try testing.expectEqual(0, ctx.inbox.queuedBytes());
+    try ctx.expectSentResult(null, .{ .id = 3 });
+    var replies: usize = 0;
+    for (ctx.received.items) |message| {
+        const id_ = message.object.get("id") orelse continue;
+        if (id_.integer == 2) replies += 1;
+    }
+    try testing.expectEqual(1, replies);
+}
+
 fn enableAuthHandling(ctx: anytype) !void {
     try ctx.processMessage(.{
         .id = 1,
@@ -2258,6 +2479,47 @@ test "cdp.Fetch: failRequest on a pause stopLoading is aborting is a no-op" {
 
 test "cdp.Fetch: fulfillRequest on a pause stopLoading is aborting is a no-op" {
     try expectCommandOnStoppedPauseIsNoop(.{ .id = 2, .method = "Fetch.fulfillRequest", .sessionId = "SID-SP", .params = .{ .requestId = "INT-0000000001", .responseCode = 200 } });
+}
+
+// A Fetch command dispatched during a sync wait runs inside the command that's
+// waiting: it must not reset the arena that one is still using.
+test "cdp.Fetch: a command during a sync wait keeps the waiting command's arena" {
+    var ctx = try testing.context();
+    defer ctx.deinit();
+    const bc = try ctx.loadBrowserContext(.{ .id = "BID-SA", .session_id = "SID-SA", .target_id = "TID-SA-0000000".*, .url = "hi.html" });
+
+    const frame = (try testing.firstTarget(bc)).mainFrame() orelse unreachable;
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+    _ = try ls.local.exec(
+        \\ window.sync_status = 0;
+        \\ const input = document.createElement('input');
+        \\ document.body.appendChild(input);
+        \\ input.addEventListener('beforeinput', () => {
+        \\   const x = new XMLHttpRequest();
+        \\   x.open('GET', 'http://127.0.0.1:9582/xhr/json', false);
+        \\   x.send();
+        \\   window.sync_status = x.status;
+        \\ });
+        \\ input.focus();
+    , null);
+
+    // The quotes are escaped in the JSON, so the strings are unescaped into the
+    // arena. If the first command reset it, the second would write over them.
+    const pattern = comptime repeat("\"", 512);
+    try ctx.queueMessage(.{ .id = 1, .method = "Fetch.enable", .sessionId = "SID-SA", .params = .{ .patterns = .{.{ .urlPattern = pattern }} } });
+    try ctx.queueMessage(.{ .id = 2, .method = "Fetch.enable", .sessionId = "SID-SA", .params = .{ .patterns = .{.{ .urlPattern = pattern }} } });
+    try ctx.processMessage(.{ .id = 3, .method = "Input.insertText", .sessionId = "SID-SA", .params = .{ .text = "say \"hello\"" } });
+
+    // both ran during the wait
+    try testing.expect(ctx.inbox.peekAfter(null) == null);
+    try ctx.expectSentResult(null, .{ .id = 1, .session_id = "SID-SA" });
+    try ctx.expectSentResult(null, .{ .id = 2, .session_id = "SID-SA" });
+    try ctx.expectSentResult(null, .{ .id = 3, .session_id = "SID-SA" });
+
+    try testing.expectEqual(200, try (try ls.local.exec("window.sync_status", null)).toI32());
+    try testing.expectEqualSlices(u8, "say \"hello\"", try (try ls.local.exec("input.value", null)).toStringSlice());
 }
 
 // Attaches a browser session (BSID-1) and enables Fetch on it for `stage`.

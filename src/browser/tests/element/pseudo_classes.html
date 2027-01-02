@@ -23,7 +23,7 @@
         ':root', ':empty', ':first-child', ':last-child', ':only-child',
         ':first-of-type', ':last-of-type', ':only-of-type',
         ':nth-child(2)', ':nth-last-child(2)', ':nth-of-type(2)', ':nth-last-of-type(2)',
-        ':defined', ':not(div)', ':is(div, span)', ':where(p, a)', ':has(span)', ':lang(en)'
+        ':defined', ':not(div)', ':is(div, span)', ':where(p, a)', ':has(span)', ':lang(en)', ':dir(rtl)', ':dir(ltr)'
     ];
 
     // Each querySelector should not throw an error
@@ -128,6 +128,67 @@
     document.body.appendChild(outer);
     testing.expectEqual(2, document.querySelectorAll(':lang(en)').length);
     outer.remove();
+}
+</script>
+
+<script id="dir">
+{
+    // Nothing sets dir: everything is left to right.
+    testing.expectEqual(0, document.querySelectorAll(':dir(rtl)').length);
+    testing.expectTrue(document.body.matches(':dir(ltr)'));
+
+    const outer = document.createElement('div');
+    outer.innerHTML = '<p dir="RTL"><span id="d_inherits"></span><span id="d_ltr" dir="ltr"></span><span id="d_bad" dir="sideways"></span><input id="d_tel" type="tel"></p><i id="d_none"></i>';
+    const p = outer.querySelector('p');
+
+    testing.expectTrue(p.matches(':dir(rtl)'));
+    testing.expectFalse(p.matches(':dir(ltr)'));
+    testing.expectTrue(p.matches(':dir( rtl )'));
+    testing.expectTrue(outer.querySelector('#d_inherits').matches(':dir(rtl)'));
+    testing.expectTrue(outer.querySelector('#d_ltr').matches(':dir(ltr)'));
+    testing.expectTrue(outer.querySelector('#d_bad').matches(':dir(rtl)'));
+    testing.expectTrue(outer.querySelector('#d_tel').matches(':dir(ltr)'));
+    testing.expectTrue(outer.querySelector('#d_none').matches(':dir(ltr)'));
+
+    // Any other identifier is valid and matches nothing.
+    testing.expectFalse(p.matches(':dir(auto)'));
+    testing.expectEqual(0, outer.querySelectorAll(':dir(up)').length);
+
+    // An argument is required.
+    let threw = false;
+    try { outer.querySelector(':dir()'); } catch (e) { threw = true; }
+    testing.expectTrue(threw);
+
+    testing.expectEqual(3, outer.querySelectorAll(':dir(rtl)').length);
+    p.setAttribute('dir', 'ltr');
+    testing.expectEqual(0, outer.querySelectorAll(':dir(rtl)').length);
+}
+</script>
+
+<script id="dir_shadow">
+{
+    // A shadow tree takes its host's direction.
+    const host = document.createElement('div');
+    host.innerHTML = '<u></u>';
+    document.body.appendChild(host);
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = '<style>b { display: block; width: 10px } b:dir(rtl) { width: 50px }</style><p><b></b></p><div dir="ltr"><slot></slot></div>';
+    const b = root.querySelector('b');
+    testing.expectTrue(b.matches(':dir(ltr)'));
+    testing.expectEqual(10, b.getBoundingClientRect().width);
+
+    host.dir = 'rtl';
+    testing.expectTrue(b.matches(':dir(rtl)'));
+    testing.expectEqual(1, root.querySelectorAll('b:dir(rtl)').length);
+    testing.expectEqual(50, b.getBoundingClientRect().width);
+
+    // A slotted element takes its parent's, not its slot's.
+    testing.expectTrue(root.querySelector('slot').matches(':dir(ltr)'));
+    testing.expectTrue(host.querySelector('u').matches(':dir(rtl)'));
+
+    host.removeAttribute('dir');
+    testing.expectEqual(10, b.getBoundingClientRect().width);
+    host.remove();
 }
 </script>
 
@@ -354,5 +415,63 @@
     $('#def-unchecked').checked = true;
     $('#def-checked').checked = false;
     testing.expectEqual('def-submit def-checked def-radio def-b', ids());
+}
+</script>
+
+<script id="placeholderShown">
+{
+    // An empty input or textarea with a placeholder shows it, an empty one too
+    const wrap = document.createElement('div');
+    wrap.innerHTML = '<input id="ps-a" placeholder="p"><input id="ps-b" placeholder="p" value="v"><input id="ps-c" placeholder="">' +
+        '<input id="ps-d" type="checkbox" placeholder="p"><textarea id="ps-e" placeholder="p"></textarea><textarea id="ps-f" placeholder="p">t</textarea><input id="ps-g">';
+    document.body.appendChild(wrap);
+    const shown = () => [...wrap.querySelectorAll(':placeholder-shown')].map((e) => e.id).join(',');
+    testing.expectEqual('ps-a,ps-c,ps-e', shown());
+    // Typed into, or the placeholder removed, it no longer shows
+    document.getElementById('ps-a').value = 'x';
+    document.getElementById('ps-f').value = '';
+    testing.expectEqual('ps-c,ps-e,ps-f', shown());
+    document.getElementById('ps-e').removeAttribute('placeholder');
+    document.getElementById('ps-g').setAttribute('placeholder', 'q');
+    testing.expectEqual('ps-c,ps-f,ps-g', shown());
+    // And a sheet's rule follows it
+    const s = document.createElement('style');
+    s.textContent = '#ps-g:placeholder-shown { margin-left: 7px }';
+    document.head.appendChild(s);
+    const g = document.getElementById('ps-g');
+    testing.expectEqual('7px', getComputedStyle(g).marginLeft);
+    g.value = 'y';
+    testing.expectEqual('0px', getComputedStyle(g).marginLeft);
+    s.remove();
+    wrap.remove();
+}
+</script>
+
+<script id="textareaValueState">
+{
+    // A sheet's rules follow a textarea's value: set, reset, or from its text
+    const s = document.createElement('style');
+    s.textContent = '#tv-a:placeholder-shown { margin-left: 7px } #tv-a:placeholder-shown + b { margin-left: 9px } #tv-a:invalid { margin-right: 5px }';
+    document.head.appendChild(s);
+    const form = document.createElement('form');
+    form.innerHTML = '<textarea id="tv-a" placeholder="p" required></textarea><b></b>';
+    document.body.appendChild(form);
+    const t = form.firstChild;
+    const margins = () => [getComputedStyle(t).marginLeft, getComputedStyle(t).marginRight, getComputedStyle(t.nextSibling).marginLeft].join(' ');
+    testing.expectEqual('7px 5px 9px', margins());
+    t.value = 'x';
+    testing.expectEqual('0px 0px 0px', margins());
+    t.value = '';
+    testing.expectEqual('7px 5px 9px', margins());
+    t.value = 'x';
+    testing.expectEqual('0px 0px 0px', margins());
+    form.reset();
+    testing.expectEqual('7px 5px 9px', margins());
+    t.textContent = 'x';
+    testing.expectEqual('0px 0px 0px', margins());
+    t.textContent = '';
+    testing.expectEqual('7px 5px 9px', margins());
+    s.remove();
+    form.remove();
 }
 </script>

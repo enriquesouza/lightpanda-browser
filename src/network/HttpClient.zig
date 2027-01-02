@@ -741,11 +741,8 @@ fn sampleIdle(self: *Client, now: u64) void {
 //                waitForImport). The JS callstack above us holds
 //                refs to page / session / V8 state; dispatching a
 //                command that frees that state would UAF on unwind.
-//                Cherry-pick only Fetch interception responses
-// .terminal    - pops only close/disconnect: the connection is going away and
-//                nothing else may be dispatched, but the peer still gets its
-//                close reason.
-const DrainMode = enum { all, sync_wait, terminal };
+//                Only what Driver.runsDuringSync allows is dispatched
+const DrainMode = enum { all, sync_wait };
 
 // One-shot convenience: create and submit in a single call.
 pub fn request(self: *Client, req: Request, owner: ?*Owner) anyerror!void {
@@ -897,7 +894,7 @@ fn hasPendingTeardown(self: *Client) bool {
         const driver = self.currentDriver() orelse return false;
         break :blk driver.inbox;
     };
-    return inbox.contains(isSyncWaitInterrupt);
+    return inbox.contains(Driver.interruptsSync);
 }
 
 // Returns false iff the tick was a no-op. When false is returned, immediately
@@ -1311,7 +1308,7 @@ fn pipeline(self: *Client, transfer: *Transfer, from: SubmitFrom) !void {
 fn setOriginHeader(transfer: *Transfer) !void {
     const req = &transfer.req;
 
-    const cross_origin = transfer._cors_origin_tainted or blk: {
+    const cross_origin = transfer._origin_tainted or blk: {
         const origin = req.origin orelse break :blk true;
         break :blk URL.isSameOrigin(req.url, origin) == false;
     };
@@ -1336,7 +1333,9 @@ fn setOriginHeader(transfer: *Transfer) !void {
         return;
     }
 
-    try transfer.setHeader("Origin", transfer.effectiveOrigin(), .{});
+    const hidden = req.request_mode != .cors and transfer.policyHidesOrigin();
+    const origin = if (hidden) "null" else transfer.effectiveOrigin();
+    try transfer.setHeader("Origin", origin, .{});
 }
 
 pub fn setFetchMetadataHeaders(transfer: *Transfer, dest: []const u8) !void {
@@ -1786,10 +1785,6 @@ fn makeRequest(self: *Client, conn: *http.Connection, transfer: *Transfer) anyer
     _ = try self.handles.perform();
 }
 
-pub fn drainTerminal(self: *Client) !void {
-    return self.drainInbox(.terminal);
-}
-
 pub const DialogPollResult = enum { dispatched, interrupted, timeout };
 
 // Waits up to `timeout_ms` for a single dialog-safe inbox message
@@ -1799,7 +1794,7 @@ pub const DialogPollResult = enum { dispatched, interrupted, timeout };
 pub fn pollDialog(self: *Client, timeout_ms: u32) !DialogPollResult {
     const Wrap = struct {
         fn call(_: ?*const anyopaque, msg: *Inbox.Message) bool {
-            return isSyncWaitInterrupt(msg);
+            return Driver.interruptsSync(msg);
         }
     };
     return self.pollDialogFor(timeout_ms, null, Wrap.call);
@@ -1836,99 +1831,13 @@ pub fn pollDialogFor(
 
     switch (wait_result) {
         .message => |msg| {
-            try self.dispatchInboxMessage(driver, msg);
+            defer msg.deinit();
+            try driver.dispatch(msg);
             return .dispatched;
         },
         .interrupted => return .interrupted,
         .timeout => return .timeout,
     }
-}
-
-// Drain any client messages the Network thread pushed into our inbox
-// and dispatch them via the driver callbacks. Returns
-// error.ClientDisconnected if the inbox surfaced a disconnect message,
-// so the worker loop can tear down the connection. Called from tick
-// only — NOT from perform, because perform recurses through
-// processOneMessage's redirect path.
-fn drainInbox(self: *Client, mode: DrainMode) !void {
-    const driver = self.currentDriver() orelse return;
-    const inbox = driver.inbox;
-    while (true) {
-        const msg = switch (mode) {
-            .all => inbox.pop(),
-            .sync_wait => inbox.popIf(allowDuringSyncWait),
-            .terminal => inbox.popIf(isTerminal),
-        } orelse return;
-
-        try self.dispatchInboxMessage(driver, msg);
-    }
-}
-
-fn dispatchInboxMessage(self: *Client, driver: *const Driver, msg: *Inbox.Message) !void {
-    defer msg.deinit();
-
-    const done = switch (msg.payload) {
-        .cdp, .bidi => blk: {
-            driver.onMessage(msg) catch |err| {
-                // A single malformed/failed dispatch shouldn't poison
-                // the rest of the batch — log and continue.
-                log.err(.app, "client dispatch", .{ .err = err });
-            };
-            break :blk false;
-        },
-        .ping => |ping| blk: {
-            driver.onPing(ping);
-            break :blk false;
-        },
-        .link => |link| blk: {
-            driver.onLink(link);
-            break :blk false;
-        },
-        .bidi_http => |command| blk: {
-            driver.onHttp(command);
-            break :blk false;
-        },
-        .guest_gone => |gone| blk: {
-            driver.onGuestGone(gone);
-            break :blk false;
-        },
-        .quit => blk: {
-            driver.onQuit();
-            break :blk true; // quit always shutsdown
-        },
-        .close => driver.onClose(), // close is up to the driver if it shutsdown
-        .disconnect => |err| driver.onDisconnect(err), // same with disconnect
-    };
-    if (done) {
-        (self.session_source orelse self).disconnected = true;
-        return error.ClientDisconnected;
-    }
-}
-
-// Predicate for Inbox.popIf during sync_wait drains. Always allows
-// ping/close/disconnect (control frames must be observed). CDP and BiDi
-// data messages are filtered: only the Fetch interception methods, and
-// BiDi's network.continueRequest / continueResponse / failRequest /
-// provideResponse, are safe to
-// dispatch from inside a JS callback (they mutate transfer state via the
-// interception gate; they don't touch page / session / V8 state). The
-// check is exact on the parsed `method` field — no substring matching
-// against raw JSON.
-//
-// Every method listed here must be safe to dispatch with
-// JS on the stack — meaning it must NO reach any other code
-// path that frees Page/Session/Frame/Worker state the unwinding
-// eval frame above us will dereference.
-fn allowDuringSyncWait(msg: *Inbox.Message) bool {
-    return switch (msg.payload) {
-        .ping, .close, .disconnect, .quit, .link => true,
-        .cdp => |c| isFetchInterceptionMethod(c.input.method),
-        .bidi => |b| isBidiInterceptionMethod(if (b.input) |input| input.method else null),
-        // HTTP WebDriver has no request interception.
-        .bidi_http => false,
-        // detaches the guest's sessions, which JS on the stack may be using
-        .guest_gone => false,
-    };
 }
 
 fn allowDuringDialogWait(msg: *Inbox.Message) bool {
@@ -1949,64 +1858,18 @@ fn isBrowserClose(msg: *Inbox.Message) bool {
     };
 }
 
-fn isTerminal(msg: *Inbox.Message) bool {
-    return switch (msg.payload) {
-        .close, .disconnect, .quit => true,
-        .ping, .cdp, .bidi, .link, .bidi_http, .guest_gone => false,
+// Dispatch the client messages the Network thread pushed into the driver's
+// inbox. Returns error.ClientDisconnected if one of them ends the worker, so
+// the worker loop can tear down the connection. Called from tick only — NOT
+// from perform, because perform recurses through processOneMessage's redirect
+// path.
+fn drainInbox(self: *Client, mode: DrainMode) !void {
+    const driver = self.currentDriver() orelse return;
+    return switch (mode) {
+        .all => driver.drain(),
+        .sync_wait => driver.drainSync(),
     };
 }
-
-fn isFetchInterceptionMethod(method: []const u8) bool {
-    return std.mem.eql(u8, method, "Fetch.continueRequest") or
-        std.mem.eql(u8, method, "Fetch.continueResponse") or
-        std.mem.eql(u8, method, "Fetch.getResponseBody") or
-        std.mem.eql(u8, method, "Fetch.failRequest") or
-        std.mem.eql(u8, method, "Fetch.fulfillRequest") or
-        std.mem.eql(u8, method, "Fetch.continueWithAuth");
-}
-
-// The BiDi network commands that release a blocked request.
-fn isBidiInterceptionMethod(method_: ?[]const u8) bool {
-    const method = method_ orelse return false;
-    return std.mem.eql(u8, method, "network.continueRequest") or
-        std.mem.eql(u8, method, "network.failRequest") or
-        std.mem.eql(u8, method, "network.provideResponse") or
-        std.mem.eql(u8, method, "network.continueResponse") or
-        std.mem.eql(u8, method, "network.continueWithAuth");
-}
-
-// True for inbox messages that mean "this page/connection is going away".
-// syncRequest uses this to bail out of a blocking-script wait promptly
-// rather than holding the worker for the per-request timeout while a
-// teardown command sits undispatched behind the sync_wait allowlist.
-fn isSyncWaitInterrupt(msg: *Inbox.Message) bool {
-    return switch (msg.payload) {
-        .close, .disconnect, .quit => true,
-        .ping, .link, .guest_gone => false,
-        // a guest's is refused (CDP.guest_commands): it mustn't cut a fetch short
-        .cdp => |c| isTeardownMethod(c.input.method) and c.link.guest == false,
-        .bidi => |b| isBidiTeardownMethod(if (b.input) |input| input.method else null),
-        // DELETE /session arrives as .quit.
-        .bidi_http => |command| command == .close_window,
-    };
-}
-
-// The BiDi commands that close the page: a sync wait (which a BiDi
-// intercept can block) must not hold them for the whole request timeout.
-fn isBidiTeardownMethod(method_: ?[]const u8) bool {
-    const method = method_ orelse return false;
-    return std.mem.eql(u8, method, "browsingContext.close") or
-        std.mem.eql(u8, method, "session.end") or
-        std.mem.eql(u8, method, "browser.close") or
-        std.mem.eql(u8, method, "browser.removeUserContext");
-}
-
-fn isTeardownMethod(method: []const u8) bool {
-    return std.mem.eql(u8, method, "Target.closeTarget") or
-        std.mem.eql(u8, method, "Target.disposeBrowserContext") or
-        std.mem.eql(u8, method, "Page.close");
-}
-
 pub fn isRedirectStatus(status: u16) bool {
     return switch (status) {
         301, 302, 303, 307, 308 => true,
@@ -3069,9 +2932,10 @@ pub const Transfer = struct {
     _retired: bool = false,
 
     _cors_cross_origin: bool = false,
-    // Set once a redirect target origin differs from origin of the URL
-    // that redirected to it.
-    _cors_origin_tainted: bool = false,
+    // Set once a URL of another origin than the initiator's redirects to yet
+    // another origin. The Origin header is "null" from then on.
+    // https://fetch.spec.whatwg.org/#concept-request-tainted-origin
+    _origin_tainted: bool = false,
 
     // Sec-Fetch-Site so far. null until the first hop is evaluated.
     _fetch_site: ?FetchSite = null,
@@ -3577,8 +3441,24 @@ pub const Transfer = struct {
     }
 
     pub fn effectiveOrigin(transfer: *const Transfer) []const u8 {
-        if (transfer._cors_origin_tainted) return "null";
-        return transfer.req.origin orelse "null";
+        if (transfer._origin_tainted) return "null";
+        return transfer.req.initiatorOrigin();
+    }
+
+    // Whether the referrer policy hides the Origin of a non-CORS request.
+    // https://fetch.spec.whatwg.org/#append-a-request-origin-header
+    fn policyHidesOrigin(transfer: *const Transfer) bool {
+        const req = &transfer.req;
+        const origin = req.initiatorOrigin();
+        return switch (req.referrer_policy orelse referrer.Policy.default) {
+            .no_referrer => true,
+            .same_origin => !URL.isSameOrigin(req.url, origin),
+            .no_referrer_when_downgrade,
+            .strict_origin,
+            .strict_origin_when_cross_origin,
+            => URL.isSecure(origin) and !URL.isSecure(req.url),
+            .origin, .origin_when_cross_origin, .unsafe_url => false,
+        };
     }
 
     /// How this request reaches its target, which is what a cross-site
@@ -4479,11 +4359,8 @@ pub const Transfer = struct {
 
         transfer.redirectTaint(url);
 
-        if (transfer.req.request_mode == .cors and !transfer._cors_origin_tainted) {
-            const already_cross_origin = if (req.origin) |o| !URL.isSameOrigin(base, o) else true;
-            if (already_cross_origin and !URL.isSameOrigin(url, base)) {
-                transfer._cors_origin_tainted = true;
-            }
+        if (!URL.isSameOrigin(url, base) and !URL.isSameOrigin(base, req.initiatorOrigin())) {
+            transfer._origin_tainted = true;
         }
 
         try transfer.updateURL(url);
@@ -5508,238 +5385,6 @@ const AdBlocker = @import("adblock/AdBlocker.zig");
 // The Network every test client points at: only the fields a test actually
 // exercises are ever set, by initTestClient or by the test itself.
 var test_network: Network = undefined;
-
-test "HttpClient: isFetchInterceptionMethod matches the Fetch interception methods" {
-    try testing.expect(isFetchInterceptionMethod("Fetch.continueRequest"));
-    try testing.expect(isFetchInterceptionMethod("Fetch.continueResponse"));
-    try testing.expect(isFetchInterceptionMethod("Fetch.getResponseBody"));
-    try testing.expect(isFetchInterceptionMethod("Fetch.failRequest"));
-    try testing.expect(isFetchInterceptionMethod("Fetch.fulfillRequest"));
-    try testing.expect(isFetchInterceptionMethod("Fetch.continueWithAuth"));
-}
-
-test "HttpClient: isFetchInterceptionMethod rejects unrelated methods" {
-    try testing.expect(!isFetchInterceptionMethod(""));
-    try testing.expect(!isFetchInterceptionMethod("Fetch.enable"));
-    try testing.expect(!isFetchInterceptionMethod("Fetch.disable"));
-    try testing.expect(!isFetchInterceptionMethod("Page.navigate"));
-    try testing.expect(!isFetchInterceptionMethod("Runtime.evaluate"));
-    // strict-equality check: a prefix of a valid name must not match
-    try testing.expect(!isFetchInterceptionMethod("Fetch.continueReq"));
-    // trailing space, etc.
-    try testing.expect(!isFetchInterceptionMethod("Fetch.continueRequest "));
-}
-
-test "HttpClient: allowDuringSyncWait allows ping/close/disconnect" {
-    const test_arena = try testing.test_app.arena_factory.acquire("HttpClient test");
-    defer test_arena.release();
-
-    var ping_msg = Inbox.Message{
-        .arena = test_arena,
-        .payload = .{ .ping = .{ .link = undefined, .body = "" } },
-    };
-    try testing.expect(allowDuringSyncWait(&ping_msg));
-
-    var close_msg = Inbox.Message{
-        .arena = test_arena,
-        .payload = .close,
-    };
-    try testing.expect(allowDuringSyncWait(&close_msg));
-
-    var disconnect_msg = Inbox.Message{
-        .arena = test_arena,
-        .payload = .{ .disconnect = null },
-    };
-    try testing.expect(allowDuringSyncWait(&disconnect_msg));
-
-    var disconnect_err_msg = Inbox.Message{
-        .arena = test_arena,
-        .payload = .{ .disconnect = error.PeerClosed },
-    };
-    try testing.expect(allowDuringSyncWait(&disconnect_err_msg));
-}
-
-test "HttpClient: allowDuringSyncWait allows only Fetch interception CDP methods" {
-    const test_arena = try testing.test_app.arena_factory.acquire("HttpClient test");
-    defer test_arena.release();
-
-    var raw_buf: [16]u8 = undefined;
-
-    inline for ([_][]const u8{
-        "Fetch.continueRequest",
-        "Fetch.failRequest",
-        "Fetch.fulfillRequest",
-        "Fetch.continueWithAuth",
-    }) |method| {
-        var msg = Inbox.Message{
-            .arena = test_arena,
-            .payload = .{ .cdp = .{
-                .raw = &raw_buf,
-                .input = .{ .method = method },
-                .link = undefined,
-            } },
-        };
-        try testing.expect(allowDuringSyncWait(&msg));
-    }
-}
-
-test "HttpClient: allowDuringSyncWait denies non-Fetch CDP methods" {
-    const test_arena = try testing.test_app.arena_factory.acquire("HttpClient test");
-    defer test_arena.release();
-
-    var raw_buf: [16]u8 = undefined;
-
-    inline for ([_][]const u8{
-        "Page.navigate",
-        "Runtime.evaluate",
-        "Target.createTarget",
-        "Fetch.enable",
-        "Fetch.disable",
-        "",
-    }) |method| {
-        var msg = Inbox.Message{
-            .arena = test_arena,
-            .payload = .{ .cdp = .{
-                .raw = &raw_buf,
-                .input = .{ .method = method },
-                .link = undefined,
-            } },
-        };
-        try testing.expect(!allowDuringSyncWait(&msg));
-    }
-}
-
-test "HttpClient: allowDuringSyncWait allows only the BiDi interception methods" {
-    const test_arena = try testing.test_app.arena_factory.acquire("HttpClient test");
-    defer test_arena.release();
-
-    var raw_buf: [16]u8 = undefined;
-
-    const cases = [_]struct { ?[]const u8, bool }{
-        .{ "network.continueRequest", true },
-        .{ "network.failRequest", true },
-        .{ "network.provideResponse", true },
-        .{ "network.continueResponse", true },
-        .{ "network.continueWithAuth", true },
-        .{ "network.addIntercept", false },
-        .{ "script.evaluate", false },
-        .{ null, false },
-    };
-    inline for (cases) |case| {
-        var msg = Inbox.Message{
-            .arena = test_arena,
-            .payload = .{ .bidi = .{ .raw = &raw_buf, .input = .{ .id = 1, .method = case[0] } } },
-        };
-        try testing.expectEqual(case[1], allowDuringSyncWait(&msg));
-    }
-
-    // A frame that isn't valid JSON.
-    var msg = Inbox.Message{
-        .arena = test_arena,
-        .payload = .{ .bidi = .{ .raw = &raw_buf, .input = null } },
-    };
-    try testing.expectEqual(false, allowDuringSyncWait(&msg));
-}
-
-test "HttpClient: isSyncWaitInterrupt matches teardown methods, close and disconnect" {
-    const test_arena = try testing.test_app.arena_factory.acquire("HttpClient test");
-    defer test_arena.release();
-
-    var raw_buf: [16]u8 = undefined;
-    // only its guest flag is read
-    var link: std.meta.Child(@FieldType(Inbox.Message.Cdp, "link")) = undefined;
-
-    inline for ([_][]const u8{
-        "Target.closeTarget",
-        "Target.disposeBrowserContext",
-        "Page.close",
-    }) |method| {
-        var msg = Inbox.Message{
-            .arena = test_arena,
-            .payload = .{ .cdp = .{
-                .raw = &raw_buf,
-                .input = .{ .method = method },
-                .link = &link,
-            } },
-        };
-        link.guest = false;
-        try testing.expect(isSyncWaitInterrupt(&msg));
-        // a guest's is refused, so it doesn't interrupt
-        link.guest = true;
-        try testing.expect(isSyncWaitInterrupt(&msg) == false);
-    }
-
-    var close_msg = Inbox.Message{ .arena = test_arena, .payload = .close };
-    try testing.expect(isSyncWaitInterrupt(&close_msg));
-
-    var disconnect_msg = Inbox.Message{ .arena = test_arena, .payload = .{ .disconnect = null } };
-    try testing.expect(isSyncWaitInterrupt(&disconnect_msg));
-}
-
-test "HttpClient: isSyncWaitInterrupt matches BiDi teardown commands" {
-    const test_arena = try testing.test_app.arena_factory.acquire("HttpClient test");
-    defer test_arena.release();
-
-    var raw_buf: [16]u8 = undefined;
-
-    const cases = [_]struct { ?[]const u8, bool }{
-        .{ "browsingContext.close", true },
-        .{ "session.end", true },
-        .{ "browser.close", true },
-        .{ "browser.removeUserContext", true },
-        .{ "browsingContext.navigate", false },
-        .{ "network.continueRequest", false },
-        .{ "session.subscribe", false },
-        .{ null, false },
-    };
-    inline for (cases) |case| {
-        var msg = Inbox.Message{
-            .arena = test_arena,
-            .payload = .{ .bidi = .{ .raw = &raw_buf, .input = .{ .id = 1, .method = case[0] } } },
-        };
-        try testing.expectEqual(case[1], isSyncWaitInterrupt(&msg));
-    }
-
-    // A frame that isn't valid JSON.
-    var invalid = Inbox.Message{
-        .arena = test_arena,
-        .payload = .{ .bidi = .{ .raw = &raw_buf, .input = null } },
-    };
-    try testing.expectEqual(false, isSyncWaitInterrupt(&invalid));
-
-    // HTTP WebDriver: closing the window does, other commands don't.
-    var close_window = Inbox.Message{ .arena = test_arena, .payload = .{ .bidi_http = .close_window } };
-    try testing.expectEqual(true, isSyncWaitInterrupt(&close_window));
-    var get_title = Inbox.Message{ .arena = test_arena, .payload = .{ .bidi_http = .get_title } };
-    try testing.expectEqual(false, isSyncWaitInterrupt(&get_title));
-}
-
-test "HttpClient: isSyncWaitInterrupt ignores ping and non-teardown CDP methods" {
-    const test_arena = try testing.test_app.arena_factory.acquire("HttpClient test");
-    defer test_arena.release();
-
-    var ping_msg = Inbox.Message{ .arena = test_arena, .payload = .{ .ping = .{ .link = undefined, .body = "" } } };
-    try testing.expect(!isSyncWaitInterrupt(&ping_msg));
-
-    var raw_buf: [16]u8 = undefined;
-    inline for ([_][]const u8{
-        "Page.navigate",
-        "Runtime.evaluate",
-        "Target.createTarget",
-        "Fetch.continueRequest",
-        "",
-    }) |method| {
-        var msg = Inbox.Message{
-            .arena = test_arena,
-            .payload = .{ .cdp = .{
-                .raw = &raw_buf,
-                .input = .{ .method = method },
-                .link = undefined,
-            } },
-        };
-        try testing.expect(!isSyncWaitInterrupt(&msg));
-    }
-}
 
 fn initTestClient(client: *Client, factory: *ArenaFactory) void {
     client.* = undefined;
@@ -6918,6 +6563,70 @@ test "HttpClient: fetch metadata headers" {
         transfer.req.url = "https://a.test/";
         try setFetchMetadataHeaders(&transfer, transfer.destination());
         try testing.expectEqual("cross-site", transfer.findRequestHeader("sec-fetch-site").?);
+    }
+}
+
+test "HttpClient: Origin header of a navigation" {
+    var factory = ArenaFactory.init(testing.allocator);
+    defer factory.deinit();
+    var client: Client = undefined;
+    initTestClient(&client, &factory);
+
+    const Hop = struct { status: u16 = 307, url: []const u8 };
+    const Case = struct {
+        method: Method = .POST,
+        url: [:0]const u8,
+        initiator: ?[]const u8 = "https://a.test",
+        policy: ?referrer.Policy = null,
+        hops: []const Hop = &.{},
+        expected: ?[]const u8,
+    };
+    for ([_]Case{
+        .{ .url = "https://a.test/", .expected = "https://a.test" },
+        .{ .url = "https://b.test/", .expected = "https://a.test" },
+        .{ .url = "https://b.test/", .method = .GET, .expected = null },
+        // started by the user, or by a document with an opaque origin
+        .{ .url = "https://b.test/", .initiator = null, .expected = "null" },
+
+        // from https to http
+        .{ .url = "http://b.test/", .expected = "null" },
+        .{ .url = "http://b.test/", .policy = .no_referrer_when_downgrade, .expected = "null" },
+        .{ .url = "http://b.test/", .policy = .strict_origin, .expected = "null" },
+        .{ .url = "http://b.test/", .policy = .origin, .expected = "https://a.test" },
+        .{ .url = "http://b.test/", .policy = .origin_when_cross_origin, .expected = "https://a.test" },
+        .{ .url = "http://b.test/", .policy = .unsafe_url, .expected = "https://a.test" },
+        .{ .url = "http://b.test/", .initiator = "http://a.test", .expected = "http://a.test" },
+
+        .{ .url = "https://a.test/", .policy = .no_referrer, .expected = "null" },
+        .{ .url = "https://a.test/", .policy = .same_origin, .expected = "https://a.test" },
+        .{ .url = "https://b.test/", .policy = .same_origin, .expected = "null" },
+
+        // redirects
+        .{ .url = "https://a.test/", .hops = &.{.{ .url = "https://b.test/" }}, .expected = "https://a.test" },
+        .{ .url = "https://b.test/", .hops = &.{.{ .url = "/2" }}, .expected = "https://a.test" },
+        .{ .url = "https://b.test/", .hops = &.{.{ .url = "https://a.test/" }}, .expected = "null" },
+        .{ .url = "https://b.test/", .hops = &.{ .{ .url = "https://a.test/" }, .{ .url = "/2" } }, .expected = "null" },
+        // the rewrite to GET drops the first hop's header
+        .{ .url = "https://b.test/", .hops = &.{.{ .status = 302, .url = "https://a.test/" }}, .expected = null },
+    }) |case| {
+        const arena = try factory.acquire("navigation origin test");
+        defer arena.release();
+        var transfer = testTransfer(arena);
+        transfer.client = &client;
+        transfer.req.method = case.method;
+        transfer.req.url = case.url;
+        transfer.req.request_mode = .navigate;
+        // The target's, as set by Frame.navigate. Never the one to send.
+        transfer.req.origin = "https://target.test";
+        transfer.req.initiator_origin = case.initiator;
+        transfer.req.referrer_policy = case.policy;
+
+        try setOriginHeader(&transfer);
+        for (case.hops) |hop| {
+            try transfer.applyRedirectTarget(transfer.req.url, hop.url, hop.status);
+            try setOriginHeader(&transfer);
+        }
+        try testing.expectEqual(case.expected orelse "none", transfer.findRequestHeader("origin") orelse "none");
     }
 }
 

@@ -29,10 +29,12 @@ const StyleManager = @import("../StyleManager.zig");
 const user_input = @import("../frame/user_input.zig");
 
 const Node = @import("Node.zig");
+const Window = @import("Window.zig");
 const ShadowRoot = @import("ShadowRoot.zig");
 const EventTarget = @import("EventTarget.zig");
 const collections = @import("collections.zig");
 const Sanitizer = @import("Sanitizer.zig");
+const global_event_handlers = @import("global_event_handlers.zig");
 
 const Selector = @import("selector/Selector.zig");
 const Animation = @import("animation/Animation.zig");
@@ -163,7 +165,10 @@ pub const Flags = packed struct(u8) {
     // has_inline_style, set once: few styles do, and every position read asks.
     has_inline_transform: bool = false,
 
-    _unused: u2 = 0,
+    // Its inline style may declare a border. The same, for every size read.
+    has_inline_border: bool = false,
+
+    _unused: u1 = 0,
 };
 
 _type: Type,
@@ -246,6 +251,27 @@ pub fn asNode(self: *Element) *Node {
 
 pub fn asEventTarget(self: *Element) *EventTarget {
     return self.asNode().asEventTarget();
+}
+
+// An event handler content attribute (onclick="...") sets the handler to its
+// uncompiled source; removing the attribute removes the handler.
+pub fn eventHandlerAttributeChanged(self: *Element, name: []const u8, frame: *Frame) !void {
+    if (name.len < 3 or name[0] != 'o' or name[1] != 'n') {
+        return;
+    }
+    // The handler keeps this slice, so it has to be the stored value.
+    const value = self.getAttributeSafe(.wrap(name));
+
+    // Not getTag(): an SVG element named "body" has the same tag.
+    const is_body = self.is(Html.Body) != null or self.is(Html.FrameSet) != null;
+    if (is_body and Window.isWindowReflectingHandler(name)) {
+        // These belong to the Window (see Window.reflectingHandlerAccessor)
+        const owner = self.ownerFrame(frame) orelse return;
+        return owner._event_manager.setHandlerSource(owner.window.asEventTarget(), name[2..], value);
+    }
+
+    const typ = global_event_handlers.eventType(name) orelse return;
+    return frame._event_manager.setHandlerSource(self.asEventTarget(), typ, value);
 }
 
 pub fn asConstNode(self: *const Element) *const Node {
@@ -744,39 +770,9 @@ pub fn getAttributeNS(
     self: *const Element,
     namespace_: ?[]const u8,
     local_name: String,
-    frame: *Frame,
-) !?String {
-    return self.getAttribute(try self.attributeNameNS(namespace_, local_name, frame), frame);
-}
-
-// The stored name a namespaced lookup resolves to. We don't really support
-// namespaces, but if the namespace has a fixed prefix and the prefixed
-// attribute exists, that's the one.
-pub fn attributeNameNS(self: *const Element, namespace_: ?[]const u8, local_name: String, frame: *Frame) !String {
-    if (namespace_) |namespace| {
-        if (try prefixedAttributeName(namespace, local_name.str(), frame)) |prefixed| {
-            if (try self.hasAttribute(.wrap(prefixed), frame)) {
-                return .wrap(prefixed);
-            }
-        }
-    }
-    return local_name;
-}
-
-fn prefixedAttributeName(namespace: []const u8, local_name: []const u8, frame: *Frame) !?[]const u8 {
-    const prefix = blk: {
-        if (std.mem.eql(u8, namespace, "http://www.w3.org/1999/xlink")) {
-            break :blk "xlink";
-        }
-        if (std.mem.eql(u8, namespace, "http://www.w3.org/XML/1998/namespace")) {
-            break :blk "xml";
-        }
-        if (std.mem.eql(u8, namespace, "http://www.w3.org/2000/xmlns/")) {
-            break :blk "xmlns";
-        }
-        return null;
-    };
-    return try frame.local_arena.print("{s}:{s}", .{ prefix, local_name });
+    frame: *const Frame,
+) ?String {
+    return self._attributes.getNS(namespace_, local_name.str(), frame);
 }
 
 pub fn getAttributeSafe(self: *const Element, name: String) ?[]const u8 {
@@ -792,9 +788,9 @@ pub fn hasAttributeNS(
     self: *const Element,
     namespace_: ?[]const u8,
     local_name: String,
-    frame: *Frame,
-) !bool {
-    return try self.getAttributeNS(namespace_, local_name, frame) != null;
+    frame: *const Frame,
+) bool {
+    return self.getAttributeNS(namespace_, local_name, frame) != null;
 }
 
 pub fn hasAttributeSafe(self: *const Element, name: String) bool {
@@ -926,7 +922,7 @@ pub fn getAttributeNode(self: *Element, name: String, frame: *Frame) !?*Attribut
 }
 
 pub fn getAttributeNodeNS(self: *Element, namespace_: ?[]const u8, local_name: String, frame: *Frame) !?*Attribute {
-    return self.getAttributeNode(try self.attributeNameNS(namespace_, local_name, frame), frame);
+    return self._attributes.getAttributeNS(namespace_, local_name.str(), self, frame);
 }
 
 pub fn setAttribute(self: *Element, name: String, value: String, frame: *Frame) !void {
@@ -941,20 +937,9 @@ pub fn setAttributeNS(
     value: String,
     frame: *Frame,
 ) !void {
-    const local_start = if (std.mem.findScalarPos(u8, qualified_name, 0, ':')) |idx| blk: {
-        if (idx == 0 or idx == qualified_name.len - 1) {
-            // cannot be at the start or end of the qname
-            return error.InvalidCharacterError;
-        }
-        if (std.mem.findScalarPos(u8, qualified_name, idx + 1, ':') != null) {
-            // and can only have one
-            return error.InvalidCharacterError;
-        }
-        break :blk idx + 1;
-    } else 0;
-
-    const attr_name = if (namespace_ != null) qualified_name else qualified_name[local_start..];
-    return self.setAttribute(.wrap(attr_name), value, frame);
+    const extracted = try Node.Document.validateAndExtract(namespace_, qualified_name, .attribute);
+    const namespace: Attribute.Namespace = try .intern(extracted.namespace, frame);
+    _ = try self._attributes.putNS(namespace, .wrap(qualified_name), value, self, frame);
 }
 
 pub fn setAttributeSafe(self: *Element, name: String, value: String, frame: *Frame) !void {
@@ -1082,8 +1067,8 @@ pub fn removeAttribute(self: *Element, name: String, frame: *Frame) !void {
     return self._attributes.delete(name, self, frame);
 }
 
-pub fn removeAttributeNS(self: *Element, namespace_: ?[]const u8, local_name: String, frame: *Frame) !void {
-    return self.removeAttribute(try self.attributeNameNS(namespace_, local_name, frame), frame);
+pub fn removeAttributeNS(self: *Element, namespace_: ?[]const u8, local_name: String, frame: *Frame) void {
+    self._attributes.deleteNS(namespace_, local_name.str(), self, frame);
 }
 
 pub fn removeAttributeSafe(self: *Element, name: String, frame: *Frame) void {
@@ -1111,7 +1096,7 @@ pub fn removeAttributeNode(self: *Element, attr: *Attribute, frame: *Frame) !*At
     if (attr._element == null or attr._element.? != self) {
         return error.NotFound;
     }
-    try self.removeAttribute(attr._name, frame);
+    self.removeAttributeSafe(attr._name, frame);
     attr._element = null;
     return attr;
 }
@@ -1170,16 +1155,22 @@ pub fn inlineStyle(self: *Element, frame: *Frame) ?*CSSStyleProperties {
 // Marks the element as possibly having inline style once a `style` attribute
 // lands on it. Attribute population paths that bypass attributeChange (the
 // parser, cloneNode) call this after filling the list.
-pub fn noteStyleAttribute(self: *Element) void {
+pub fn noteStyleAttribute(self: *Element, frame: *Frame) void {
     if (self._attributes.getSafe(comptime .wrap("style"))) |value| {
-        self.noteInlineStyle(value);
+        self.noteInlineStyle(value, frame);
     }
 }
 
-pub fn noteInlineStyle(self: *Element, value: []const u8) void {
+pub fn noteInlineStyle(self: *Element, value: []const u8, frame: *Frame) void {
     self._flags.has_inline_style = true;
     if (self._flags.has_inline_transform == false and std.ascii.findIgnoreCase(value, "trans") != null) {
         self._flags.has_inline_transform = true;
+    }
+    if (self._flags.has_inline_border == false and std.ascii.findIgnoreCase(value, "border") != null) {
+        self._flags.has_inline_border = true;
+    }
+    if (frame.page.inline_order == false and StyleManager.declaresOrder(value)) {
+        frame.page.inline_order = true;
     }
 }
 
@@ -1655,11 +1646,53 @@ fn getAnimations(self: *Element, opts_: ?GetAnimationsOpts, frame: *Frame) ![]*A
     return node.getDocument(frame).animationsIn(node, opts.subtree, frame);
 }
 
-pub fn animate(self: *Element, _: ?js.Object, _: ?js.Object, frame: *Frame) !*Animation {
+const KeyframeAnimationOpts = struct {
+    duration: ?js.Value = null,
+};
+
+// keyframes is nullable but required, so it can't be a ?js.Object: that would
+// accept a missing argument.
+pub fn animate(self: *Element, keyframes: js.Value, options_: ?js.Value, frame: *Frame) !*Animation {
+    if (!keyframes.isNullOrUndefined() and !keyframes.isObject()) {
+        return error.TypeError;
+    }
+    if (options_) |options| {
+        try validateAnimationOptions(options);
+    }
+
     const timeline = try self.asNode().getDocument(frame).getTimeline(frame);
     const animation = try Animation.init(self, timeline, frame);
     try animation.play(frame);
     return animation;
+}
+
+// options is a duration or a dictionary. The timing is not used, but an invalid
+// duration throws.
+fn validateAnimationOptions(options: js.Value) !void {
+    if (options.isNullOrUndefined()) {
+        return;
+    }
+    if (!options.isObject()) {
+        return validateAnimationDuration(try options.toF64());
+    }
+
+    const opts = try options.local.jsValueToZig(KeyframeAnimationOpts, options);
+    const duration = opts.duration orelse return;
+    if (duration.isUndefined()) {
+        return;
+    }
+    if (duration.isNumber()) {
+        return validateAnimationDuration(try duration.toF64());
+    }
+    if (!std.mem.eql(u8, try duration.toStringSlice(), "auto")) {
+        return error.TypeError;
+    }
+}
+
+fn validateAnimationDuration(duration: f64) !void {
+    if (std.math.isNan(duration) or duration < 0) {
+        return error.TypeError;
+    }
 }
 
 pub fn closest(self: *Element, input: []const u8, frame: *Frame) !?*Element {
@@ -1772,7 +1805,7 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
     if (root) {
         const doc = self.asNode().ownerDocument(frame) orelse return .{ .value = 0.0 };
         return .{ .value = switch (axis) {
-            .width => @floatFromInt(frame.page.getViewport().width),
+            .width => @floatFromInt((self.ownerFrame(frame) orelse frame).getViewport().width),
             .height => if (tag == .body) doc.bodyHeight(self) else doc.extent().height,
         } };
     }
@@ -1822,6 +1855,22 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
         }, .explicit = true };
     }
 
+    // A bar is Chrome's 10em (a progress) or 5em (a meter) by 1em
+    if ((tag == .progress or tag == .meter) and self._type == .html) {
+        if (self.ownerFrame(frame)) |owner| {
+            const style_manager = &owner._style_manager;
+            if (axis == .width and style_manager.takesNaturalSize(self, .width) == false) {
+                // A percentage, which layout resolves
+                return .{ .value = 0 };
+            }
+            const em = style_manager.computedFontSize(self);
+            return .{ .value = switch (axis) {
+                .width => em * @as(f64, if (tag == .progress) 10 else 5),
+                .height => em,
+            }, .explicit = true };
+        }
+    }
+
     // An empty box, which a size-contained one is whatever it holds
     if (self.ownerFrame(frame)) |owner| {
         const style_manager = &owner._style_manager;
@@ -1832,6 +1881,10 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
                 .width => .{ .value = 0, .explicit = true },
                 .height => .{ .value = layout.textLineHeight(self, owner) },
             };
+        }
+        if (tag == .hr and self._type == .html) {
+            // All border
+            return .{ .value = 0 };
         }
         const kind = style_manager.sizeContainment(self);
         if (kind == .size or (axis == .width and kind == .inline_size)) {
@@ -1853,7 +1906,8 @@ pub fn getElementAxis(self: *Element, frame: *Frame, comptime axis: Axis) Axis.S
             .height => layout.contentHeight(self, owner),
         } else null;
         if (natural) |size| {
-            return .{ .value = size + style_manager.boxEdges(self, axis).paddingOf(0) };
+            const edges = style_manager.boxEdges(self, axis);
+            return .{ .value = size + edges.padding.px + edges.border };
         }
     }
     return .{ .value = 5.0 };
@@ -1897,16 +1951,14 @@ pub fn getClientHeight(self: *Element, frame: *Frame) f64 {
 }
 
 pub fn clientAxis(self: *Element, frame: *Frame, comptime axis: Axis) f64 {
-    if (!self.isVisible(frame)) {
+    if (!self.hasLayoutBox(frame)) {
         return 0.0;
     }
-    if (self.viewportAxis(frame, axis)) |vp| {
-        return vp;
+    if (self.viewportAxis(frame, axis)) |size| {
+        return size;
     }
-    const box = self.boxAxis(frame, axis);
-    const owner = self.ownerFrame(frame) orelse return box;
-    const border = owner._style_manager.boxEdges(self, axis).border;
-    return @max(0, box - border);
+    const owner = self.ownerFrame(frame) orelse return self.boxAxis(frame, axis);
+    return layout.paddingBoxSize(self, axis, owner);
 }
 
 /// Document.scrollSize, when self is the root scroller (see viewportAxis).
@@ -1929,7 +1981,7 @@ fn viewportAxis(self: *Element, frame: *Frame, comptime axis: Axis) ?f64 {
     // clientWidth and clientHeight rather than its own MASSIVE box. This
     // fixes jstracker's uiContourMap which attempts to tile the clientHeight
     // of the body. (https://github.com/lightpanda-io/browser/issues/3251)
-    const viewport = frame.page.getViewport();
+    const viewport = (self.ownerFrame(frame) orelse frame).getViewport();
     return @floatFromInt(if (axis == .width) viewport.width else viewport.height);
 }
 
@@ -2079,7 +2131,7 @@ pub fn containsOverscroll(self: *Element, axes: ScrollAxes, frame: *Frame) bool 
 }
 
 pub fn getScrollHeight(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
+    if (!self.hasLayoutBox(frame)) {
         return 0.0;
     }
 
@@ -2100,7 +2152,7 @@ pub fn getScrollHeight(self: *Element, frame: *Frame) f64 {
 }
 
 pub fn getScrollWidth(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
+    if (!self.hasLayoutBox(frame)) {
         return 0.0;
     }
 
@@ -2155,7 +2207,7 @@ pub fn getOffsetLeft(self: *Element, frame: *Frame) f64 {
 // From the offsetParent's padding edge, or the document's origin when that's
 // body or there's none.
 fn offsetOrigin(self: *Element, frame: *Frame) layout.Origin {
-    if (!self.isVisible(frame) or isRootBody(self)) {
+    if (!self.hasLayoutBox(frame) or isRootBody(self)) {
         return .{};
     }
     const origin = self.documentOrigin(frame);
@@ -2163,12 +2215,7 @@ fn offsetOrigin(self: *Element, frame: *Frame) layout.Origin {
     if (isRootBody(parent)) {
         return origin;
     }
-    const from_border = origin.minus(parent.documentOrigin(frame));
-    const owner = parent.ownerFrame(frame) orelse return from_border;
-    return from_border.minus(.{
-        .x = owner._style_manager.borderStart(parent, .width),
-        .y = owner._style_manager.borderStart(parent, .height),
-    });
+    return origin.minus(parent.documentOrigin(frame)).minus(.{ .x = parent.getClientLeft(frame), .y = parent.getClientTop(frame) });
 }
 
 fn isRootBody(self: *const Element) bool {
@@ -2214,20 +2261,21 @@ pub fn getOffsetParent(self: *Element, frame: *Frame) ?*Element {
     return null;
 }
 
+// The width of its top and left borders
 pub fn getClientTop(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
-    }
-    const owner = self.ownerFrame(frame) orelse return 0.0;
-    return owner._style_manager.borderSide(self, .top);
+    return self.clientStart(.height, frame);
 }
 
 pub fn getClientLeft(self: *Element, frame: *Frame) f64 {
-    if (!self.isVisible(frame)) {
-        return 0.0;
+    return self.clientStart(.width, frame);
+}
+
+fn clientStart(self: *Element, comptime axis: Axis, frame: *Frame) f64 {
+    const owner = self.ownerFrame(frame) orelse return 0;
+    if (!self.hasLayoutBox(frame) or owner._style_manager.isPlainInline(self)) {
+        return 0;
     }
-    const owner = self.ownerFrame(frame) orelse return 0.0;
-    return owner._style_manager.borderSide(self, .left);
+    return layout.borderStart(self, axis, owner);
 }
 
 // An element sits to the right of the visible element siblings before it on
@@ -2272,19 +2320,20 @@ pub fn horizontalPositionIn(self: *Element, ancestor: ?*Element, frame: *Frame) 
             }
             step_dx += layout.marginOn(el, .left, owner);
         }
-        const parent = current.flatParent(frame) orelse return x + step_dx;
+        var parent = current.flatParent(frame) orelse return x + step_dx;
         if (current.is(Element)) |el| {
-            if (parent.is(Element)) |parent_el| {
+            const place = owner._style_manager.placeOf(el);
+            if (place.parent) |parent_el| {
+                parent = parent_el.asNode();
                 step_dx += layout.contentStart(parent_el, .width, owner);
             }
-            const alongside = owner._style_manager.alongside(el);
-            if (alongside == .grid) {
-                step_dx += layout.gridItemLeft(el, owner._style_manager.gridOf(el) orelse parent.as(Element), owner);
-            } else if (alongside == .float) {
-                if (parent.is(Element)) |parent_el| {
+            if (place.alongside == .grid) {
+                step_dx += layout.gridItemLeft(el, parent.as(Element), owner);
+            } else if (place.alongside == .float) {
+                if (place.parent) |parent_el| {
                     step_dx += layout.floatLeft(el, parent_el, owner);
                 }
-            } else if (LineCursor.Mode.from(alongside)) |mode| {
+            } else if (LineCursor.Mode.from(place.alongside)) |mode| {
                 if (el == self) {
                     // Its own line is the one a caller reads child after
                     // child; an ancestor's would take the one slot from it
@@ -2331,6 +2380,8 @@ pub fn translateX(self: *Element, frame: *Frame) f64 {
 /// for many children of one parent).
 pub const LineCursor = struct {
     mode: Mode,
+    // Null for the document
+    parent: ?*Element,
     next: ?*Node,
     frame: *Frame,
     x: f64 = 0,
@@ -2339,6 +2390,9 @@ pub const LineCursor = struct {
     text: ?layout.LineText(.full) = null,
     // Whether the parent's white-space keeps newlines (see layout.ForcedLines)
     keeps_newlines: ?bool = null,
+    // Whether the line went into a display: contents child, whose text has
+    // its own style (see textOf)
+    through: bool = false,
     // A flex row's free space, read at the first offset; null for none
     space: ??layout.RowSpace = null,
     // A row's gap between its items, read at the first offsetOf
@@ -2347,10 +2401,13 @@ pub const LineCursor = struct {
     // auto margins
     items: f64 = 0,
     autos: f64 = 0,
-    before_checked: bool = false,
+    // Whether the row's items have an `order`, read at the first offsetOf
+    ordered: ?bool = null,
     // Whether the row's items start from its right edge, read with gap. x is
     // then from there.
     reversed: bool = false,
+    // Whether the parent's ::before has already been accounted for on this line
+    before_checked: bool = false,
     // Whether the last box asked for starts a line, null when nothing was
     // before it on its line
     starts_line: ?bool = null,
@@ -2374,36 +2431,29 @@ pub const LineCursor = struct {
     };
 
     pub fn init(parent: *Node, mode: Mode, frame: *Frame) LineCursor {
-        var self: LineCursor = .{ .mode = mode, .next = parent.flatFirstChild(frame), .frame = frame };
-        if (parent.is(Element)) |p| {
-            self.text = .{ .parent = p };
-        }
-        return self;
+        const el = parent.is(Element);
+        return .{
+            .mode = mode,
+            .parent = el,
+            .next = parent.flatFirstChild(frame),
+            .frame = frame,
+            .text = if (el) |p| .{ .parent = p } else null,
+        };
     }
 
     /// offsetOf, going on from the last read of this line when `node` is a
     /// little further along it (see LayoutMemo.LineResume).
     pub fn resumed(parent: *Node, mode: Mode, node: *Node, owner: *Frame, frame: *Frame) f64 {
         const style_manager = &owner._style_manager;
-        const ordered = mode == .row and if (parent.is(Element)) |p| style_manager.hasOrderedChildren(style_manager.boxElement(p) orelse p) else false;
-        if (!ordered) {
-            if (style_manager.layout_memo.lineResume(parent)) |saved| {
-                if (saved.mode == mode and saved.reaches(node, frame)) {
-                    // A copy: a sibling's width can come from its height, whose
-                    // walk saves its own line there
-                    var cursor = saved.*;
-                    cursor.frame = frame;
-                    const x = cursor.offsetOf(node, owner);
-                    style_manager.layout_memo.setLineResume(parent, &cursor);
-                    return x;
-                }
+        if (style_manager.layout_memo.lineResume(parent)) |saved| {
+            if (saved.mode == mode and saved.reaches(node, owner)) {
+                saved.frame = frame;
+                return saved.offsetOf(node, owner);
             }
         }
         var cursor: LineCursor = .init(parent, mode, frame);
         const x = cursor.offsetOf(node, owner);
-        if (!ordered) {
-            style_manager.layout_memo.setLineResume(parent, &cursor);
-        }
+        style_manager.layout_memo.setLineResume(parent, &cursor);
         return x;
     }
 
@@ -2429,19 +2479,73 @@ pub const LineCursor = struct {
     // Whether `node` is among the next few siblings. Bounded, so a read
     // behind the cursor (children read last to first) costs little more
     // than the walk from the first child it then takes.
-    fn reaches(self: *const LineCursor, node: *Node, frame: *Frame) bool {
+    fn reaches(self: *const LineCursor, node: *Node, owner: *Frame) bool {
+        // The parent's own child that node is, or is in (display: contents)
+        var child = node;
+        if (self.parent) |parent| {
+            while (child.flatParent(owner)) |up| {
+                if (up == parent.asNode()) break;
+                child = up;
+            }
+        }
         var next = self.next;
         for (0..64) |_| {
             const sibling = next orelse return false;
-            if (sibling == node) {
+            if (sibling == node or sibling == child) {
                 return true;
             }
-            next = sibling.flatNextSibling(frame);
+            next = self.after(sibling, false, owner);
         }
         return false;
     }
 
-    /// `node` is a child of the parent, at or after the last one asked for.
+    // The node after `node`: into a display: contents element (`through`),
+    // whose children are on the line or in the row in its place, and back out
+    inline fn after(self: *const LineCursor, node: *Node, through: bool, owner: *Frame) ?*Node {
+        if (through == false) {
+            if (node.flatNextSibling(self.frame)) |next| {
+                return next;
+            }
+        }
+        return self.throughNext(node, through, owner);
+    }
+
+    // noinline: most steps go to the next sibling
+    noinline fn throughNext(self: *const LineCursor, node: *Node, through: bool, owner: *Frame) ?*Node {
+        const parent = self.parent orelse return null;
+        return layout.flowNext(node, parent, through, owner);
+    }
+
+    // Before measuring `node`, a text on the line: in the style of the element
+    // it's in, a display: contents one or the line's parent. The text so far
+    // goes on when both have the same.
+    noinline fn textOf(self: *LineCursor, node: *Node, owner: *Frame) void {
+        const parent = (node.flatParent(owner) orelse return).is(Element) orelse return;
+        const t = &self.text.?;
+        if (t.parent == parent) {
+            return;
+        }
+        if (t.begun() == false) {
+            t.* = .{ .parent = parent };
+            self.keeps_newlines = null;
+            return;
+        }
+        if (self.mode == .row) {
+            // An item's text is one run, in its first text's style
+            return;
+        }
+        t.parent = parent;
+        self.keeps_newlines = null;
+        const wrap = t.wrap.?;
+        const style_manager = &owner._style_manager;
+        if (wrap.font_size != style_manager.computedFontSize(parent) or std.meta.eql(wrap.white_space, style_manager.whiteSpace(parent)) == false) {
+            self.x += t.widthBefore();
+            t.wrap = null;
+        }
+    }
+
+    /// `node` is a child of the parent, or on a line of a display: contents
+    /// one, at or after the last one asked for.
     pub fn offsetOf(self: *LineCursor, node: *Node, owner: *Frame) f64 {
         const style_manager = &owner._style_manager;
         if (self.mode == .line) {
@@ -2453,8 +2557,8 @@ pub const LineCursor = struct {
             }
         }
         if (self.mode == .row) {
-            if (self.text) |t| {
-                if (style_manager.wrappingRow(t.parent)) |row| {
+            if (self.parent) |row| {
+                if (style_manager.flexWraps(row)) {
                     if (node.is(Element)) |el| {
                         if (layout.wrappedLeft(el, row, owner)) |x| {
                             return x;
@@ -2463,16 +2567,23 @@ pub const LineCursor = struct {
                 }
             }
         }
+        if (self.mode == .row) {
+            if (self.parent) |row| {
+                const ordered = self.ordered orelse layout.hasOrder(row, owner);
+                self.ordered = ordered;
+                if (ordered) {
+                    return layout.orderedLeft(node, row, owner);
+                }
+            }
+        }
         const space: ?layout.RowSpace = self.space orelse blk: {
-            const space = if (self.mode == .row and self.text != null) layout.rowSpace(self.text.?.parent, owner) else null;
+            const space = if (self.mode == .row and self.parent != null) layout.rowSpace(self.parent.?, owner) else null;
             self.space = space;
             break :blk space;
         };
         if (self.mode == .row and self.gap == null) {
             self.gap = 0;
-            if (self.text) |t| {
-                // A display: contents parent's children are its box parent's items
-                const row = style_manager.boxElement(t.parent) orelse t.parent;
+            if (self.parent) |row| {
                 self.gap = style_manager.gap(row, .width);
                 self.reversed = if (style_manager.flexRow(row)) |r| r.reversed else false;
             }
@@ -2481,21 +2592,17 @@ pub const LineCursor = struct {
             self.before_checked = true;
             self.addBefore(owner);
         }
-        if (self.mode == .row) {
-            if (self.text) |t| {
-                const row = style_manager.boxElement(t.parent) orelse t.parent;
-                if (style_manager.hasOrderedChildren(row)) {
-                    const row_space = if (row == t.parent) space else layout.rowSpace(row, owner);
-                    return self.orderedRowOffsetOf(row, node, row_space, owner);
-                }
-            }
-        }
         var line_avail: ?f64 = null;
-        while (self.next) |s| : (self.next = s.flatNextSibling(self.frame)) {
+        var through = false;
+        while (self.next) |s| : (self.next = self.after(s, through, owner)) {
+            through = false;
             if (s == node) break;
             const sibling = s.is(Element) orelse {
                 if (self.text) |*t| {
                     if (s.is(Node.CData.Text)) |data| {
+                        if (self.through) {
+                            self.textOf(s, owner);
+                        }
                         // A row's text is one item, whatever its newlines
                         var lines: layout.ForcedLines = if (self.mode == .line) .init(data.ownData(), t.parent, &self.keeps_newlines, owner) else .whole(data.ownData());
                         var first = true;
@@ -2536,18 +2643,18 @@ pub const LineCursor = struct {
                 style_manager.line_steps += 1;
             }
             const width = layout.boxWidth(sibling, owner);
+            if (width == 0 and self.parent != null and style_manager.flowsThrough(sibling)) {
+                through = true;
+                self.through = true;
+                continue;
+            }
             if (self.mode == .row) {
                 // The text since the last item is an item of its own
                 self.addTextItem();
                 if (space != null and space.?.auto != 0) {
                     self.autos += @floatFromInt(style_manager.autoMargins(sibling));
                 }
-                if (width == 0 and style_manager.widthSizing(sibling) == .contents) {
-                    // No box, but its children are the row's items
-                    self.addItem(layout.contentsItemWidth(sibling, owner));
-                } else {
-                    self.addItem(width + layout.inlineMargins(sibling, owner));
-                }
+                self.addItem(width + layout.inlineMargins(sibling, owner));
                 continue;
             }
             const item_w = width + layout.inlineMargins(sibling, owner);
@@ -2569,8 +2676,33 @@ pub const LineCursor = struct {
             self.x += item_w;
         }
         if (self.mode == .row) {
-            self.addTextItem();
-            return self.placed(node, self.text.?.parent, space, owner);
+            // The text goes on into a display: contents node: ending it here
+            // would split it for the next read (see resumed)
+            const has_text = if (self.text) |t| t.wrap != null else false;
+            if (has_text) {
+                const goes_on = if (node.is(Element)) |el| style_manager.flowsThrough(el) else false;
+                if (goes_on == false) {
+                    self.addTextItem();
+                }
+            }
+            // The node goes a gap after the item before it
+            const x = if (self.items > 0) self.x + self.gap.? else self.x;
+            var from_start = x;
+            if (space) |placed| {
+                var autos = self.autos;
+                if (placed.auto != 0) {
+                    if (node.is(Element)) |el| {
+                        autos += @floatFromInt(@intFromBool(layout.startMarginAuto(el, self.reversed, owner)));
+                    }
+                }
+                from_start += placed.lead + placed.between * self.items + placed.auto * autos;
+            }
+            if (self.reversed) {
+                // Callers only ask for elements: Range puts a row's text at
+                // the row's content start
+                return layout.reversedLeft(node.as(Element), self.parent.?, from_start, owner);
+            }
+            return from_start;
         }
         const cur_x = self.x + if (self.text) |*t| t.widthBefore() else 0;
         self.starts_line = if (cur_x > 0) false else null;
@@ -2598,88 +2730,6 @@ pub const LineCursor = struct {
         return cur_x;
     }
 
-    const OrderedItem = struct { node: *Node, order: i32 };
-
-    fn collectOrderedRowItems(
-        parent: *Node,
-        style_manager: *StyleManager,
-        frame: *Frame,
-        arena: Allocator,
-        list: *std.ArrayList(OrderedItem),
-    ) void {
-        var next = parent.flatFirstChild(frame);
-        while (next) |s| : (next = s.flatNextSibling(frame)) {
-            if (s.is(Element)) |el| {
-                switch (style_manager.flowRole(el)) {
-                    .none, .out_of_flow => continue,
-                    else => {},
-                }
-                if (style_manager.flowsThrough(el)) {
-                    collectOrderedRowItems(el.asNode(), style_manager, frame, arena, list);
-                    continue;
-                }
-                list.append(arena, .{ .node = s, .order = style_manager.flexOrder(el) }) catch {};
-            } else {
-                list.append(arena, .{ .node = s, .order = 0 }) catch {};
-            }
-        }
-    }
-
-    // Non-wrapping flex row with CSS `order` on one or more items.
-    fn orderedRowOffsetOf(self: *LineCursor, parent: *Element, target: *Node, space: ?layout.RowSpace, owner: *Frame) f64 {
-        const style_manager = &owner._style_manager;
-        if (target.is(Element)) |el| {
-            if (style_manager.flowsThrough(el)) {
-                return 0;
-            }
-        }
-        self.x = 0;
-        self.items = 0;
-        self.autos = 0;
-        if (self.text) |*t| {
-            _ = t.end();
-            if (t.parent == parent) {
-                self.addBefore(owner);
-            }
-        }
-        var list: std.ArrayList(OrderedItem) = .empty;
-        collectOrderedRowItems(parent.asNode(), style_manager, self.frame, owner.local_arena, &list);
-        std.sort.insertion(OrderedItem, list.items, {}, struct {
-            fn less(_: void, a: OrderedItem, b: OrderedItem) bool {
-                return a.order < b.order;
-            }
-        }.less);
-        for (list.items) |entry| {
-            const s = entry.node;
-            if (s == target) break;
-            const sibling = s.is(Element) orelse {
-                if (self.text) |*t| {
-                    if (s.is(Node.CData.Text)) |data| {
-                        var lines: layout.ForcedLines = .whole(data.ownData());
-                        while (lines.next()) |segment| t.add(segment, owner);
-                    }
-                }
-                continue;
-            };
-            switch (style_manager.flowRole(sibling)) {
-                .none, .out_of_flow => continue,
-                else => {},
-            }
-            const width = layout.boxWidth(sibling, owner);
-            self.addTextItem();
-            if (space != null and space.?.auto != 0) {
-                self.autos += @floatFromInt(style_manager.autoMargins(sibling));
-            }
-            if (width == 0 and style_manager.widthSizing(sibling) == .contents) {
-                self.addItem(layout.contentsItemWidth(sibling, owner));
-            } else {
-                self.addItem(width + layout.inlineMargins(sibling, owner));
-            }
-        }
-        self.addTextItem();
-        return self.placed(target, parent, space, owner);
-    }
-
     // The parent's ::before: it comes ahead of its children
     fn addBefore(self: *LineCursor, owner: *Frame) void {
         const style_manager = &owner._style_manager;
@@ -2698,27 +2748,6 @@ pub const LineCursor = struct {
             .line, .left => self.x += box.width,
             .block, .right => {},
         }
-    }
-
-    // Where a row's item goes: a gap after the items before it, and past the
-    // free space put there. From the row's right edge when it's reversed.
-    fn placed(self: *const LineCursor, node: *Node, parent: *Element, space: ?layout.RowSpace, owner: *Frame) f64 {
-        var from_start = if (self.items > 0) self.x + self.gap.? else self.x;
-        if (space) |s| {
-            var autos = self.autos;
-            if (s.auto != 0) {
-                if (node.is(Element)) |el| {
-                    autos += @floatFromInt(@intFromBool(layout.startMarginAuto(el, self.reversed, owner)));
-                }
-            }
-            from_start += s.lead + s.between * self.items + s.auto * autos;
-        }
-        if (self.reversed) {
-            // Callers only ask for elements: Range puts a row's text at the
-            // row's content start
-            return layout.reversedLeft(node.as(Element), parent, from_start, owner);
-        }
-        return from_start;
     }
 
     // A row's next item, a gap after the one before it
@@ -2950,8 +2979,8 @@ fn revealInScrollContainers(self: *Element, block: ScrollAlign, inline_align: Sc
         const pad_x = style_manager.scrollPadding(container, .width, client_w);
         const pad_y = style_manager.scrollPadding(container, .height, client_h);
         // The scrollport is inside the border
-        const port_x = box.x + style_manager.borderStart(container, .width);
-        const port_y = box.y + style_manager.borderStart(container, .height);
+        const port_x = box.x + layout.borderStart(container, .width, owner);
+        const port_y = box.y + layout.borderStart(container, .height, owner);
         const left = inline_align.delta(
             target.x - mar_x[0],
             self.boxAxis(frame, .width) + mar_x[0] + mar_x[1],
@@ -3693,6 +3722,8 @@ pub const JsApi = struct {
     pub const animate = bridge.function(Element.animate, .{});
     pub const checkVisibility = bridge.function(Element.checkVisibility, .{});
     pub const requestFullscreen = bridge.function(Element.requestFullscreen, .{});
+    pub const onfullscreenchange = EventTarget.handlerAccessor(Element, "fullscreenchange");
+    pub const onfullscreenerror = EventTarget.handlerAccessor(Element, "fullscreenerror");
     pub const clientWidth = bridge.accessor(Element.getClientWidth, null, .{});
     pub const clientHeight = bridge.accessor(Element.getClientHeight, null, .{});
     pub const clientTop = bridge.accessor(Element.getClientTop, null, .{});

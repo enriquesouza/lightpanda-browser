@@ -30,10 +30,12 @@ const CssParser = @import("css/Parser.zig");
 const Tokenizer = @import("css/Tokenizer.zig");
 const escape = @import("css/escape.zig");
 const MediaQuery = @import("css/MediaQuery.zig");
+const Viewport = @import("Viewport.zig");
 const ContainerQuery = @import("css/ContainerQuery.zig");
 const supports = @import("css/supports.zig");
 const Animation = @import("css/Animation.zig");
 const grammar = @import("css/grammar.zig");
+const reflection = @import("webapi/element/reflection.zig");
 const properties = @import("css/properties.zig");
 const shorthands = @import("css/shorthands.zig");
 const DeclarationBlock = @import("css/DeclarationBlock.zig");
@@ -48,6 +50,7 @@ const SelectorParser = @import("webapi/selector/Parser.zig");
 const SelectorList = @import("webapi/selector/List.zig");
 
 const RuleStore = @import("css/RuleStore.zig");
+const SelectorCache = @import("css/SelectorCache.zig");
 const CSSStyleSheet = @import("webapi/css/CSSStyleSheet.zig");
 
 const log = lp.log;
@@ -76,9 +79,22 @@ text: Group(Text) = .{},
 text_wrap: Group(TextWrap) = .{},
 font_size: Group(FontSize) = .{},
 grid: Group(Grid) = .{},
+grid_template: Group(GridTemplate) = .{},
 container: Group(Container) = .{},
 transform: Group(Transform) = .{},
 enclosure: Group(Enclosure) = .{},
+border: Group(Border) = .{},
+generated: Group(Generated) = .{},
+// The elements read since the rebuild that have a block for a ::before or
+// ::after, or are a flex column: a rule that doesn't make a block only matters
+// to them. Null once they couldn't be kept.
+generated_blocks: ?std.AutoArrayHashMapUnmanaged(*Element, void) = .empty,
+// Whether a rule gives a ::before or ::after a content: without one, flex
+// columns aren't looked at for theirs
+generated_content: bool = false,
+// Whether a flex column was read while there was no such rule: they aren't in
+// generated_blocks
+unlisted_columns: bool = false,
 
 layout_memo: LayoutMemo = .{},
 
@@ -139,6 +155,9 @@ animation_rules: std.enums.EnumArray(Animation.Property, LazyRules) = .initFill(
 // Every rule's declarations
 cascade: Cascade = .{},
 
+// The tracked and lazy rules' selectors. Kept across rebuilds, unlike `arena`.
+selectors: SelectorCache,
+
 // The @keyframes names. An animation-name without keyframes runs nothing.
 keyframes: std.StringHashMapUnmanaged(void) = .empty,
 
@@ -177,8 +196,17 @@ queries_stale: bool = false,
 // With queries_stale: only containers under it can have changed size (see
 // markQueriesStaleUnder). Null: any of them
 stale_under: ?*Element = null,
-// dirty or queries_stale: the one check a read makes (see rebuildIfDirty)
-unsynced: bool = false,
+// dirty or queries_stale: the one check a read makes (see rebuildIfDirty).
+// Never cleared in an iframe, whose viewport a read has to check too.
+unsynced: bool = true,
+// Whether an invalidation is going on (see endApply)
+applying: bool = false,
+
+// In an iframe: its viewport, and the parent's geometryVersion it was read at
+// (see syncViewport)
+iframe_viewport: Viewport = .{ .width = 0, .height = 0 },
+iframe_viewport_version: ?usize = null,
+
 // Last (flat-tree parent, container rule) match result, valid while
 // style_version matches and cleared on any container-affecting mutation
 last_container_match: ?struct { parent: *Element, rule: u16, version: usize, holds: bool } = null,
@@ -254,6 +282,11 @@ has: HasKeys = .{},
 // A rule declares a z-index other than auto. Without one, zIndex skips the
 // geometry memo for boxes without an inline style.
 z_index_rules: bool = false,
+// Whether a rule declares `order` (see mayOrder)
+order_rules: bool = false,
+// Whether a rule can put a grid's items elsewhere than one after the other (see
+// layout.hasOrder)
+place_rules: bool = false,
 
 focus_reach: ?ClassReach = null,
 focus_sizing: Compounds = .{},
@@ -332,9 +365,11 @@ retired: std.ArrayList(RuleStore.Entry) = .empty,
 
 pub fn init(frame: *Frame) !StyleManager {
     const arena = try frame.getArena("StyleManager");
+    errdefer arena.release();
     var self: StyleManager = .{
         .frame = frame,
         .arena = arena,
+        .selectors = .init(try frame.getArena("StyleManager.selectors")),
         .nth = .{ .allocator = arena.allocator(), .walk_only = true },
     };
     if (comptime lp.IS_DEBUG) {
@@ -372,10 +407,13 @@ pub fn releaseSlot(self: *StyleManager, el: *Element) void {
     }
     // Usually dropped already (see treeChanged), but the slot's next element
     // must find nothing of el's
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         _ = @field(self, field).memo.remove(el);
     }
-    _ = self.layout_memo.map.remove(el);
+    if (self.generated_blocks) |*blocks| {
+        _ = blocks.swapRemove(el);
+    }
+    self.layout_memo.remove(el);
     _ = self.hit_bands.map.remove(el);
     _ = self.ancestors.memo.remove(el);
 
@@ -510,6 +548,7 @@ pub fn deinit(self: *StyleManager) void {
     self.cascade.kept.deinit();
     self.freeRetired();
     self.retired.deinit(self.frame.page_group.recycling);
+    self.selectors.deinit();
     self.arena.release();
 }
 
@@ -849,7 +888,7 @@ fn finalizeLayerRanks(self: *StyleManager, build_arena: Allocator) Allocator.Err
         }
     }
 
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         @field(self, field).stampRules(self);
     }
 
@@ -905,7 +944,8 @@ fn addSelectorRules(
     if (self.animationsEnabled() == false) {
         lazy.animation = .{};
     }
-    if (lazy.declares(.content) and hasBeforeAfterPseudo(selector_text)) {
+    const content: GeneratedContent = .of(&lazy, selector_text);
+    if (content.makesBox()) {
         self.has_pseudo_content = true;
     }
     if ((lazy.declares(.content) or lazy.animation.isEmpty() == false) and selectsOnlyPseudoElements(selector_text)) {
@@ -923,7 +963,8 @@ fn addSelectorRules(
         try self.trackPseudoRule(selector_text);
     }
 
-    const relevant = props.isRelevant() or important.isRelevant() or unresolved != null;
+    const relevant_to_elements = props.isRelevant() or important.isRelevant() or unresolved != null;
+    const relevant = relevant_to_elements or content.isEmpty() == false;
     if (relevant == false and lazy.isEmpty()) {
         return sizes_pseudo;
     }
@@ -936,7 +977,7 @@ fn addSelectorRules(
         const reach = self.varReach(declaration.id);
         if (reach.count() != 0) {
             changed = true;
-            for (SelectorParser.parseList(arena, selector_text) catch &.{}) |selector| {
+            for (try self.selectors.parse(selector_text)) |selector| {
                 try self.trackVarSelector(selector, reach);
             }
         }
@@ -964,12 +1005,22 @@ fn addSelectorRules(
     }
 
     if (relevant) {
-        const before = self.next_doc_order;
-        const selectors = SelectorParser.parseList(arena, selector_text) catch &.{};
-        for (selectors) |selector| {
-            try self.addTrackedRule(selector, props, important, unresolved, layer);
+        for (try self.selectors.parse(selector_text)) |selector| {
+            const parts = selector.rightmost().parts;
+            switch (parts[parts.len - 1]) {
+                .pseudo_element => |pseudo| changed = switch (pseudo) {
+                    .before => try self.addGeneratedRule("before", selector, props, important, content, layer),
+                    .after => try self.addGeneratedRule("after", selector, props, important, content, layer),
+                    .other => false,
+                } or changed,
+                // An element's `content` is only a lazy rule
+                else => if (relevant_to_elements) {
+                    const before = self.next_doc_order;
+                    try self.addTrackedRule(selector, props, important, unresolved, layer);
+                    changed = changed or self.next_doc_order != before;
+                },
+            }
         }
-        changed = changed or self.next_doc_order != before;
     }
     return changed;
 }
@@ -1023,13 +1074,16 @@ fn addTrackedRule(self: *StyleManager, selector: Selector.Selector, props: *cons
         for (blocks) |by_group| {
             for (by_group, 0..) |block, i| {
                 if (block.len != 0) {
-                    groups.insert(group_memos[i]);
+                    groups = groups.unionWith(groupMemos(group_memos[i]));
                 }
                 for (block) |declaration| {
                     // What it resolves to isn't known: any z-index, any box
                     boxes = boxes.widest(.ofMemos(propertyReach(declaration.id)));
                     if (declaration.id == .@"z-index") {
                         self.z_index_rules = true;
+                    } else if (reorders(declaration.id)) {
+                        self.order_rules = true;
+                        self.place_rules = true;
                     }
                 }
             }
@@ -1043,6 +1097,10 @@ fn addTrackedRule(self: *StyleManager, selector: Selector.Selector, props: *cons
             self.z_index_rules = true;
         }
     }
+    for ([_]*const Grid.Declared{ &props.grid, &important.grid }) |grid| {
+        self.order_rules = self.order_rules or grid.order != null;
+        self.place_rules = self.place_rules or (groups.contains(.grid) and grid.places());
+    }
     const rank_and_order = try self.nextPriority(layer);
     const rank_order_spec = rank_and_order | (@as(u64, computeSpecificity(selector)) << SPEC_SHIFT);
     const priority = rank_order_spec | contextBit(selector, false);
@@ -1055,7 +1113,7 @@ fn addTrackedRule(self: *StyleManager, selector: Selector.Selector, props: *cons
             // A group's block is parsed whole, in order: it holds what the
             // group declares without var() too
             const in_block = if (unresolved) |blocks| blocks[importance][group].len != 0 else false;
-            if (in_block == false and declaresAny(declared)) {
+            if (in_block == false and source.declaresGroup(group)) {
                 try @field(self, field).bucket(self.arena.allocator(), self.current_tree, placement, .{
                     .props = .init(declared),
                     .selector = matched,
@@ -1086,6 +1144,138 @@ fn addTrackedRule(self: *StyleManager, selector: Selector.Selector, props: *cons
     }
 }
 
+// A rule for an element's ::before or ::after, filed under the element.
+// Whether it can change what was read: CSS-in-JS inserts many that only set a
+// `content`, which matters to an element with a block for one (see
+// Generated.isReset), and to a flex column.
+fn addGeneratedRule(self: *StyleManager, comptime side: []const u8, selector: Selector.Selector, props: *const Declarations, important: *const Declarations, content: GeneratedContent, layer: u16) !bool {
+    const arena = self.arena.allocator();
+    const normal_declared: Generated.Declared = .of(side, props, content.normal);
+    // Few rules have one
+    const important_declared: Generated.Declared = if (important == &no_declarations and content.important == null) .{} else .of(side, important, content.important);
+    if (declaresAny(&normal_declared) == false and declaresAny(&important_declared) == false) {
+        return false;
+    }
+    const matched = try withoutPseudoElement(arena, selector);
+    const placement = placeSelector(matched) orelse return false;
+    self.place_rules = self.place_rules or props.grid.places() or important.grid.places();
+    const deep = siblingsReachDescendants(matched);
+    try self.collectAttributeNames(matched, false, deep, true);
+    self.siblings.addNext(nextReach(matched), deep);
+    try self.collectClassReach(matched, .subtree, true, matched.rightmost(), .{ .boxes = .layout, .groups = .initOne(.generated), .values = true });
+    const rank_and_order = try self.nextPriority(layer);
+    const rank_order_spec = rank_and_order | (@as(u64, computeSpecificity(selector)) << SPEC_SHIFT);
+    const parent_needs = if (parentCompound(matched)) |compound| KeyBits.needed(compound) else 0;
+    const ancestor_needs = try self.ancestors.needed(arena, matched);
+    inline for (.{ &normal_declared, &important_declared }, .{
+        rank_order_spec | contextBit(matched, false),
+        IMPORTANT_BIT | (rank_order_spec & ~RANK_MASK) | contextBit(matched, true),
+    }) |declared, priority| {
+        if (declaresAny(declared)) {
+            try self.generated.bucket(arena, self.current_tree, placement, .{
+                .props = .init(declared),
+                .selector = matched,
+                .priority = priority,
+                .parent_needs = parent_needs,
+                .ancestor_needs = ancestor_needs,
+                .container = self.current_container,
+            });
+        }
+    }
+    self.generated_content = self.generated_content or content.makesBox();
+    if (self.generated_content and self.unlisted_columns) {
+        self.unlisted_columns = false;
+        return true;
+    }
+    const makes_block = (@field(normal_declared, side ++ "_block") orelse false) or (@field(important_declared, side ++ "_block") orelse false);
+    return makes_block or self.matchesGeneratedBlock(matched);
+}
+
+// Whether a rule just added matches an element that was read with a block for a
+// ::before or ::after, or a flex column that was. During a rebuild none was.
+fn matchesGeneratedBlock(self: *StyleManager, selector: Selector.Selector) bool {
+    const blocks = self.generated_blocks orelse return true;
+    if (blocks.count() == 0) {
+        return false;
+    }
+    if (self.current_tree != 0) {
+        // Its context isn't the document's
+        return true;
+    }
+    const nth = self.nthCache();
+    for (blocks.keys()) |el| {
+        if (matchesSelector(el, selector, .{ .scope = self.frame.document.asNode() }, nth, self.frame)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// The element's part of `a > b::before`: `a > b`
+fn withoutPseudoElement(arena: Allocator, selector: Selector.Selector) !Selector.Selector {
+    const parts = selector.rightmost().parts;
+    const subject: Selector.Compound = .{ .parts = if (parts.len == 1) &.{.universal} else parts[0 .. parts.len - 1] };
+    const segments = selector.segments();
+    if (segments.len == 0) {
+        return .init(subject, &.{});
+    }
+    const copy = try arena.dupe(Selector.Segment, segments);
+    copy[copy.len - 1] = .init(copy[copy.len - 1].combinator, subject);
+    return .init(selector.first(), copy);
+}
+
+/// What a rule for a ::before or ::after says of its `content`.
+const GeneratedContent = struct {
+    normal: ?Kind = null,
+    important: ?Kind = null,
+
+    const Kind = enum(u2) {
+        none, // no box
+        empty, // a box with nothing in it
+        text,
+
+        fn of(value: []const u8) Kind {
+            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+            if (std.ascii.eqlIgnoreCase(trimmed, "none") or std.ascii.eqlIgnoreCase(trimmed, "normal")) {
+                return .none;
+            }
+            // Only a string's text is known; Tailwind's `var(--tw-content)`
+            // is mostly ''
+            if (trimmed.len < 2 or (trimmed[0] != '"' and trimmed[0] != '\'')) {
+                return .empty;
+            }
+            return if (isAllWhitespace(trimmed[1 .. trimmed.len - 1])) .empty else .text;
+        }
+    };
+
+    fn isEmpty(self: GeneratedContent) bool {
+        return self.normal == null and self.important == null;
+    }
+
+    fn makesBox(self: GeneratedContent) bool {
+        return (self.normal orelse .none) != .none or (self.important orelse .none) != .none;
+    }
+
+    fn of(lazy: *const LazyDeclarations, selector_text: []const u8) GeneratedContent {
+        var self: GeneratedContent = .{};
+        for (lazy.declared) |declaration| {
+            if (declaration.id != .content) {
+                continue;
+            }
+            // Cheaper than parsing the selector of every rule with a content
+            if (std.ascii.findIgnoreCase(selector_text, "before") == null and std.ascii.findIgnoreCase(selector_text, "after") == null) {
+                break;
+            }
+            if (declaration.important) {
+                self.important = .of(declaration.value);
+            } else {
+                self.normal = .of(declaration.value);
+            }
+        }
+        return self;
+    }
+};
+
 // `nested`: an argument of :not(), :is()..., not a rule's own selector.
 // `deep`: the rule's siblingsReachDescendants.
 fn collectAttributeNames(self: *StyleManager, selector: Selector.Selector, nested: bool, deep: bool, sizes: bool) Allocator.Error!void {
@@ -1110,7 +1300,8 @@ fn collectAttributeNames(self: *StyleManager, selector: Selector.Selector, neste
 
 fn collectCompoundAttributeNames(self: *StyleManager, compound: Selector.Compound, nested: bool, deep: bool, hover: HoverPosition) Allocator.Error!void {
     // By pointer: a short name's str() points into its String, which would be
-    // an issue, except these are all on the same self.arena, so we can copy the pointer.
+    // an issue, except these are all in self.selectors, which keeps them until
+    // the next rebuild, so we can copy the pointer.
     const allocator = self.arena.allocator();
     for (compound.parts) |*part| {
         const arguments: []const Selector.Selector = switch (part.*) {
@@ -1191,10 +1382,13 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
     return switch (pseudo) {
         .link, .any_link => &.{"href"},
         .lang => &.{"lang"},
+        .dir => &.{ "dir", "type" },
         .disabled, .enabled => &.{"disabled"},
         .checked => &.{ "checked", "selected" },
         .default => &.{ "checked", "selected", "form", "command", "commandfor" },
         .required, .optional => &.{ "required", "readonly", "disabled" },
+        // The value is element state (State.value)
+        .placeholder_shown => &.{ "placeholder", "type", "value" },
         .read_only, .read_write => &.{ "readonly", "disabled", "contenteditable" },
         // Constraint validation (ValidityState); a form or fieldset checks
         // the controls under it, name groups radios. checked, selected and
@@ -1202,7 +1396,7 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
         // command and commandfor make a button no submit button.
         .valid, .invalid, .in_range, .out_of_range => &.{ "required", "readonly", "disabled", "pattern", "min", "max", "step", "minlength", "maxlength", "multiple", "value", "checked", "selected", "form", "name", "command", "commandfor" },
         // Element state, the tree, or always_read (:target reads id)
-        .modal, .popover_open, .indeterminate, .placeholder_shown, .hover, .active, .focus, .focus_within, .focus_visible, .visited, .host, .target, .root, .scope, .empty, .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .defined => &.{},
+        .modal, .popover_open, .indeterminate, .hover, .active, .focus, .focus_within, .focus_visible, .visited, .host, .target, .root, .scope, .empty, .first_child, .last_child, .only_child, .first_of_type, .last_of_type, .only_of_type, .nth_child, .nth_last_child, .nth_of_type, .nth_last_of_type, .defined => &.{},
         // Walked by collectCompoundAttributeNames
         .not, .is, .where, .has, .nth_child_of, .nth_last_child_of, .host_matching => unreachable,
     };
@@ -1211,8 +1405,8 @@ pub fn pseudoClassAttributes(pseudo: Selector.PseudoClass) []const []const u8 {
 /// Attributes the engine reads whatever the rules: class and id selectors,
 /// inline style, the UA hidden-element rules (matchesUaDisplayNoneRule),
 /// img/iframe sizes (Element.getElementAxis), SVG's font-size presentation
-/// attribute (computedFontSizeAt), a <br>'s clear (Geometry.finish) and dir
-/// (Direction.fromAttribute).
+/// attribute (computedFontSizeAt), a <br>'s clear (Geometry.finish), dir
+/// (Direction.fromAttribute) and a cell's colspan (layout.TableCells).
 const always_read = std.StaticStringMapWithEql(void, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
     .{"class"}, .{"id"},      .{"style"},  .{"hidden"}, .{"type"},
     .{"open"},  .{"popover"}, .{"width"},  .{"height"}, .{"font-size"},
@@ -1220,6 +1414,8 @@ const always_read = std.StaticStringMapWithEql(void, std.static_string_map.eqlAs
     .{"size"}, .{"cols"}, .{"rows"}, // all 3 are used for a control's natural size
     .{"multiple"}, // a select's: a menu list or a list box (inMenuList)
     .{"viewBox"}, // an outer <svg>'s natural ratio
+    .{"frameborder"}, .{"noshade"}, .{"color"}, // an iframe's and an hr's (uaBorder)
+    .{"colspan"}, // the columns a table cell spans (layout.TableCells)
 });
 
 /// When an attribute changes, we only want to invalidate the caches if we care
@@ -1281,9 +1477,9 @@ pub const Oracle = struct {
     hit_bands: HitBands = .{},
 
     const Kept = struct {
-        memo_versions: [group_fields.len]usize,
-        fills: [group_fields.len]usize,
-        detached: [group_fields.len]bool,
+        memo_versions: [memo_fields.len]usize,
+        fills: [memo_fields.len]usize,
+        detached: [memo_fields.len]bool,
         counters: if (lp.IS_TEST) Counters else void,
     };
 
@@ -1293,8 +1489,8 @@ pub const Oracle = struct {
         hit_walks: usize,
         offset_steps: usize,
         line_steps: usize,
-        cascades: [group_fields.len]usize,
-        work: [group_fields.len]Work,
+        cascades: [memo_fields.len]usize,
+        work: [memo_fields.len]Work,
     };
 
     /// The oracle, for a read that is no part of another: not one a check is
@@ -1364,7 +1560,7 @@ pub const Oracle = struct {
                 .work = undefined,
             } else {},
         };
-        inline for (group_fields, 0..) |field, i| {
+        inline for (memo_fields, 0..) |field, i| {
             const group = &@field(sm, field);
             kept.memo_versions[i] = group.memo_version;
             kept.fills[i] = group.fills;
@@ -1378,9 +1574,8 @@ pub const Oracle = struct {
             group.detached = false;
         }
         self.layout_memo.map.clear();
-        self.layout_memo.grid_lefts.clear();
         self.layout_memo.lines.clear();
-        self.layout_memo = .{ .map = self.layout_memo.map, .grid_lefts = self.layout_memo.grid_lefts, .lines = self.layout_memo.lines };
+        self.layout_memo = .{ .map = self.layout_memo.map, .lines = self.layout_memo.lines };
         std.mem.swap(LayoutMemo, &sm.layout_memo, &self.layout_memo);
         self.hit_bands.map.clear();
         self.hit_bands = .{ .map = self.hit_bands.map };
@@ -1389,7 +1584,7 @@ pub const Oracle = struct {
     }
 
     fn putBack(self: *Oracle, sm: *StyleManager, kept: Kept) void {
-        inline for (group_fields, 0..) |field, i| {
+        inline for (memo_fields, 0..) |field, i| {
             const group = &@field(sm, field);
             std.mem.swap(@TypeOf(group.memo), &group.memo, &group.shadow);
             group.memo_version = kept.memo_versions[i];
@@ -1962,7 +2157,7 @@ pub fn detachedChanged(self: *StyleManager, node: *Node) bool {
     }
     var memos: Memos = .empty;
     var budget: usize = 0;
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
         if (group.detached and group.fresh(self.frame)) {
             memos.insert(@field(Memo, field));
@@ -2073,7 +2268,7 @@ const Reach = enum(u8) {
 
     fn ofComputed(comptime group: []const u8, comptime field: []const u8) Reach {
         @setEvalBranchQuota(100_000);
-        for (@FieldType(Declarations, group).reaches) |listed| {
+        for (@FieldType(StyleManager, group).Declared.reaches) |listed| {
             if (std.mem.eql(u8, listed.computed orelse listed.field, field)) {
                 return listed.reach;
             }
@@ -2097,7 +2292,7 @@ const Reach = enum(u8) {
 
     // The memos reading a value of `group`'s with this reach
     fn memos(comptime self: Reach, comptime group: []const u8) Memos {
-        var result: Memos = .initOne(@field(Memo, group));
+        var result: Memos = groupMemos(@field(Memo, group));
         switch (self) {
             .none, .hit => {},
             .heights => result.insert(.heights),
@@ -2370,12 +2565,14 @@ const OwnChange = struct {
 fn ownValuesChanged(self: *StyleManager, el: *Element, groups: Memos) ?OwnChange {
     const frame = self.frame;
     const parent = el.asNode().flatTreeParentElement(frame);
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
         // Not read since the last full style change: nothing holds its values
         if (groups.contains(@field(Memo, field)) and group.fresh(frame)) {
             const G = @TypeOf(group.*);
-            if (group.memo.contains(el) == false) {
+            // Without an entry, `generated` wasn't read: only what sizes el from
+            // its content does
+            if (group.memo.contains(el) == false and (comptime std.mem.eql(u8, field, "generated") == false)) {
                 return null;
             }
             if (G.inherits and parent != null and group.memo.contains(parent.?) == false) {
@@ -2385,9 +2582,10 @@ fn ownValuesChanged(self: *StyleManager, el: *Element, groups: Memos) ?OwnChange
     }
 
     var change: OwnChange = .{};
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
-        if (groups.contains(@field(Memo, field)) and group.fresh(frame)) {
+        const read = (comptime std.mem.eql(u8, field, "generated") == false) or group.memo.contains(el);
+        if (groups.contains(@field(Memo, field)) and group.fresh(frame) and read) {
             const G = @TypeOf(group.*);
             const old = G.load(group.memo.get(el).?);
             _ = group.memo.remove(el);
@@ -2402,9 +2600,12 @@ fn ownValuesChanged(self: *StyleManager, el: *Element, groups: Memos) ?OwnChange
                 .text_wrap => self.textWrapProps(el),
                 .font_size => self.fontSizeProps(el),
                 .grid => self.gridProps(el),
+                .grid_template => self.gridTemplate(el),
                 .container => self.container.ownProps(self.arena.allocator(), el, frame),
                 .transform => self.transform.ownProps(self.arena.allocator(), el, frame),
                 .enclosure => self.enclosure.ownProps(self.arena.allocator(), el, frame),
+                .border => self.border.ownProps(self.arena.allocator(), el, frame),
+                .generated => self.generated.ownProps(self.arena.allocator(), el, frame),
                 .layout, .heights => comptime unreachable,
             };
             if (comptime @field(Memo, field) == .visibility) {
@@ -2437,13 +2638,13 @@ fn ownValuesChanged(self: *StyleManager, el: *Element, groups: Memos) ?OwnChange
 // when one couldn't be stored: what's under it can't be told apart then.
 // Not Records.put: a second caller would take it out of the fills' loops.
 fn dropInheritors(self: *StyleManager, el: *Element, change: *const OwnChange) bool {
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
         if (change.reach.contains(@field(Memo, field)) and group.memo.contains(el) == false) {
             return false;
         }
     }
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
         const G = @TypeOf(group.*);
         if (G.inherits and change.reach.contains(@field(Memo, field))) {
@@ -2656,6 +2857,9 @@ const Moved = struct {
 // Drops what `change` reaches. False when that's everything, or costs more
 // than starting over: the caller reports a full style change.
 fn apply(self: *StyleManager, change: Change) bool {
+    const outer = self.applying;
+    self.applying = true;
+    defer self.endApply(outer);
     if (change.queries) {
         self.markQueriesStale();
     }
@@ -2700,6 +2904,15 @@ fn apply(self: *StyleManager, change: Change) bool {
         }
     }
     return true;
+}
+
+// The grids it changed are checked by the next read: until then, some of what
+// changed still has its old styles (see LayoutMemo.checkGrids)
+fn endApply(self: *StyleManager, outer: bool) void {
+    self.applying = outer;
+    if (self.layout_memo.changed_grids.count() != 0) {
+        self.unsynced = true;
+    }
 }
 
 // No changed class is a subject's own: root keeps its style, and so does
@@ -2758,7 +2971,7 @@ pub fn parserInserted(self: *StyleManager, parent: *Node, child: *Node) bool {
     self.markQueriesStale();
     // The elements with something to keep, near enough
     var kept: usize = 0;
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
         if (group.fresh(self.frame)) {
             kept = @max(kept, group.memo.count());
@@ -2895,7 +3108,7 @@ const Drop = struct {
     fn init(style_manager: *StyleManager, groups: Memos) ?Drop {
         var memos: Memos = .empty;
         var budget: usize = 0;
-        inline for (group_fields) |field| {
+        inline for (memo_fields) |field| {
             const group = &@field(style_manager, field);
             if (groups.contains(@field(Memo, field)) and group.memo.count() != 0 and group.fresh(style_manager.frame)) {
                 memos.insert(@field(Memo, field));
@@ -2959,8 +3172,7 @@ const Drop = struct {
             // Not placed: nothing after it is either
             index = if (entry) |e| (if (e.get(.offset) != null) e.position + 1 else null) else null;
         }
-        const entered = if (moved.op == .inserted) moved.child else null;
-        if (sm.layout_memo.boxesMoved(el, index, moved.next, entered, null) == false) {
+        if (sm.layout_memo.boxesMoved(el, index, moved.next, null, moved.child) == false) {
             self.giveUp();
         }
     }
@@ -3142,7 +3354,7 @@ fn dropRestyled(self: *StyleManager, node: *Node, subtree: bool, drop: *Drop) bo
 /// have kept.
 pub fn memoEntries(self: *StyleManager) usize {
     var entries: usize = 0;
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
         if (group.fresh(self.frame)) {
             entries += group.memo.count();
@@ -3156,7 +3368,7 @@ pub fn memoEntries(self: *StyleManager) usize {
 
 fn memoFills(self: *const StyleManager) usize {
     var fills: usize = 0;
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         fills += @field(self, field).fills;
     }
     return fills;
@@ -3314,7 +3526,7 @@ fn dropSubtree(self: *StyleManager, root: *Node, memos: Memos, budget: *usize) b
         var it = memos.iterator();
         while (it.next()) |memo| {
             switch (memo) {
-                .layout, .heights => _ = self.layout_memo.map.remove(el),
+                .layout, .heights => self.layout_memo.remove(el),
                 inline else => |group| _ = @field(self, @tagName(group)).memo.remove(el),
             }
         }
@@ -3336,19 +3548,19 @@ fn dropSubtree(self: *StyleManager, root: *Node, memos: Memos, budget: *usize) b
 
 /// The memos an inline write can invalidate on its own, one per Group. Plus
 /// the layout memos comes from several groups.
-const Memo = enum { visibility, geometry, border, touch_action, text, text_wrap, font_size, grid, container, transform, enclosure, layout, heights };
+const Memo = enum { visibility, geometry, touch_action, text, text_wrap, font_size, grid, grid_template, container, transform, enclosure, border, generated, layout, heights };
 const Memos = std.EnumSet(Memo);
 
 const all_groups: Memos = blk: {
     var memos: Memos = .empty;
-    for (group_fields) |field| {
+    for (memo_fields) |field| {
         memos.insert(@field(Memo, field));
     }
     break :blk memos;
 };
 
 comptime {
-    for (group_fields) |field| {
+    for (memo_fields) |field| {
         _ = @field(Memo, field);
     }
 }
@@ -3362,6 +3574,12 @@ pub fn inlineStyleWritten(self: *StyleManager, el: *Element, id: properties.Id) 
     if (id == .transform or id == .translate) {
         // Before the style attribute is updated, which notes it too
         el._flags.has_inline_transform = true;
+    }
+    if (properties.borderParts(id) != null) {
+        el._flags.has_inline_border = true;
+    }
+    if (reorders(id)) {
+        self.frame.page.inline_order = true;
     }
     if (el.asNode().isConnected() == false) {
         return self.detachedChanged(el.asNode());
@@ -3553,7 +3771,7 @@ fn nextReaching(it: *CssParser.DeclarationsIterator, memo: Memo) ?Reaching {
 
 fn invalidateInline(self: *StyleManager, el: *Element, reach_: Memos, moves_box: bool) void {
     const reach = self.ratioReach(el, reach_);
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         const group = &@field(self, field);
         // A stale memo: the next read clears it
         if (reach.contains(@field(Memo, field)) and group.fresh(self.frame)) {
@@ -3668,6 +3886,52 @@ fn knownId(name: []const u8) ?properties.Id {
     return properties.idOf(std.ascii.lowerString(&buf, name));
 }
 
+/// The viewport this frame lays out in: the page's, or its iframe's content box.
+pub fn getViewport(self: *StyleManager) Viewport {
+    if (self.frame.iframe == null) {
+        return self.frame.page.getViewport();
+    }
+    self.syncViewport();
+    return self.iframe_viewport;
+}
+
+// Nothing tells a frame that its iframe was resized: the parent's layout is
+// lazy. So a read compares the parent's version, and only when it moved
+// measures the iframe again.
+fn syncViewport(self: *StyleManager) void {
+    const iframe = self.frame.iframe orelse return;
+    const parent = self.frame.parent orelse return;
+    const parent_styles = &parent._style_manager;
+    // The parent can be in an iframe too, or have container queries to ask again
+    parent_styles.rebuildIfDirty() catch {};
+    if (self.iframe_viewport_version == parent_styles.geometryVersion()) {
+        return;
+    }
+
+    var viewport = self.frame.page.getViewport();
+    // The screen is still the page's
+    viewport.screen_width = viewport.screen_width orelse viewport.width;
+    viewport.screen_height = viewport.screen_height orelse viewport.height;
+    const el = iframe.asElement();
+    if (el.isVisible(parent)) {
+        const layout = @import("layout.zig");
+        // lossyCast saturates: a `width=1e10` or `inf` attribute is out of u32 range
+        viewport.width = std.math.lossyCast(u32, layout.innerWidth(el, parent));
+        viewport.height = std.math.lossyCast(u32, layout.innerHeight(el, parent));
+    } else {
+        viewport.width = 0;
+        viewport.height = 0;
+    }
+
+    // Measuring can bump it
+    self.iframe_viewport_version = parent_styles.geometryVersion();
+    if (std.meta.eql(viewport, self.iframe_viewport)) {
+        return;
+    }
+    self.iframe_viewport = viewport;
+    self.viewportChanged();
+}
+
 /// Every box is sized against the viewport, so nothing laid out is kept.
 pub fn viewportChanged(self: *StyleManager) void {
     self.bumpLayout();
@@ -3677,8 +3941,8 @@ pub fn viewportChanged(self: *StyleManager) void {
     }
 }
 
-fn mediaFlipped(self: *const StyleManager) bool {
-    const viewport = self.frame.page.getViewport();
+fn mediaFlipped(self: *StyleManager) bool {
+    const viewport = self.getViewport();
     var it = self.media_results.iterator();
     while (it.next()) |e| {
         if (MediaQuery.matches(e.key_ptr.*, viewport) != e.value_ptr.*) {
@@ -4188,7 +4452,7 @@ fn sheetPosition(self: *const StyleManager, sheet: *const CSSStyleSheet) ?usize 
 
 // Drops the document's rules from doc order `cut` on: last_rule_sheet's
 fn truncateRules(self: *StyleManager, cut: u32) void {
-    inline for (group_fields) |field| {
+    inline for (memo_fields) |field| {
         @field(self, field).truncate(cut);
     }
     var it = self.lazy_rules.valueIterator();
@@ -4225,14 +4489,19 @@ pub fn rebuildIfDirty(self: *StyleManager) !void {
 }
 
 noinline fn sync(self: *StyleManager) !void {
+    // First: a new viewport can flip a media query, which asks for a rebuild
+    self.syncViewport();
     if (self.dirty) {
         try self.rebuild();
     } else if (self.pending_sheets.items.len != 0) {
         try self.addPendingSheets();
     }
-    self.unsynced = false;
+    self.unsynced = self.frame.iframe != null;
     if (self.queries_stale) {
         self.recheckQueries();
+    }
+    if (self.layout_memo.changed_grids.count() != 0 and self.applying == false) {
+        self.layout_memo.checkGrids();
     }
 }
 
@@ -4262,23 +4531,29 @@ fn rebuild(self: *StyleManager) !void {
     self.focus_within_sizing = .{};
     self.focus_within_reach = null;
     self.hover = .{};
-    self.class_reach = .empty;
     self.z_index_rules = false;
-    self.has_pseudo_content = false;
+    self.order_rules = false;
+    self.place_rules = false;
     self.class_subjects = .empty;
     self.class_attribute = null;
     self.class_attribute_selectors = .empty;
     self.class_attribute_unlisted = false;
     self.has = .{};
     self.dropped_len = 0;
-    var caps: [group_fields.len]Capacities = undefined;
-    inline for (group_fields, &caps) |field, *c| {
+    var caps: [memo_fields.len]Capacities = undefined;
+    inline for (memo_fields, &caps) |field, *c| {
         c.* = @field(self, field).capacities();
     }
     const lazy_rules_count = self.lazy_rules.count();
     const attribute_names_count = self.attribute_names.count();
+    const class_reach_count = self.class_reach.count();
 
     self.arena.resetRetain();
+    self.selectors.startRebuild();
+    self.generated_blocks = .empty;
+    self.generated_content = false;
+    self.has_pseudo_content = false;
+    self.unlisted_columns = false;
     self.nth = .{ .allocator = self.arena.allocator(), .walk_only = true };
     self.layout_memo = .{};
     self.hit_bands = .{};
@@ -4300,7 +4575,7 @@ fn rebuild(self: *StyleManager) !void {
 
     const arena = self.arena.allocator();
 
-    inline for (group_fields, caps) |field, c| {
+    inline for (memo_fields, caps) |field, c| {
         try @field(self, field).reset(arena, c);
     }
 
@@ -4322,6 +4597,8 @@ fn rebuild(self: *StyleManager) !void {
     self.last_container_match = null;
     self.attribute_names = .empty;
     try self.attribute_names.ensureTotalCapacity(arena, attribute_names_count);
+    self.class_reach = .empty;
+    try self.class_reach.ensureTotalCapacity(arena, class_reach_count);
 
     self.trees = .empty;
     self.tree_ids = .empty;
@@ -4400,7 +4677,7 @@ fn mediaMatches(self: *StyleManager, query: []const u8) Allocator.Error!bool {
     if (self.media_results.get(query)) |holds| {
         return holds;
     }
-    const holds = MediaQuery.matches(query, self.frame.page.getViewport());
+    const holds = MediaQuery.matches(query, self.getViewport());
     const arena = self.arena.allocator();
     try self.media_results.put(arena, try arena.dupe(u8, query), holds);
     return holds;
@@ -4435,12 +4712,33 @@ fn rulesHash(self: *StyleManager, sheets: []const *CSSStyleSheet) !u64 {
             continue;
         }
         try sheet.ensureParsed(self.frame);
-        hashStore(&hasher, &sheet._store);
+        hasher.update(std.mem.asBytes(&sheetHash(sheet)));
         // the url its rules' url()s resolve against
         hasher.update(sheet._href orelse "");
-        // a sheet's end
+        // the url's end
         hasher.update(&.{0});
     }
+    return hasher.final();
+}
+
+// A page of components has hundreds of sheets, few of which change between two
+// rebuilds.
+fn sheetHash(sheet: *CSSStyleSheet) u64 {
+    if (sheet._rules_hash) |hash| {
+        if (comptime lp.IS_DEBUG) {
+            // Something changed a rule without resetting _rules_hash
+            std.debug.assert(hash == computeSheetHash(sheet));
+        }
+        return hash;
+    }
+    const hash = computeSheetHash(sheet);
+    sheet._rules_hash = hash;
+    return hash;
+}
+
+fn computeSheetHash(sheet: *const CSSStyleSheet) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hashStore(&hasher, &sheet._store);
     return hasher.final();
 }
 
@@ -4462,7 +4760,7 @@ fn hashStore(hasher: *std.hash.Wyhash, store: *const RuleStore) void {
 }
 
 // Both parsed by rulesHash
-fn sameRules(self: *const StyleManager, a: []const *CSSStyleSheet, b: []const *CSSStyleSheet) bool {
+fn sameRules(self: *StyleManager, a: []const *CSSStyleSheet, b: []const *CSSStyleSheet) bool {
     var i: usize = 0;
     var j: usize = 0;
     while (true) {
@@ -4552,13 +4850,13 @@ const CascadeTrees = struct {
 /// A sheet is in the cascade unless it's disabled or its owner's media
 /// attribute doesn't match: `<link rel=stylesheet media=print>` is fetched and
 /// listed in document.styleSheets, but its rules don't apply on screen.
-fn sheetApplies(self: *const StyleManager, sheet: *const CSSStyleSheet) bool {
+fn sheetApplies(self: *StyleManager, sheet: *const CSSStyleSheet) bool {
     if (sheet._disabled) {
         return false;
     }
     const owner = sheet._owner_node orelse return true;
     const media = owner.getAttributeSafe(comptime .wrap("media")) orelse return true;
-    return MediaQuery.matches(media, self.frame.page.getViewport());
+    return MediaQuery.matches(media, self.getViewport());
 }
 
 pub fn isHidden(self: *StyleManager, el: *Element, options: CheckVisibilityOptions) bool {
@@ -4695,7 +4993,7 @@ pub const HitFacts = struct {
     contents: bool = false,
     // A flex row: its children with a box sit side by side (isFlexRowItem)
     row: bool = false,
-    // A wrapping grid: its in-flow children sit in its columns (gridOf)
+    // It places its in-flow children (Alongside.grid)
     grid: bool = false,
     position: Position = .static,
     line: Line = .line,
@@ -4726,7 +5024,7 @@ pub fn hitFacts(self: *StyleManager, el: *Element) HitFacts {
         .hittable = !visibility.visibility_hidden and !visibility.pointer_events_none and contents == false,
         .contents = contents,
         .row = visibility.display == .flex and visibility.flex_column == false,
-        .grid = visibility.display == .grid and self.childFlow(el) == .grid,
+        .grid = visibility.display == .grid,
         .position = visibility.position,
         .line = if (visibility.floated and visibility.box != .contents) .float else switch (visibility.box) {
             .block_level, .table, .table_row, .table_row_group => if (in_flow) .block else .line,
@@ -5134,8 +5432,10 @@ pub fn declaredSize(self: *StyleManager, el: *Element, comptime axis: Element.Ax
         }
         // Border-box sizes, a content-box ratio. A percentage padding isn't
         // read: the width would follow the containing block's.
-        const vertical = self.boxEdges(el, .height).paddingOf(0);
-        const horizontal = self.boxEdges(el, .width).paddingOf(0);
+        const vertical_edges = self.boxEdges(el, .height);
+        const horizontal_edges = self.boxEdges(el, .width);
+        const vertical = vertical_edges.padding.px + vertical_edges.border;
+        const horizontal = horizontal_edges.padding.px + horizontal_edges.border;
         return ratio.widthOf(@max(0, height - vertical)) + horizontal;
     }
     return null;
@@ -5203,7 +5503,7 @@ fn rootLength(self: *StyleManager, el: *Element, comptime prop: []const u8) ?f64
     const length = self.geometry.ownProp(self.arena.allocator(), el, prop, self.frame);
     if (length.percentage()) |percent| {
         const base: f64 = switch (el.getTag()) {
-            .html => @floatFromInt(self.frame.page.getViewport().height),
+            .html => @floatFromInt(self.getViewport().height),
             else => blk: {
                 const html = el.asNode().parentNode().?.is(Element) orelse return null;
                 break :blk self.rootHeight(html) orelse return null;
@@ -5363,10 +5663,91 @@ pub fn flexBasis(self: *StyleManager, el: *Element) FlexBasis {
     return if (basis.unit == .content) .content else .auto;
 }
 
+/// Whether items can be placed in another order than their source's: a rule or a
+/// style attribute declared an `order`, or a grid item's place (see
+/// layout.hasOrder).
+/// False on most pages. As of the last rebuild: an invalidation asks, and
+/// mustn't start one (see LayoutMemo.boxesMoved).
+pub fn mayOrder(self: *const StyleManager) bool {
+    return self.order_rules or self.place_rules or self.frame.page.inline_order;
+}
+
+/// mayOrder, for a flex container's items: only `order` moves those
+pub fn mayOrderFlex(self: *const StyleManager) bool {
+    return self.order_rules or self.frame.page.inline_order;
+}
+
+/// A flex or grid item's order.
+pub fn itemOrder(self: *StyleManager, el: *Element) i32 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return 0;
+    if (self.order_rules == false and el._flags.has_inline_style == false) {
+        return 0;
+    }
+    return self.grid.ownProp(self.arena.allocator(), el, "order", self.frame);
+}
+
+fn reorders(id: properties.Id) bool {
+    return switch (id) {
+        .order, .grid, .@"grid-template", .@"grid-template-columns", .@"grid-template-areas", .@"grid-template-rows", .@"grid-auto-rows", .@"grid-auto-flow" => true,
+        .@"grid-area", .@"grid-row", .@"grid-row-start", .@"grid-row-end", .@"grid-column", .@"grid-column-start", .@"grid-column-end" => true,
+        else => false,
+    };
+}
+
+/// Whether a declaration block's text can declare what `reorders` lists: the
+/// word order, not a part of another one (border-top), or a grid property other
+/// than its columns' and its gaps.
+pub fn declaresOrder(text: []const u8) bool {
+    var grid_from: usize = 0;
+    if (std.ascii.findIgnoreCase(text, "auto-fit") != null) {
+        return true;
+    }
+    while (std.ascii.findIgnoreCasePos(text, grid_from, "grid")) |at| : (grid_from = at + 4) {
+        const rest = std.mem.trimStart(u8, text[at + 4 ..], &std.ascii.whitespace);
+        if (std.mem.startsWith(u8, rest, ":")) {
+            return true;
+        }
+        if (std.mem.startsWith(u8, rest, "-") == false) {
+            continue;
+        }
+        for ([_][]const u8{ "-template-columns", "-auto-columns", "-gap", "-row-gap", "-column-gap" }) |other| {
+            if (std.ascii.startsWithIgnoreCase(rest, other)) break;
+        } else return true;
+    }
+    var from: usize = 0;
+    while (std.ascii.findIgnoreCasePos(text, from, "order")) |at| : (from = at + 5) {
+        if (at == 0) {
+            return true;
+        }
+        const before = text[at - 1];
+        if (std.ascii.isAlphanumeric(before) == false and before != '-' and before != '_') {
+            return true;
+        }
+    }
+    return false;
+}
+
 pub fn itemGrows(self: *StyleManager, el: *Element) bool {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return false;
     return self.geometry.ownProp(self.arena.allocator(), el, "flex_grow", self.frame);
+}
+
+/// A flex item's flex-grow: how much of its line's free space it takes
+/// against the other items'.
+pub fn flexGrowFactor(self: *StyleManager, el: *Element) f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return 0;
+    return self.grid.ownProp(self.arena.allocator(), el, "flex_grow", self.frame).value();
+}
+
+/// A flex item's flex-shrink: with its base size, how much of its line's
+/// overflow it gives up against the other items'.
+pub fn flexShrinkFactor(self: *StyleManager, el: *Element) f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return 1;
+    return self.grid.ownProp(self.arena.allocator(), el, "flex_shrink", self.frame).value();
 }
 
 pub fn flexShrinks(self: *StyleManager, el: *Element) bool {
@@ -5413,24 +5794,23 @@ fn inlineSum(self: *StyleManager, el: *Element, left: Length, right: Length, lef
 }
 
 /// What separates el's content box from its border box on an axis: the
-/// padding and author borders on its two sides together, and which of the
-/// two boxes a declared size is. A percentage is of the containing block's
+/// padding and the borders on its two sides together, and which of the two
+/// boxes a declared size is. A percentage is of the containing block's
 /// width, on both axes.
 pub const BoxEdges = struct {
-    // Start and end
-    padding: [2]Percent = @splat(.{ .fraction = 0 }),
+    padding: Percent = .{ .fraction = 0 },
     border: f64 = 0,
     border_box: bool = false,
 
     // Whether the padding follows the containing block's width
     pub fn relative(self: *const BoxEdges) bool {
-        return self.padding[0].fraction != 0 or self.padding[1].fraction != 0;
+        return self.padding.fraction != 0;
     }
 
     // The two paddings together, `base` being what a percentage is of. A
     // negative one is invalid, a calc() below 0 is 0.
     pub fn paddingOf(self: *const BoxEdges, base: f64) f64 {
-        return @max(0, self.padding[0].of(base)) + @max(0, self.padding[1].of(base));
+        return @max(0, self.padding.of(base));
     }
 };
 
@@ -5442,80 +5822,1509 @@ pub fn boxEdges(self: *StyleManager, el: *Element, comptime axis: Element.Axis) 
         .width => .{ geometry.padding_left, geometry.padding_right },
         .height => .{ geometry.padding_top, geometry.padding_bottom },
     };
-    const border: f64 = if (self.border.has_rules or el.inlineStyle(self.frame) != null) blk: {
-        const b = self.border.ownProps(self.arena.allocator(), el, self.frame);
-        const b_start: f64 = switch (axis) {
-            .width => self.borderPxFrom(el, b.left_styled, b.left_width, .@"border-left-width"),
-            .height => self.borderPxFrom(el, b.top_styled, b.top_width, .@"border-top-width"),
-        };
-        const b_end: f64 = switch (axis) {
-            .width => self.borderPxFrom(el, b.right_styled, b.right_width, .@"border-right-width"),
-            .height => self.borderPxFrom(el, b.bottom_styled, b.bottom_width, .@"border-bottom-width"),
-        };
-        break :blk b_start + b_end;
-    } else 0;
+    const border = if (geometry.bordered) self.ownBorders(el, axis) else 0;
     if (start.isNone() and end.isNone() and border == 0) {
-        // box-sizing only matters to a box with padding or border
+        // box-sizing only matters to a box with padding or a border
         return .{};
     }
-    var edges: BoxEdges = .{
-        .border = border,
-        .border_box = if (geometry.box_sizing == .inherit) self.borderBox(el) else geometry.box_sizing == .border_box,
-    };
+    var edges: BoxEdges = .{ .border = border, .border_box = if (geometry.box_sizing == .inherit) self.borderBox(el) else geometry.box_sizing == .border_box };
     const sides: [2]Side = switch (axis) {
         .width => .{ .left, .right },
         .height => .{ .top, .bottom },
     };
     inline for (.{ start, end }, 0..) |length, i| {
-        edges.padding[i] = if (length.percentage()) |percent|
-            percent
-        else if (length.unit == .expr)
-            self.sideExpression(el, "padding", comptime sides[i]) orelse .{ .fraction = 0 }
-        else
-            .{ .fraction = 0, .px = length.resolve(self, el) orelse 0 };
+        if (length.percentage()) |percent| {
+            // A negative padding is invalid, a calc() below 0 is 0: the
+            // sum is clamped where the percentage resolves
+            edges.padding.fraction += percent.fraction;
+            edges.padding.px += percent.px;
+        } else if (length.unit == .expr) {
+            if (self.sideExpression(el, "padding", comptime sides[i])) |percent| {
+                edges.padding.fraction += percent.fraction;
+                edges.padding.px += if (percent.fraction != 0) percent.px else @max(0, percent.px);
+            }
+        } else {
+            edges.padding.px += @max(0, length.resolve(self, el) orelse 0);
+        }
     }
     return edges;
 }
 
-fn borderPxFrom(self: *StyleManager, el: *Element, styled: bool, width: Length, id: properties.Id) f64 {
-    if (styled == false) {
-        return 0;
-    }
-    if (width.unit == .expr) {
-        return @max(0, self.evalMathExpr(el, id, null) orelse 0);
-    }
-    return @max(0, width.resolve(self, el) orelse 0);
+/// The used width of el's border on a side
+pub inline fn borderWidth(self: *StyleManager, el: *Element, comptime side: Side) f64 {
+    return if (self.isBordered(el)) self.ownBorder(el, side) else 0;
 }
 
-/// Author border width on `side` in px (0 when border-style is none/hidden).
-pub fn borderSide(self: *StyleManager, el: *Element, comptime side: Side) f64 {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return 0;
-    if (self.border.has_rules == false and el.inlineStyle(self.frame) == null) {
+noinline fn ownBorder(self: *StyleManager, el: *Element, comptime side: Side) f64 {
+    return self.boxBorder(el, self.borderOn(el, self.border.ownProps(self.arena.allocator(), el, self.frame), side));
+}
+
+/// el's borders on an axis's two sides together
+pub inline fn borderSum(self: *StyleManager, el: *Element, comptime axis: Element.Axis) f64 {
+    return if (self.isBordered(el)) self.ownBorders(el, axis) else 0;
+}
+
+noinline fn ownBorders(self: *StyleManager, el: *Element, comptime axis: Element.Axis) f64 {
+    const own = self.border.ownProps(self.arena.allocator(), el, self.frame);
+    return self.boxBorder(el, switch (axis) {
+        .width => self.borderOn(el, own, .left) + self.borderOn(el, own, .right),
+        .height => self.borderOn(el, own, .top) + self.borderOn(el, own, .bottom),
+    });
+}
+
+// `width`, or 0 for a box that takes no borders: display: contents has no
+// box, and a table's rows and row groups only have any when they collapse.
+fn boxBorder(self: *StyleManager, el: *Element, width: f64) f64 {
+    if (width == 0) {
         return 0;
     }
-    const styled, const width = self.border.ownPair(
-        self.arena.allocator(),
-        el,
-        @tagName(side) ++ "_styled",
-        @tagName(side) ++ "_width",
-        self.frame,
-    );
-    const id: properties.Id = switch (side) {
-        .top => .@"border-top-width",
-        .right => .@"border-right-width",
-        .bottom => .@"border-bottom-width",
-        .left => .@"border-left-width",
+    return switch (self.visibilityProps(el).box) {
+        .contents => if (self.generatesBox(el)) width else 0,
+        .table_row, .table_row_group => if (self.takesMargins(el)) width else 0,
+        else => width,
     };
-    return self.borderPxFrom(el, styled, width, id);
 }
 
-/// Author border width on an axis's start side (`left` for `.width`, `top` for `.height`).
-pub fn borderStart(self: *StyleManager, el: *Element, comptime axis: Element.Axis) f64 {
-    return self.borderSide(el, switch (axis) {
+inline fn isBordered(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    if (self.mayHaveBorder(el) == false) {
+        return false;
+    }
+    return self.geometry.ownProp(self.arena.allocator(), el, "bordered", self.frame);
+}
+
+inline fn mayHaveBorder(self: *const StyleManager, el: *const Element) bool {
+    return el._flags.has_inline_border or self.border.has_rules or mayHaveUaBorder(el);
+}
+
+// What Geometry.Computed.bordered holds
+fn hasBorderStyle(self: *StyleManager, el: *Element) bool {
+    if (self.mayHaveBorder(el) == false) {
+        return false;
+    }
+    return Border.isReset(self.border.ownProps(self.arena.allocator(), el, self.frame)) == false;
+}
+
+fn borderOn(self: *StyleManager, el: *Element, own: Border.Computed, comptime side: Side) f64 {
+    if (@field(own, @tagName(side) ++ "_style") != .line) {
+        return 0;
+    }
+    const px = @field(own, @tagName(side) ++ "_width").resolve(self, el) orelse return 0;
+    // Whole pixels, and a line at least one wide (CSS Values 4 §6.2, "snap
+    // a length as a border width")
+    return if (px <= 0) 0 else @max(1, @floor(px));
+}
+
+/// el's padding on `side` (resolved from physical and logical declarations).
+pub fn paddingSide(self: *StyleManager, el: *Element, comptime side: Side) Percent {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ .fraction = 0 };
+    const start = self.geometry.ownProp(self.arena.allocator(), el, "padding_" ++ @tagName(side), self.frame);
+    if (start.isNone()) {
+        return .{ .fraction = 0 };
+    }
+    if (start.percentage()) |percent| {
+        return percent;
+    }
+    if (start.unit == .expr) {
+        const padding = self.sideExpression(el, "padding", side) orelse return .{ .fraction = 0 };
+        return if (padding.fraction != 0) padding else .{ .fraction = 0, .px = @max(0, padding.px) };
+    }
+    return .{ .fraction = 0, .px = @max(0, start.resolve(self, el) orelse 0) };
+}
+
+/// el's padding and border on an axis's start side (left, top): together,
+/// how far its content box sits inside its border box. A percentage is of
+/// the containing block's width, on both axes.
+pub const StartEdge = struct {
+    padding: Percent = .{ .fraction = 0 },
+    border: f64 = 0,
+};
+
+pub fn startEdge(self: *StyleManager, el: *Element, comptime axis: Element.Axis) StartEdge {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{};
+    const side: Side = switch (axis) {
         .width => .left,
         .height => .top,
+    };
+    const field = "padding_" ++ @tagName(side);
+    // One read: a position walk asks for every box it passes
+    const start, const bordered = self.geometry.ownPair(self.arena.allocator(), el, field, "bordered", self.frame);
+    const border = if (bordered) self.ownBorder(el, side) else 0;
+    if (start.isNone()) {
+        return .{ .border = border };
+    }
+    if (start.percentage()) |percent| {
+        return .{ .padding = percent, .border = border };
+    }
+    if (start.unit == .expr) {
+        const padding = self.sideExpression(el, "padding", side) orelse return .{ .border = border };
+        return .{
+            .padding = if (padding.fraction != 0) padding else .{ .fraction = 0, .px = @max(0, padding.px) },
+            .border = border,
+        };
+    }
+    return .{ .padding = .{ .fraction = 0, .px = @max(0, start.resolve(self, el) orelse 0) }, .border = border };
+}
+
+// A math expression in el's padding or margin on `side`: the physical
+// property's, or the logical one's that is the same side
+fn sideExpression(self: *StyleManager, el: *Element, comptime property: []const u8, comptime side: Side) ?Percent {
+    const start = @field(properties.Id, property ++ "-inline-start");
+    const end = @field(properties.Id, property ++ "-inline-end");
+    const ids = [_]properties.Id{
+        @field(properties.Id, property ++ "-" ++ @tagName(side)),
+        switch (side) {
+            .top => @field(properties.Id, property ++ "-block-start"),
+            .bottom => @field(properties.Id, property ++ "-block-end"),
+            .left => if (self.visibilityProps(el).rtl) end else start,
+            .right => if (self.visibilityProps(el).rtl) start else end,
+        },
+    };
+    for (ids) |id| {
+        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
+        const text = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (Calc.isCalc(text)) {
+            if (Calc.evalLinear(text, self, el)) |value| {
+                return value;
+            }
+        }
+    }
+    return null;
+}
+
+/// One of el's margins. A length's percentage is of the containing block's
+/// width; auto takes the free space on its side.
+pub const Margin = union(enum) {
+    auto,
+    length: Percent,
+};
+
+pub fn margin(self: *StyleManager, el: *Element, comptime side: Side) Margin {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ .length = .{ .fraction = 0 } };
+    // One value: a position walk reads this for every box it passes
+    const length = self.geometry.ownProp(self.arena.allocator(), el, "margin_" ++ @tagName(side), self.frame);
+    if (length.unit == .auto) {
+        return .auto;
+    }
+    if (length.percentage()) |percent| {
+        return .{ .length = percent };
+    }
+    const margin_id: properties.Id = switch (side) {
+        .top => .@"margin-top",
+        .right => .@"margin-right",
+        .bottom => .@"margin-bottom",
+        .left => .@"margin-left",
+    };
+    if (length.unit == .expr) {
+        return .{ .length = self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 } };
+    }
+    return .{ .length = .{ .fraction = 0, .px = self.resolveDeclared(el, length, margin_id) orelse 0 } };
+}
+
+/// How many of el's left and right margins are auto: none on a box that
+/// takes no margins (display: contents, a table's cell, row or row group).
+pub fn autoMargins(self: *StyleManager, el: *Element) u2 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return 0;
+    if (self.takesMargins(el) == false) {
+        return 0;
+    }
+    const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
+    return @as(u2, @intFromBool(left.unit == .auto)) + @intFromBool(right.unit == .auto);
+}
+
+/// el's top and bottom margins, from one read: a flow walk asks for every
+/// child. An auto one is 0 (layout.Anchor handles a positioned box's), and so
+/// are both on a plain inline box, whose margins don't move its line (CSS 2
+/// §10.6.1), or a box that takes no margins.
+pub fn blockMargins(self: *StyleManager, el: *Element) [2]Percent {
+    self.assertOwns(el);
+    const none: [2]Percent = .{ .{ .fraction = 0 }, .{ .fraction = 0 } };
+    self.rebuildIfDirty() catch return none;
+    const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
+    if (top.isNone() and bottom.isNone()) {
+        return none;
+    }
+    if (self.visibilityProps(el).box == .inline_level and el.getTag().isReplacedOrControl() == false) {
+        return none;
+    }
+    if (self.takesMargins(el) == false) {
+        return none;
+    }
+    var result = none;
+    inline for (.{ top, bottom }, .{ Side.top, Side.bottom }, 0..) |length, side, i| {
+        if (length.unit != .auto) {
+            result[i] = if (length.unit == .expr)
+                self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 }
+            else
+                length.percentage() orelse .{ .fraction = 0, .px = self.resolveDeclared(el, length, @field(properties.Id, "margin-" ++ @tagName(side))) orelse 0 };
+        }
+    }
+    return result;
+}
+
+/// Start and end `scroll-padding-*` offsets in px on `axis` for scroll
+/// container `el` (clamped >= 0; percentages resolved against `port_size`).
+pub fn scrollPadding(self: *StyleManager, el: *Element, comptime axis: Element.Axis, port_size: f64) [2]f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ 0, 0 };
+    const ids: [2]properties.Id = switch (axis) {
+        .height => .{ .@"scroll-padding-top", .@"scroll-padding-bottom" },
+        .width => .{ .@"scroll-padding-left", .@"scroll-padding-right" },
+    };
+    var out: [2]f64 = .{ 0, 0 };
+    for (ids, &out) |id, *slot| {
+        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "auto") or std.ascii.eqlIgnoreCase(trimmed, Var.invalid)) {
+            continue;
+        }
+        const length = Length.parseEdge(trimmed);
+        const px = if (length.unit == .expr)
+            Calc.eval(trimmed, self, el, port_size) orelse 0
+        else if (length.percentage()) |percent|
+            percent.of(port_size)
+        else
+            length.resolve(self, el) orelse 0;
+        slot.* = @max(0, px);
+    }
+    return out;
+}
+
+/// Start and end `scroll-margin-*` offsets in px on `axis` for target `el`.
+pub fn scrollMargin(self: *StyleManager, el: *Element, comptime axis: Element.Axis) [2]f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ 0, 0 };
+    const ids: [2]properties.Id = switch (axis) {
+        .height => .{ .@"scroll-margin-top", .@"scroll-margin-bottom" },
+        .width => .{ .@"scroll-margin-left", .@"scroll-margin-right" },
+    };
+    var out: [2]f64 = .{ 0, 0 };
+    for (ids, &out) |id, *slot| {
+        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
+        const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
+        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, Var.invalid)) {
+            continue;
+        }
+        const length = Length.parseMargin(trimmed);
+        slot.* = if (length.unit == .expr)
+            Calc.eval(trimmed, self, el, null) orelse 0
+        else
+            length.resolve(self, el) orelse 0;
+    }
+    return out;
+}
+
+const SelfAlignment = enum(u3) {
+    auto,
+    stretch,
+    start, // and what isn't modelled: baseline
+    center,
+    end,
+    // Like start when the item is larger than its container
+    safe_center,
+    safe_end,
+
+    const keywords: std.StaticStringMapWithEql(SelfAlignment, std.static_string_map.eqlAsciiIgnoreCase) = .initComptime(.{
+        .{ "auto", .auto },
+        .{ "normal", .stretch },
+        .{ "stretch", .stretch },
+        .{ "legacy", .stretch },
+        .{ "center", .center },
+        .{ "end", .end },
+        .{ "flex-end", .end },
+        .{ "self-end", .end },
     });
+
+    fn parse(value: []const u8) SelfAlignment {
+        var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+        var keyword = it.next() orelse return .start;
+        const safe = std.ascii.eqlIgnoreCase(keyword, "safe");
+        if (safe or std.ascii.eqlIgnoreCase(keyword, "unsafe")) {
+            keyword = it.next() orelse return .start;
+        }
+        const alignment = keywords.get(keyword) orelse return .start;
+        if (safe) {
+            return switch (alignment) {
+                .center => .safe_center,
+                .end => .safe_end,
+                else => alignment,
+            };
+        }
+        return alignment;
+    }
+};
+
+// A place-* shorthand's two values, the block axis's first: one alone is both
+fn placeParts(value: []const u8) [2][]const u8 {
+    var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+    while (it.next()) |token| {
+        for ([_][]const u8{ "safe", "unsafe", "first", "last" }) |modifier| {
+            if (std.ascii.eqlIgnoreCase(token, modifier)) break;
+        } else {
+            const rest = std.mem.trim(u8, value[it.index..], &std.ascii.whitespace);
+            return .{ value[0..it.index], if (rest.len == 0) value[0..it.index] else rest };
+        }
+    }
+    return .{ value, value };
+}
+
+/// justify-self or justify-items: SelfAlignment, and the sides that only
+/// exist across.
+const InlineAlignment = packed struct(u5) {
+    to: To,
+    // Like start when the item is larger than its area
+    safe: bool = false,
+
+    const To = enum(u4) { auto, stretch, start, center, end, self_start, self_end, left, right };
+
+    const keywords: std.StaticStringMapWithEql(To, std.static_string_map.eqlAsciiIgnoreCase) = .initComptime(.{
+        .{ "auto", .auto },
+        .{ "normal", .stretch },
+        .{ "stretch", .stretch },
+        .{ "center", .center },
+        .{ "end", .end },
+        .{ "flex-end", .end },
+        .{ "self-start", .self_start },
+        .{ "self-end", .self_end },
+        .{ "left", .left },
+        .{ "right", .right },
+        // `last baseline`, which isn't modelled
+        .{ "last", .end },
+    });
+
+    fn parse(value: []const u8) InlineAlignment {
+        var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+        var keyword = it.next() orelse return .{ .to = .start };
+        const safe = std.ascii.eqlIgnoreCase(keyword, "safe");
+        if (safe or std.ascii.eqlIgnoreCase(keyword, "unsafe")) {
+            keyword = it.next() orelse return .{ .to = .start };
+        }
+        if (std.ascii.eqlIgnoreCase(keyword, "legacy")) {
+            // Alone, or with left, right or center
+            keyword = it.next() orelse "normal";
+        }
+        return .{ .to = keywords.get(keyword) orelse .start, .safe = safe };
+    }
+
+    // Whether the item is as wide as its content, not its area
+    fn fits(self: InlineAlignment) bool {
+        return self.to != .stretch and self.to != .auto;
+    }
+};
+
+/// Where a flex row, or a grid's area, puts one of its items on the cross axis,
+/// when it isn't at the top (see layout.crossShift).
+pub const CrossPlace = struct {
+    row: *Element, // its box parent
+    wraps: bool,
+    // The fraction of the free space above the item
+    above: f64,
+    // Not when there's none: the item overflows at the bottom only
+    safe: bool,
+};
+
+/// Null for one at the top, or that isn't a flex row's or a grid's child.
+pub fn crossPlace(self: *StyleManager, el: *Element) ?CrossPlace {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const own = self.visibilityProps(el);
+    if (own.item_of == .none or own.box == .contents or own.display == .none) {
+        return null;
+    }
+    const row = self.boxParent(el) orelse return null;
+    const row_props = self.visibilityProps(row);
+    if (own.item_of != .row and (row_props.display != .grid or own.position.outOfFlow())) {
+        return null;
+    }
+    if (own.position.outOfFlow() == false) {
+        // An auto margin takes the free space before the alignment does
+        const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
+        if (top.unit == .auto or bottom.unit == .auto) {
+            if (top.unit != .auto) {
+                return null;
+            }
+            return .{ .row = row, .wraps = row_props.flex_wrap, .above = if (bottom.unit == .auto) 0.5 else 1, .safe = true };
+        }
+    }
+    const alignment = if (own.align_self == .auto) row_props.align_items else own.align_self;
+    return .{
+        .row = row,
+        .wraps = row_props.flex_wrap,
+        .above = switch (alignment) {
+            .auto, .stretch, .start => return null,
+            .center, .safe_center => 0.5,
+            .end, .safe_end => 1,
+        },
+        .safe = alignment == .safe_center or alignment == .safe_end,
+    };
+}
+
+/// What el's box parent makes of its height when el is one of its flex or
+/// grid items: a column sizes its items together (layout.sizeColumn), a row
+/// stretches one to its height, a wrapping row to its line's and a grid to its
+/// own rows', by align-self (auto: the parent's align-items), unless an auto
+/// top or bottom margin takes the free space. Every boxHeight asks (see
+/// setFlexHeight): the parent's props come first, and el's only for a flex or
+/// grid container's child.
+pub const FlexHeight = enum(u8) {
+    // Not asked yet (see CachedHeights)
+    unknown,
+    none,
+    column,
+    row,
+    line,
+    // A grid's item, which stretches to its area
+    cell,
+    // or is a percentage of it
+    cell_percent,
+
+    // Whether its height is its own, or what sizes it caches it: the ones from
+    // `line` on are finished when they're read (see layout.boxHeight)
+    pub inline fn isNatural(self: FlexHeight) bool {
+        return @backingInt(self) < @backingInt(FlexHeight.line);
+    }
+
+    pub fn inCell(self: FlexHeight) bool {
+        return self == .cell or self == .cell_percent;
+    }
+};
+
+pub fn flexHeight(self: *StyleManager, el: *Element) FlexHeight {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .none;
+    // boxParent, keeping the props it reads
+    var next = el.asNode().flatTreeParentElement(self.frame);
+    const row_props = while (next) |p| : (next = p.asNode().flatTreeParentElement(self.frame)) {
+        const props = self.visibilityProps(p);
+        if (boxGenerated(p, props)) {
+            break props;
+        }
+    } else return .none;
+    if (row_props.display != .flex and row_props.display != .grid) {
+        return .none;
+    }
+    const own = self.visibilityProps(el);
+    if (own.position.outOfFlow() or own.box == .contents or own.display == .none) {
+        return .none;
+    }
+    if (row_props.display == .grid) {
+        const height = self.geometry.ownProp(self.arena.allocator(), el, "height", self.frame);
+        if (height.percentage() != null) {
+            return .cell_percent;
+        }
+        if (height.unit != .auto) {
+            return .none;
+        }
+    } else if (row_props.flex_column) {
+        return .column;
+    }
+    var stretches = switch (own.align_self) {
+        .auto => row_props.align_items == .stretch,
+        .stretch => true,
+        else => false,
+    };
+    if (stretches) {
+        const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
+        stretches = top.unit != .auto and bottom.unit != .auto;
+    }
+    if (row_props.display == .grid) {
+        const geometry = self.geometryProps(el);
+        if (geometry.height.percentage() != null or (geometry.height.unit == .expr and self.heightPercent(el) != null)) {
+            return .grid_percent;
+        }
+        if (stretches and geometry.height.unit == .auto and geometry.aspect_ratio.isNone()) {
+            return .grid_stretch;
+        }
+        return if (geometry.min_height.percentage() != null or geometry.max_height.percentage() != null or geometry.min_height.unit == .expr or geometry.max_height.unit == .expr) .grid_limits else .none;
+    }
+    if (stretches == false) {
+        return .none;
+    }
+    if (row_props.display == .grid) {
+        return if (self.keepsNaturalHeight(el)) .none else .cell;
+    }
+    return if (row_props.flex_wrap) .line else .row;
+}
+
+// Whether a grid's area doesn't stretch el (CSS Grid 1 §6.2): one with a ratio,
+// or replaced. TODO: `stretch` itself does.
+fn keepsNaturalHeight(self: *StyleManager, el: *Element) bool {
+    const tag = el.getTag();
+    return (tag.isReplacedOrControl() and tag != .button) or self.aspectRatio(el) != null;
+}
+
+/// A percentage height, of the containing block's when that's definite
+/// (see layout.definiteHeight)
+pub fn heightPercent(self: *StyleManager, el: *Element) ?Percent {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const h = self.geometry.ownProp(self.arena.allocator(), el, "height", self.frame);
+    if (h.percentage()) |p| return p;
+    if (h.unit == .expr) {
+        if (self.evalMathLinear(el, .height)) |p| {
+            if (p.fraction != 0) return p;
+        }
+    }
+    return null;
+}
+
+/// What places a flex row's free space.
+pub const FlexRow = struct {
+    wraps: bool,
+    justify: Justify, // never start, end, left or right
+    // Its items go from its right edge to its left one: direction: rtl or
+    // row-reverse, but not both
+    reversed: bool,
+};
+
+pub fn flexRow(self: *StyleManager, el: *Element) ?FlexRow {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const visibility = self.visibilityProps(el);
+    if (visibility.display != .flex or visibility.flex_column) {
+        return null;
+    }
+    const reverse = visibility.flex_reverse;
+    const reversed = visibility.rtl != reverse;
+    return .{
+        .wraps = visibility.flex_wrap,
+        .justify = switch (visibility.justify) {
+            .start => if (reverse) .flex_end else .flex_start,
+            .end => if (reverse) .flex_start else .flex_end,
+            .left => if (reversed) .flex_end else .flex_start,
+            .right => if (reversed) .flex_start else .flex_end,
+            .stretch => .flex_start,
+            else => |justify| justify,
+        },
+        .reversed = reversed,
+    };
+}
+
+/// What places a flex column's free space, when its items' auto margins
+/// don't take it (see layout.mainShift). Null for a box that isn't one.
+pub fn flexColumnJustify(self: *StyleManager, el: *Element) ?Justify {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const visibility = self.visibilityProps(el);
+    if (visibility.display != .flex or visibility.flex_column == false) {
+        return null;
+    }
+    return switch (visibility.justify) {
+        // left and right aren't on this axis: they're start
+        .start, .left, .right, .stretch => .flex_start,
+        .end => .flex_end,
+        else => |justify| justify,
+    };
+}
+
+pub const AutoBlockMargins = struct {
+    top: bool = false,
+    bottom: bool = false,
+
+    pub fn count(self: AutoBlockMargins) f64 {
+        return @floatFromInt(@as(u2, @intFromBool(self.top)) + @intFromBool(self.bottom));
+    }
+};
+
+/// Which of el's top and bottom margins are auto: in a flex column, they
+/// take its free space (see layout.mainShift).
+pub fn autoBlockMargins(self: *StyleManager, el: *Element) AutoBlockMargins {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{};
+    if (self.takesMargins(el) == false) {
+        return .{};
+    }
+    const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
+    return .{ .top = top.unit == .auto, .bottom = bottom.unit == .auto };
+}
+
+/// el's left and right margins: what it takes on its line beyond its width,
+/// an auto one 0. Like margin, from one read: a line walk asks for every
+/// sibling.
+pub fn inlineMarginSides(self: *StyleManager, el: *Element) [2]Percent {
+    var sides: [2]Percent = @splat(.{ .fraction = 0 });
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return sides;
+    const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
+    if (left.isNone() and right.isNone()) {
+        return sides;
+    }
+    inline for (.{ left, right }, .{ Side.left, Side.right }, 0..) |length, side, i| {
+        if (length.percentage()) |percent| {
+            sides[i] = percent;
+        } else if (length.unit == .expr) {
+            sides[i] = self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 };
+        } else {
+            sides[i].px = length.resolve(self, el) orelse 0;
+        }
+    }
+    return sides;
+}
+
+/// The nearest element to el that generates a box, or `el` itself it it does
+pub fn boxElement(self: *StyleManager, el: *Element) ?*Element {
+    self.assertOwns(el);
+    if (self.generatesBox(el)) {
+        return el;
+    }
+    return self.boxParent(el);
+}
+
+/// The nearest ancestor that generates a box
+pub fn boxParent(self: *StyleManager, el: *Element) ?*Element {
+    var parent = el.asNode().flatTreeParentElement(self.frame);
+    while (parent) |p| : (parent = p.asNode().flatTreeParentElement(self.frame)) {
+        if (self.generatesBox(p)) {
+            return p;
+        }
+    }
+    return null;
+}
+
+pub fn generatesBox(self: *StyleManager, el: *Element) bool {
+    return boxGenerated(el, self.visibilityProps(el));
+}
+
+fn boxGenerated(el: *Element, props: Visibility.Computed) bool {
+    if (props.box != .contents) {
+        return true;
+    }
+    const parent = el.asNode().parentNode() orelse return false;
+    // if we're at the root, and we have `display: contents`, we still force a block
+    return parent._type == .document;
+}
+
+/// The nearest ancestor whose width el's percentages and fill resolve
+/// against; null for the viewport. A plain inline box is skipped: a block
+/// inside a span sizes off the block around the span. An absolutely
+/// positioned box sizes off its nearest positioned ancestor, a fixed one
+/// off the viewport.
+pub fn containingBlock(self: *StyleManager, el: *Element) ?*Element {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return self.boxParent(el);
+    switch (self.visibilityProps(el).position) {
+        .fixed => return null,
+        .absolute => {
+            if (el.hasAttributeInterned("popover") and popover.isOpen(el, self.frame)) return null;
+            var current = self.boxParent(el);
+            while (current) |c| : (current = self.boxParent(c)) {
+                if (self.visibilityProps(c).position != .static) {
+                    return c;
+                }
+            }
+            return null;
+        },
+        .static, .relative, .sticky => {},
+    }
+    return self.blockContainer(self.boxParent(el) orelse return null);
+}
+
+/// el, if it's a block container (anything but a plain inline box), else
+/// its containing block. Text in el wraps at this box's width.
+pub fn blockContainer(self: *StyleManager, el: *Element) ?*Element {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return el;
+    var current: ?*Element = el;
+    while (current) |c| : (current = self.boxParent(c)) {
+        if (self.plainInline(c) == false) {
+            return c;
+        }
+    }
+    return null;
+}
+
+/// A plain inline box, like <span> or <b>: text runs through it on the same
+/// line, with no box boundary of its own.
+pub fn isPlainInline(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.plainInline(el);
+}
+
+/// An atomic inline-level box (`inline-block`, `inline-flex`, `inline-grid`,
+/// `inline-table`, or an inline replaced/control element) in normal flow.
+pub fn isAtomicInline(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    const vis = self.visibilityProps(el);
+    if (vis.position.outOfFlow() or vis.floated or vis.display == .none) {
+        return false;
+    }
+    return vis.box == .atomic_inline or (vis.box == .inline_level and el.getTag().isReplacedOrControl());
+}
+
+fn plainInline(self: *StyleManager, el: *Element) bool {
+    const vis = self.visibilityProps(el);
+    if (vis.box != .inline_level or el.getTag().isReplacedOrControl()) {
+        return false;
+    }
+    // Floats and out-of-flow boxes are blockified (flex and grid items
+    // already are, see Visibility.Computed.resolve)
+    return vis.position.outOfFlow() == false and vis.floated == false;
+}
+
+/// The children lay out side by side: a flex row, a grid or a table row.
+/// Elsewhere block children stack and only inline-level ones share a line.
+pub fn laysOutInRow(self: *StyleManager, el: *Element) bool {
+    return switch (self.childFlow(el)) {
+        .block, .in_grid => false,
+        .row, .grid => true,
+    };
+}
+
+pub const ChildFlow = enum {
+    // blocks stack, line-level boxes share a line
+    block,
+    // every child on one line: a flex row, a table row
+    row,
+    // a grid's items, in its columns: one after the other, wrapping onto the
+    // next row, or where GridLayout puts them (see gridPlaced)
+    grid,
+    // none: a display: contents child of a grid, whose children are in its rows
+    in_grid,
+};
+
+/// Whether el's text wraps at el's own width: anything but an inline box,
+/// whose text wraps with its line (see layout.contentHeight).
+pub fn wrapsOwnText(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return switch (self.visibilityProps(el).box) {
+        .inline_level, .contents => false,
+        .atomic_inline, .block_level, .table, .table_row, .table_row_group, .table_cell => true,
+    };
+}
+
+/// How el lays its children out (see layout.Flow).
+// Inline: Flow.of and contentWidth read it for every box, and LLVM stops
+// inlining it once contentsFlow is called from it (flex +0.4%)
+pub inline fn childFlow(self: *StyleManager, el: *Element) ChildFlow {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .block;
+    const vis = self.visibilityProps(el);
+    return switch (vis.display) {
+        .flex => if (vis.flex_column) .block else .row,
+        .grid => switch (self.gridFlow(el)) {
+            .stack => .block,
+            .wrap => .grid,
+        },
+        else => switch (vis.box) {
+            .table_row => .row,
+            .contents => self.contentsFlow(el),
+            else => .block,
+        },
+    };
+}
+
+// A display: contents element's ChildFlow, from its box parent's
+noinline fn contentsFlow(self: *StyleManager, el: *Element) ChildFlow {
+    const parent = self.boxParent(el) orelse return .block;
+    const vis = self.visibilityProps(parent);
+    if (vis.display == .flex and vis.flex_column == false) {
+        return .row;
+    }
+    return if (vis.display == .grid) .in_grid else .block;
+}
+
+/// Horizontal cross-axis shift of a `flex-direction: column` item (factor of
+/// free width, 0 when aligned to the physical left or when auto margins take
+/// the free space). Accounts for RTL flipping `start`/`end`.
+pub const ColumnCrossShift = struct {
+    column: *Element,
+    factor: f64,
+    safe: bool,
+};
+
+pub fn flexColumnCrossShift(self: *StyleManager, el: *Element) ?ColumnCrossShift {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    const own = self.visibilityProps(el);
+    if (own.item_of != .other or own.position.outOfFlow() or boxGenerated(el, own) == false) {
+        return null;
+    }
+    const column = self.boxParent(el) orelse return null;
+    const col_props = self.visibilityProps(column);
+    if (col_props.display != .flex or col_props.flex_column == false) {
+        return null;
+    }
+    const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
+    if (left.unit == .auto or right.unit == .auto) {
+        return null;
+    }
+    const alignment = if (own.align_self == .auto) col_props.align_items else own.align_self;
+    const is_rtl = col_props.rtl;
+    const factor: f64 = switch (alignment) {
+        .auto, .stretch, .start => if (is_rtl) 1 else return null,
+        .center, .safe_center => 0.5,
+        .end, .safe_end => if (is_rtl) return null else 1,
+    };
+    return .{
+        .column = column,
+        .factor = factor,
+        .safe = alignment == .safe_center or alignment == .safe_end,
+    };
+}
+
+/// Whether `el` is a CSS grid container (`display: grid` or `inline-grid`).
+pub fn isGridContainer(self: *StyleManager, el: *Element) bool {
+    return self.isGrid(el);
+}
+
+const GridFlow = enum {
+    // one column: the items stack, like blocks
+    stack,
+    // the items fill the columns, then wrap onto the next row (see
+    // layout.Flow). grid-auto-flow: column is this too, with a column for each
+    // item. TODO: its rows, when grid-template-rows has several.
+    wrap,
+};
+
+/// The grid whose columns size el, an in-flow item: a wrapping one
+/// (ChildFlow.grid), or one with a single column that declares its size.
+pub fn gridOf(self: *StyleManager, el: *Element) ?*Element {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    // Most boxes aren't an item: before looking for the grid
+    const vis = self.visibilityProps(el);
+    if (vis.item_of != .other or vis.position.outOfFlow()) {
+        return null;
+    }
+    const grid = self.boxParent(el) orelse return null;
+    if (self.visibilityProps(grid).display != .grid) {
+        return null;
+    }
+    return switch (self.gridFlow(grid)) {
+        .wrap => grid,
+        .stack => if (self.gridTracks(grid).sized) grid else null,
+    };
+}
+
+pub fn gridItemFits(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    // Every block in normal flow asks: most aren't a grid's or a flex column's
+    const vis = self.visibilityProps(el);
+    if (vis.item_of != .other or boxGenerated(el, vis) == false or vis.position.outOfFlow()) {
+        return false;
+    }
+    const parent = self.boxParent(el) orelse return false;
+    if (self.visibilityProps(parent).display != .grid) {
+        return false;
+    }
+    return self.justifyIn(self.gridProps(el), parent).fits();
+}
+
+fn justifyIn(self: *StyleManager, item: Grid.Computed, grid: *Element) InlineAlignment {
+    return if (item.justify_self.to == .auto) self.gridProps(grid).justify_items else item.justify_self;
+}
+
+/// Where a grid puts an item in its area, across (see layout.gridItemLeft).
+pub const InlinePlace = struct {
+    // The fraction of the area's free space left of the item
+    before: f64 = 0,
+    // Like start when the item is larger than its area
+    safe: bool = false,
+    // The grid's columns go from its right edge to its left one
+    rtl: bool = false,
+    // The grid's gridTracks, and whether its childFlow is .grid
+    tracks: GridTracks = .{},
+    wraps: bool = false,
+};
+
+pub fn inlinePlace(self: *StyleManager, item: *Element, grid: *Element) InlinePlace {
+    self.assertOwns(item);
+    self.rebuildIfDirty() catch return .{};
+    // A position walk reads this for every item: one read of each
+    const own = self.grid.ownProp(self.arena.allocator(), item, "justify_self", self.frame);
+    const container = self.gridProps(grid);
+    const justify = if (own.to == .auto) container.justify_items else own;
+    const rtl = self.visibilityProps(grid).rtl;
+    const at_start: f64 = if (rtl) 1 else 0;
+    return .{
+        .before = switch (justify.to) {
+            .auto, .stretch, .start => at_start,
+            .end => 1 - at_start,
+            .center => 0.5,
+            .left => 0,
+            .right => 1,
+            .self_start => if (self.visibilityProps(item).rtl) 1 else 0,
+            .self_end => if (self.visibilityProps(item).rtl) 0 else 1,
+        },
+        .safe = justify.safe,
+        .rtl = rtl,
+        .tracks = self.tracksIn(grid, container),
+        .wraps = flowOf(container) == .wrap,
+    };
+}
+
+/// How much of the space around a grid item in its area goes before it: an
+/// auto margin takes it (CSS Grid 1 §10.1), or its alignment places it.
+/// `free` is what there is, less than 0 for an item that overflows.
+pub fn gridShift(self: *StyleManager, el: *Element, grid: *Element, comptime axis: Element.Axis, free: f64) f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return 0;
+    const before, const after = switch (axis) {
+        .width => self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame),
+        .height => self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame),
+    };
+    if (before.unit == .auto or after.unit == .auto) {
+        if (before.unit != .auto or free <= 0) {
+            return 0;
+        }
+        return if (after.unit == .auto) 0.5 else 1;
+    }
+    const alignment = switch (axis) {
+        .width => blk: {
+            const own = self.gridProps(el).justify_self;
+            break :blk if (own == .auto) self.gridProps(grid).justify_items else own;
+        },
+        .height => blk: {
+            const own = self.visibilityProps(el).align_self;
+            break :blk if (own == .auto) self.visibilityProps(grid).align_items else own;
+        },
+    };
+    return switch (alignment) {
+        .auto, .stretch, .start => 0,
+        .center => 0.5,
+        .end => 1,
+        .safe_center => if (free > 0) 0.5 else 0,
+        .safe_end => if (free > 0) 1 else 0,
+    };
+}
+
+/// Where a grid's tracks go in it on an axis: its justify-content (.width) or
+/// align-content (.height). Never flex_start, flex_end, left or right.
+pub fn gridAlignment(self: *StyleManager, el: *Element, comptime axis: Element.Axis) Justify {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .start;
+    return switch (axis) {
+        .width => self.visibilityProps(el).justify.inGrid(),
+        .height => self.gridProps(el).align_content.inGrid(),
+    };
+}
+
+pub const Alongside = enum {
+    // on a line of its own, at its parent's left (isBlockLevel)
+    block,
+    // after the boxes and text on its line
+    line,
+    // beside every sibling before it: a flex row's item, a table cell
+    row,
+    // in a grid's column (layout.gridItemLeft)
+    grid,
+    // beside the floats before it (layout.floatLeft)
+    float,
+};
+
+pub const Place = struct {
+    alongside: Alongside,
+    // The box el sits in: its parent, or past the display: contents ones it's
+    // in. Null for the root element.
+    parent: ?*Element,
+};
+
+/// Where el's left comes from.
+pub fn placeOf(self: *StyleManager, el: *Element) Place {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ .alongside = .line, .parent = el.asNode().flatTreeParentElement(self.frame) };
+    const box = self.boxParent(el);
+    return .{ .alongside = self.alongsideIn(el, box), .parent = box };
+}
+
+/// How el sits among its siblings, for its left (see Element.LineCursor):
+/// isFlexRowItem, isTableCell, isBlockLevel and its grid in one read of its
+/// props and its parent's.
+pub fn alongside(self: *StyleManager, el: *Element) Alongside {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .line;
+    return self.alongsideIn(el, self.boxParent(el));
+}
+
+inline fn alongsideIn(self: *StyleManager, el: *Element, box: ?*Element) Alongside {
+    const vis = self.visibilityProps(el);
+    // display: contents has no box to take out of the flow
+    if (vis.position.outOfFlow() and vis.box != .contents) {
+        return .line;
+    }
+    if (box) |parent| {
+        const parent_vis = self.visibilityProps(parent);
+        switch (parent_vis.display) {
+            .flex => if (parent_vis.flex_column == false) return .row,
+            // the grid places its own children (layout.Flow)
+            .grid => if (vis.box != .contents) return .grid,
+            .none, .other => {},
+        }
+    }
+    if (vis.floated and vis.box != .contents) {
+        return .float;
+    }
+    return switch (vis.box) {
+        .table_cell => .row,
+        .block_level, .table, .table_row, .table_row_group => .block,
+        .inline_level, .atomic_inline, .contents => .line,
+    };
+}
+
+/// How a grid places its items.
+fn gridFlow(self: *StyleManager, el: *Element) GridFlow {
+    return flowOf(self.gridProps(el));
+}
+
+fn flowOf(grid: Grid.Computed) GridFlow {
+    return if (grid.flow_column or fixedTracks(grid) >= 2 or grid.fills) .wrap else .stack;
+}
+
+pub const GridTracks = struct {
+    // tracks of a fixed count
+    tracks: u8 = 0,
+    // whether they declare sizes (see gridColumns), or share the width evenly
+    sized: bool = false,
+    // whether a repeat(auto-fill) or (auto-fit) adds as many more as fit (see
+    // gridFill), and the latter, whose empty ones at the end go
+    fills: bool = false,
+    fits: bool = false,
+    // grid-auto-flow: column, so as many more as its items need
+    flow_column: bool = false,
+};
+
+/// The columns of a grid whose items layout.Flow puts in them.
+pub fn gridTracks(self: *StyleManager, el: *Element) GridTracks {
+    return self.tracksIn(el, self.gridProps(el));
+}
+
+// tracksOf, for the grid itself: the only column of one without a template is its
+// content's width when justify-content places it
+fn tracksIn(self: *StyleManager, el: *Element, grid: Grid.Computed) GridTracks {
+    var tracks = tracksOf(grid);
+    if (tracks.sized == false and tracks.tracks == 0 and tracks.fills == false and self.visibilityProps(el).justify != .flex_start) {
+        tracks.sized = true;
+    }
+    return tracks;
+}
+
+fn tracksOf(grid: Grid.Computed) GridTracks {
+    return .{ .tracks = fixedTracks(grid), .sized = grid.sized or grid.flow_column, .fills = grid.fills, .fits = grid.fits, .flow_column = grid.flow_column };
+}
+
+// grid-template-areas makes the columns grid-template-columns doesn't
+fn fixedTracks(grid: Grid.Computed) u8 {
+    return @max(grid.tracks, grid.area_columns);
+}
+
+/// A column of a .wrap grid, its lengths in px
+pub const GridTrack = struct {
+    min: Size = .auto,
+    max: Size = .auto,
+
+    pub const Size = union(enum) {
+        auto,
+        min_content,
+        max_content,
+        px: f64,
+        // These two are never a min. An fr is a share of the space left.
+        fr: f64,
+        fit_content: f64,
+    };
+};
+
+/// How many columns a grid's repeat(auto-fill) or (auto-fit) adds in a grid that
+/// wide (CSS Grid 1 §7.2.3.2): once at least.
+pub fn gridFill(self: *StyleManager, el: *Element, width: f64, column_gap: f64) u32 {
+    const columns = self.gridTemplate(el).columns;
+    var others: f64 = 0;
+    var repeated: f64 = 0;
+    var track_idx: u32 = 0;
+    for (columns.entries[0..columns.len], columns.counts[0..columns.len], 0..) |entry, count, i| {
+        const track = self.gridTrack(el, entry, width, .{ .axis = .columns, .index = track_idx });
+        const size = switch (track.max) {
+            .px => |px| if (track.min == .px) @max(px, track.min.px) else px,
+            else => if (track.min == .px) track.min.px else 0,
+        };
+        if (i >= columns.fill_at and i < columns.fill_at + columns.fill_len) {
+            repeated += size + column_gap;
+        } else {
+            others += (size + column_gap) * @as(f64, @floatFromInt(count));
+        }
+        track_idx += count;
+    }
+    const times = if (repeated > 0) @floor((width + column_gap - others) / repeated + 1e-9) else 1;
+    return @as(u32, @intFromFloat(std.math.clamp(times, 1, max_fill))) * columns.fill_len;
+}
+
+// No grid has more columns than this, as Chrome
+const max_fill = 1_000_000;
+
+const GridTrackExprCtx = struct {
+    axis: enum { columns, rows, auto_columns, auto_rows },
+    index: u32,
+};
+
+/// The sizes of a grid's columns, `before` of them implicit ones before the first
+/// it declares, and `fill` of those repeat()'s (see gridFill). A percentage is of
+/// `width`, or auto when that's what they size.
+pub fn gridColumns(self: *StyleManager, el: *Element, before: u32, fill: u32, width: ?f64, result: []GridTrack) void {
+    const template = self.gridTemplate(el);
+    const auto = self.gridTrack(el, template.auto_columns, width, .{ .axis = .auto_columns, .index = 0 });
+    const props = self.gridProps(el);
+    const declared = if (template.columns.len == 0) props.tracks else template.columns.count() + fill;
+    for (result, 0..) |*track, i| {
+        if (i < before or i - before >= declared) {
+            track.* = auto;
+        } else if (template.columns.len == 0) {
+            // Those whose sizes aren't known share the width
+            track.* = .{ .min = .{ .px = 0 }, .max = .{ .fr = 1 } };
+        } else {
+            const idx: u32 = @intCast(i - before);
+            track.* = self.gridTrack(el, template.columns.at(idx, fill), width, .{ .axis = .columns, .index = idx });
+        }
+    }
+}
+
+fn gridTrack(self: *StyleManager, el: *Element, track: GridTemplate.Track, width: ?f64, expr_ctx: GridTrackExprCtx) GridTrack {
+    return .{
+        .min = self.trackSize(el, track.min, width, expr_ctx, false),
+        .max = self.trackSize(el, track.max, width, expr_ctx, true),
+    };
+}
+
+/// Where a grid puts the space its rows leave: .flex_start when it stretches its
+/// auto ones instead.
+pub fn gridAlign(self: *StyleManager, el: *Element) Justify {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .flex_start;
+    return self.gridProps(el).align_content;
+}
+
+/// Where a grid puts the space its columns leave: .flex_start when it
+/// stretches its auto ones instead (normal), never left or right. TODO:
+/// Justify.parse gives flex-start that value too, and it doesn't stretch them.
+pub fn gridJustify(self: *StyleManager, el: *Element) Justify {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .flex_start;
+    const visibility = self.visibilityProps(el);
+    return switch (visibility.justify) {
+        .flex_end => .end,
+        .left => if (visibility.rtl) .end else .start,
+        .right => if (visibility.rtl) .start else .end,
+        else => |justify| justify,
+    };
+}
+
+fn trackSize(self: *StyleManager, el: *Element, size: GridTemplate.Size, width: ?f64, expr_ctx: GridTrackExprCtx, is_max: bool) GridTrack.Size {
+    var px: f64 = if (size.length.unit == .expr)
+        (self.evalGridTrackExpr(el, expr_ctx, is_max, width) orelse return .auto)
+    else if (size.length.percentage()) |percent|
+        percent.of(width orelse return .auto)
+    else
+        size.length.resolve(self, el) orelse 0;
+    if (size.within) {
+        px = @min(px, width orelse return .auto);
+    }
+    return switch (size.kind) {
+        .auto => .auto,
+        .min_content => .min_content,
+        .max_content => .max_content,
+        .length => .{ .px = @max(0, px) },
+        .fr => .{ .fr = size.length.value },
+        .fit_content => .{ .fit_content = @max(0, px) },
+    };
+}
+
+noinline fn evalGridTrackExpr(self: *StyleManager, el: *Element, ctx: GridTrackExprCtx, is_max: bool, percent_base: ?f64) ?f64 {
+    const arena = self.frame.local_arena;
+    const raw: []const u8 = switch (ctx.axis) {
+        .columns => blk: {
+            if (self.cascadedValue(arena, el, .@"grid-template-columns")) |v| break :blk v;
+            const sh = self.cascadedValue(arena, el, .@"grid-template") orelse self.cascadedValue(arena, el, .grid) orelse return null;
+            break :blk GridTemplate.Shorthand.parse(sh).columns orelse return null;
+        },
+        .rows => blk: {
+            if (self.cascadedValue(arena, el, .@"grid-template-rows")) |v| break :blk v;
+            const sh = self.cascadedValue(arena, el, .@"grid-template") orelse self.cascadedValue(arena, el, .grid) orelse return null;
+            break :blk GridTemplate.Shorthand.parse(sh).rows;
+        },
+        .auto_columns => self.cascadedValue(arena, el, .@"grid-auto-columns") orelse return null,
+        .auto_rows => self.cascadedValue(arena, el, .@"grid-auto-rows") orelse return null,
+    };
+    var remaining = ctx.index;
+    const token = findGridTrackToken(raw, &remaining) orelse return null;
+    const expr: []const u8 = blk: {
+        if (GridTemplate.arguments(token, "minmax")) |args| {
+            var depth: usize = 0;
+            const comma = for (args, 0..) |c, i| {
+                switch (c) {
+                    '(' => depth += 1,
+                    ')' => depth -|= 1,
+                    ',' => if (depth == 0) break i,
+                    else => {},
+                }
+            } else return null;
+            break :blk std.mem.trim(u8, if (is_max) args[comma + 1 ..] else args[0..comma], &std.ascii.whitespace);
+        }
+        if (GridTemplate.arguments(token, "fit-content")) |args| {
+            break :blk std.mem.trim(u8, args, &std.ascii.whitespace);
+        }
+        break :blk token;
+    };
+    return Calc.eval(expr, self, el, percent_base);
+}
+
+fn findGridTrackToken(raw: []const u8, remaining: *u32) ?[]const u8 {
+    var it: GridTemplate.TrackIterator = .{ .value = raw };
+    while (it.next()) |token| {
+        if (GridTemplate.arguments(token, "repeat")) |args| {
+            const comma = std.mem.findScalar(u8, args, ',') orelse return null;
+            const list = args[comma + 1 ..];
+            const count_str = std.mem.trim(u8, args[0..comma], &std.ascii.whitespace);
+            const times: u32 = std.fmt.parseInt(u32, count_str, 10) catch 1;
+            for (0..times) |_| {
+                if (findGridTrackToken(list, remaining)) |found| return found;
+            }
+            continue;
+        }
+        if (remaining.* == 0) return token;
+        remaining.* -= 1;
+    }
+    return null;
+}
+
+fn gridTemplate(self: *StyleManager, el: *Element) GridTemplate.Computed {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{};
+    return self.grid_template.ownProps(self.arena.allocator(), el, self.frame);
+}
+
+/// Where an item goes along one axis of its grid.
+pub const GridLines = struct {
+    // A line number, negative from the end; 0 for auto
+    start: i8 = 0,
+    end: i8 = 0,
+    // 0 for none
+    span: u8 = 0,
+    // Whether that line is named after an area the grid doesn't have: the first
+    // one past those it declares
+    start_unknown: bool = false,
+    end_unknown: bool = false,
+
+    fn isAuto(self: GridLines) bool {
+        return self.start == 0 and self.end == 0 and self.span <= 1;
+    }
+};
+
+/// Where a grid item's grid-column puts it, in a grid whose items aren't placed
+/// (see layout.hasOrder).
+pub fn gridColumn(self: *StyleManager, el: *Element) GridLines {
+    return linesOf(self.gridProps(el), "column");
+}
+
+fn linesOf(item: Grid.Computed, comptime axis: []const u8) GridLines {
+    return .{ .start = @field(item, axis ++ "_start"), .end = @field(item, axis ++ "_end"), .span = @field(item, axis ++ "_span") };
+}
+
+pub const GridItemPlace = struct {
+    column: GridLines,
+    row: GridLines,
+    order: i32,
+};
+
+/// Where a grid's item asks to be.
+pub fn gridItemPlace(self: *StyleManager, item: *Element, grid: *Element) GridItemPlace {
+    self.assertOwns(item);
+    self.rebuildIfDirty() catch return .{ .column = .{}, .row = .{}, .order = 0 };
+    const own = self.gridProps(item);
+    var place: GridItemPlace = .{ .column = linesOf(own, "column"), .row = linesOf(own, "row"), .order = own.order };
+    if (own.column_start_name == 0 and own.column_end_name == 0 and own.row_start_name == 0 and own.row_end_name == 0) {
+        return place;
+    }
+    const template = self.gridTemplate(grid);
+    inline for (.{ "column", "row" }) |axis| {
+        const lines = &@field(place, axis);
+        const names = &@field(template, axis ++ "_lines");
+        inline for (.{ "start", "end" }) |side| {
+            const name = @field(own, axis ++ "_" ++ side ++ "_name");
+            if (name != 0) {
+                const number = @field(lines, side);
+                if (template.line(axis, side, names, name, number)) |line| {
+                    @field(lines, side) = line;
+                } else {
+                    @field(lines, side) = 0;
+                    // Auto when it can be one that isn't held
+                    @field(lines, side ++ "_unknown") = template.areas.more == false and names.more == false;
+                }
+            }
+        }
+    }
+    return place;
+}
+
+/// Whether an item of `grid` can't be placed by only following the one before it
+/// (see layout.hasOrder): it has an order or a row, or needs a column the grid
+/// doesn't declare.
+pub fn needsPlacing(self: *StyleManager, item: *Element, grid: *Element) bool {
+    self.assertOwns(item);
+    self.rebuildIfDirty() catch return false;
+    const own = self.gridProps(item);
+    if (own.order != 0 or own.row_start != 0 or own.row_end != 0 or own.row_span > 1) {
+        return true;
+    }
+    if (own.column_start_name != 0 or own.column_end_name != 0 or own.row_start_name != 0 or own.row_end_name != 0) {
+        return true;
+    }
+    return self.columnNeedsPlacing(linesOf(own, "column"), grid);
+}
+
+/// needsPlacing for a ::before or ::after
+pub fn generatedNeedsPlacing(self: *StyleManager, box: *const GeneratedBox, grid: *Element) bool {
+    return box.row.isAuto() == false or self.columnNeedsPlacing(box.column, grid);
+}
+
+fn columnNeedsPlacing(self: *StyleManager, lines: GridLines, grid: *Element) bool {
+    if (lines.isAuto()) {
+        return false;
+    }
+    const container = self.gridProps(grid);
+    if (container.dense or container.flow_column) {
+        return true;
+    }
+    if (lines.start == 1 and lines.end == -1) {
+        return false;
+    }
+    if (container.fills or lines.start < 0 or lines.end < 0) {
+        // How many columns there are follows the grid's width
+        return true;
+    }
+    const columns: i32 = @max(1, fixedTracks(container));
+    const span: i32 = @max(1, lines.span);
+    if (lines.start != 0) {
+        return @max(lines.start + span - 1, @as(i32, lines.end) - 1) > columns or (lines.end != 0 and lines.end <= lines.start);
+    }
+    return lines.end - 1 > columns or span > columns or (lines.end != 0 and lines.end - span < 1);
+}
+
+/// How a grid's items are placed
+pub const GridAuto = struct {
+    // The rows it declares
+    rows: u32,
+    // Whether its rows have sizes (see gridRows)
+    sized_rows: bool,
+    by_column: bool,
+    dense: bool,
+};
+
+pub fn gridAuto(self: *StyleManager, el: *Element) GridAuto {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .{ .rows = 0, .sized_rows = false, .by_column = false, .dense = false };
+    const grid = self.gridProps(el);
+    return .{ .rows = @max(grid.rows, grid.area_rows), .sized_rows = grid.sized_rows or grid.sized_auto_rows, .by_column = grid.flow_column, .dense = grid.dense };
+}
+
+/// The sizes of a grid's rows, `before` of them implicit ones before the first
+/// it declares. A percentage is of `height`, or auto without one.
+pub fn gridRows(self: *StyleManager, el: *Element, before: u32, height: ?f64, result: []GridTrack) void {
+    const auto = self.gridAuto(el);
+    if (auto.sized_rows == false) {
+        @memset(result, .{});
+        return;
+    }
+    const template = self.gridTemplate(el);
+    // Once for auto-fill: TODO, as many as fit its height
+    const declared = @as(u32, template.rows.count()) + template.rows.fill_len;
+    for (result, 0..) |*track, i| {
+        const row = @as(i64, @intCast(i)) - before;
+        const size, const ctx: GridTrackExprCtx = if (row >= 0 and row < declared)
+            .{ template.rows.at(@intCast(row), template.rows.fill_len), .{ .axis = .rows, .index = @intCast(row) } }
+        else blk: {
+            // The ones after the declared rows go through grid-auto-rows' list
+            // from its start, the ones before from its end
+            const auto_i = if (row < 0) row else row - declared;
+            const total = template.auto_rows.count();
+            const idx: u32 = if (total == 0) 0 else @intCast(@mod(auto_i, total));
+            break :blk .{ template.auto_rows.around(auto_i), .{ .axis = .auto_rows, .index = idx } };
+        };
+        track.* = self.gridTrack(el, size, height, ctx);
+    }
+}
+
+/// Whether a percentage is among those
+pub fn gridRowsPercent(self: *StyleManager, el: *Element) bool {
+    if (self.gridAuto(el).sized_rows == false) {
+        return false;
+    }
+    const template = self.gridTemplate(el);
+    return template.rows.hasPercent() or template.auto_rows.hasPercent();
+}
+
+pub fn isGrid(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return self.visibilityProps(el).display == .grid;
+}
+
+pub const GridItem = struct {
+    column: GridLines,
+    // see gridItemFits
+    fits: bool,
+};
+
+/// gridColumn and gridItemFits for an item of `grid` (gridOf),
+/// from one read of its props.
+pub fn gridItem(self: *StyleManager, item: *Element, grid: *Element) GridItem {
+    self.assertOwns(item);
+    self.rebuildIfDirty() catch return .{ .column = .{}, .fits = false };
+    const props = self.gridProps(item);
+    return .{ .column = linesOf(props, "column"), .fits = self.justifyIn(props, grid).fits() };
+}
+
+/// Whether the margins of el's stacked children collapse where they meet
+/// (CSS 2 §8.3.1): not between a flex column's or a grid's items.
+pub fn collapsesMargins(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return true;
+    return switch (self.visibilityProps(el).display) {
+        .flex, .grid => false,
+        .none, .other => true,
+    };
+}
+
+/// Whether el's children are items: it's a flex or a grid container
+pub fn hasItems(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    return switch (self.visibilityProps(el).display) {
+        .flex, .grid => true,
+        .none, .other => false,
+    };
+}
+
+/// The gap between a flex or grid container's columns (.width) or its rows
+/// (.height), in px. A percentage is no gap: it's of the content box, which
+/// the gaps size.
+pub fn gap(self: *StyleManager, el: *Element, comptime axis: Element.Axis) f64 {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return 0;
+    switch (self.visibilityProps(el).display) {
+        .flex, .grid => {},
+        .none, .other => return 0,
+    }
+    const field = switch (axis) {
+        .width => "column_gap",
+        .height => "row_gap",
+    };
+    const id: properties.Id = switch (axis) {
+        .width => .@"column-gap",
+        .height => .@"row-gap",
+    };
+    const length = self.grid.ownProp(self.arena.allocator(), el, field, self.frame);
+    if (length.unit == .expr) {
+        return @max(0, self.evalMathExpr(el, id, null) orelse 0);
+    }
+    // a calc() can go below 0, a gap can't
+    return @max(0, length.resolve(self, el) orelse 0);
 }
 
 /// The outer box (margins included) of an in-flow `::before` or `::after`.
@@ -5743,8 +7552,8 @@ const PseudoLengths = struct {
 
     fn border(self: *const PseudoLengths, width_id: properties.Id, style_id: properties.Id) f64 {
         const raw_style = self.style_manager.cascadedPseudoValue(self.arena, self.el, self.pseudo, style_id) orelse return 0;
-        const styled = Border.Declared.parseBorderStyle(raw_style) orelse return 0;
-        if (!styled) return 0;
+        const trimmed_style = std.mem.trim(u8, raw_style, &std.ascii.whitespace);
+        if (Border.styleOf(.{ .text = trimmed_style }) != .line) return 0;
         const raw_width = self.style_manager.cascadedPseudoValue(self.arena, self.el, self.pseudo, width_id) orelse return 3;
         const trimmed = std.mem.trim(u8, raw_width, &std.ascii.whitespace);
         if (std.ascii.eqlIgnoreCase(trimmed, "thin")) return 1;
@@ -5777,1104 +7586,6 @@ const PseudoLengths = struct {
         return .{ .fraction = 0, .px = px };
     }
 };
-
-/// el's padding on an axis's start side (left, top): how far its content box
-/// sits inside its border box. A percentage is of the containing block's
-/// width, on both axes.
-pub fn paddingStart(self: *StyleManager, el: *Element, comptime axis: Element.Axis) Percent {
-    return self.paddingSide(el, switch (axis) {
-        .width => .left,
-        .height => .top,
-    });
-}
-
-/// el's padding on `side` (resolved from physical and logical declarations).
-pub fn paddingSide(self: *StyleManager, el: *Element, comptime side: Side) Percent {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .{ .fraction = 0 };
-    const start = self.geometry.ownProp(self.arena.allocator(), el, "padding_" ++ @tagName(side), self.frame);
-    if (start.isNone()) {
-        return .{ .fraction = 0 };
-    }
-    if (start.percentage()) |percent| {
-        return percent;
-    }
-    if (start.unit == .expr) {
-        const padding = self.sideExpression(el, "padding", side) orelse return .{ .fraction = 0 };
-        return if (padding.fraction != 0) padding else .{ .fraction = 0, .px = @max(0, padding.px) };
-    }
-    return .{ .fraction = 0, .px = @max(0, start.resolve(self, el) orelse 0) };
-}
-
-// A math expression in el's padding or margin on `side`: the physical
-// property's, or the logical one's that is the same side
-fn sideExpression(self: *StyleManager, el: *Element, comptime property: []const u8, comptime side: Side) ?Percent {
-    const start = @field(properties.Id, property ++ "-inline-start");
-    const end = @field(properties.Id, property ++ "-inline-end");
-    const ids = [_]properties.Id{
-        @field(properties.Id, property ++ "-" ++ @tagName(side)),
-        switch (side) {
-            .top => @field(properties.Id, property ++ "-block-start"),
-            .bottom => @field(properties.Id, property ++ "-block-end"),
-            .left => if (self.visibilityProps(el).rtl) end else start,
-            .right => if (self.visibilityProps(el).rtl) start else end,
-        },
-    };
-    for (ids) |id| {
-        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
-        const text = std.mem.trim(u8, raw, &std.ascii.whitespace);
-        if (Calc.isCalc(text)) {
-            if (Calc.evalLinear(text, self, el)) |value| {
-                return value;
-            }
-        }
-    }
-    return null;
-}
-
-/// One of el's margins. A length's percentage is of the containing block's
-/// width; auto takes the free space on its side.
-pub const Margin = union(enum) {
-    auto,
-    length: Percent,
-};
-
-pub fn margin(self: *StyleManager, el: *Element, comptime side: Side) Margin {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .{ .length = .{ .fraction = 0 } };
-    // One value: a position walk reads this for every box it passes
-    const length = self.geometry.ownProp(self.arena.allocator(), el, "margin_" ++ @tagName(side), self.frame);
-    if (length.unit == .auto) {
-        return .auto;
-    }
-    if (length.percentage()) |percent| {
-        return .{ .length = percent };
-    }
-    const margin_id: properties.Id = switch (side) {
-        .top => .@"margin-top",
-        .right => .@"margin-right",
-        .bottom => .@"margin-bottom",
-        .left => .@"margin-left",
-    };
-    if (length.unit == .expr) {
-        return .{ .length = self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 } };
-    }
-    return .{ .length = .{ .fraction = 0, .px = self.resolveDeclared(el, length, margin_id) orelse 0 } };
-}
-
-/// How many of el's left and right margins are auto: none on a box that
-/// takes no margins (display: contents, a table's cell, row or row group).
-pub fn autoMargins(self: *StyleManager, el: *Element) u2 {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return 0;
-    if (self.takesMargins(el) == false) {
-        return 0;
-    }
-    const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
-    return @as(u2, @intFromBool(left.unit == .auto)) + @intFromBool(right.unit == .auto);
-}
-
-/// el's top and bottom margins, from one read: a flow walk asks for every
-/// child. An auto one is 0 (layout.Anchor handles a positioned box's), and so
-/// are both on a plain inline box, whose margins don't move its line (CSS 2
-/// §10.6.1), or a box that takes no margins.
-pub fn blockMargins(self: *StyleManager, el: *Element) [2]Percent {
-    self.assertOwns(el);
-    const none: [2]Percent = .{ .{ .fraction = 0 }, .{ .fraction = 0 } };
-    self.rebuildIfDirty() catch return none;
-    const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
-    if (top.isNone() and bottom.isNone()) {
-        return none;
-    }
-    if (self.visibilityProps(el).box == .inline_level and el.getTag().isReplacedOrControl() == false) {
-        return none;
-    }
-    if (self.takesMargins(el) == false) {
-        return none;
-    }
-    var result = none;
-    inline for (.{ top, bottom }, .{ Side.top, Side.bottom }, 0..) |length, side, i| {
-        if (length.unit != .auto) {
-            result[i] = if (length.unit == .expr)
-                self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 }
-            else
-                length.percentage() orelse .{ .fraction = 0, .px = self.resolveDeclared(el, length, @field(properties.Id, "margin-" ++ @tagName(side))) orelse 0 };
-        }
-    }
-    return result;
-}
-
-/// Start and end `scroll-padding-*` offsets in px on `axis` for scroll
-/// container `el` (clamped >= 0; percentages resolved against `port_size`).
-pub fn scrollPadding(self: *StyleManager, el: *Element, comptime axis: Element.Axis, port_size: f64) [2]f64 {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .{ 0, 0 };
-    const ids: [2]properties.Id = switch (axis) {
-        .height => .{ .@"scroll-padding-top", .@"scroll-padding-bottom" },
-        .width => .{ .@"scroll-padding-left", .@"scroll-padding-right" },
-    };
-    var out: [2]f64 = .{ 0, 0 };
-    for (ids, &out) |id, *slot| {
-        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
-        const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
-        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, "auto") or std.ascii.eqlIgnoreCase(trimmed, Var.invalid)) {
-            continue;
-        }
-        const length = Length.parseEdge(trimmed);
-        const px = if (length.unit == .expr)
-            Calc.eval(trimmed, self, el, port_size) orelse 0
-        else if (length.percentage()) |percent|
-            percent.of(port_size)
-        else
-            length.resolve(self, el) orelse 0;
-        slot.* = @max(0, px);
-    }
-    return out;
-}
-
-/// Start and end `scroll-margin-*` offsets in px on `axis` for target `el`.
-pub fn scrollMargin(self: *StyleManager, el: *Element, comptime axis: Element.Axis) [2]f64 {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .{ 0, 0 };
-    const ids: [2]properties.Id = switch (axis) {
-        .height => .{ .@"scroll-margin-top", .@"scroll-margin-bottom" },
-        .width => .{ .@"scroll-margin-left", .@"scroll-margin-right" },
-    };
-    var out: [2]f64 = .{ 0, 0 };
-    for (ids, &out) |id, *slot| {
-        const raw = self.cascadedValue(self.frame.local_arena, el, id) orelse continue;
-        const trimmed = std.mem.trim(u8, raw, &std.ascii.whitespace);
-        if (trimmed.len == 0 or std.ascii.eqlIgnoreCase(trimmed, Var.invalid)) {
-            continue;
-        }
-        const length = Length.parseMargin(trimmed);
-        slot.* = if (length.unit == .expr)
-            Calc.eval(trimmed, self, el, null) orelse 0
-        else
-            length.resolve(self, el) orelse 0;
-    }
-    return out;
-}
-
-const SelfAlignment = enum(u3) {
-    auto,
-    stretch,
-    start, // and what isn't modelled: baseline
-    center,
-    end,
-    // Like start when the item is larger than its container
-    safe_center,
-    safe_end,
-
-    const keywords: std.StaticStringMapWithEql(SelfAlignment, std.static_string_map.eqlAsciiIgnoreCase) = .initComptime(.{
-        .{ "auto", .auto },
-        .{ "normal", .stretch },
-        .{ "stretch", .stretch },
-        .{ "legacy", .stretch },
-        .{ "center", .center },
-        .{ "end", .end },
-        .{ "flex-end", .end },
-        .{ "self-end", .end },
-    });
-
-    fn parse(value: []const u8) SelfAlignment {
-        var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-        var keyword = it.next() orelse return .start;
-        const safe = std.ascii.eqlIgnoreCase(keyword, "safe");
-        if (safe or std.ascii.eqlIgnoreCase(keyword, "unsafe")) {
-            keyword = it.next() orelse return .start;
-        }
-        const alignment = keywords.get(keyword) orelse return .start;
-        if (safe) {
-            return switch (alignment) {
-                .center => .safe_center,
-                .end => .safe_end,
-                else => alignment,
-            };
-        }
-        return alignment;
-    }
-};
-
-/// Where a flex row puts one of its items on the cross axis, when it isn't at
-/// the top (see layout.crossShift).
-pub const CrossPlace = struct {
-    row: *Element, // its box parent
-    wraps: bool,
-    // The fraction of the free space above the item
-    above: f64,
-    // Not when there's none: the item overflows at the bottom only
-    safe: bool,
-};
-
-/// Null for one at the top, or that isn't a flex row's child.
-pub fn crossPlace(self: *StyleManager, el: *Element) ?CrossPlace {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return null;
-    const own = self.visibilityProps(el);
-    if (own.item_of != .row or own.box == .contents or own.display == .none) {
-        return null;
-    }
-    const row = self.boxParent(el) orelse return null;
-    const row_props = self.visibilityProps(row);
-    if (own.position.outOfFlow() == false) {
-        // An auto margin takes the free space before the alignment does
-        const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
-        if (top.unit == .auto or bottom.unit == .auto) {
-            if (top.unit != .auto) {
-                return null;
-            }
-            return .{ .row = row, .wraps = row_props.flex_wrap, .above = if (bottom.unit == .auto) 0.5 else 1, .safe = true };
-        }
-    }
-    const alignment = if (own.align_self == .auto) row_props.align_items else own.align_self;
-    return .{
-        .row = row,
-        .wraps = row_props.flex_wrap,
-        .above = switch (alignment) {
-            .auto, .stretch, .start => return null,
-            .center, .safe_center => 0.5,
-            .end, .safe_end => 1,
-        },
-        .safe = alignment == .safe_center or alignment == .safe_end,
-    };
-}
-
-/// What el's box parent makes of its height when el is one of its flex or
-/// grid items: a column sizes its items together (layout.sizeColumn), a row
-/// stretches one to its height, a wrapping row to its line's and a grid to its
-/// own rows', by align-self (auto: the parent's align-items), unless an auto
-/// top or bottom margin takes the free space. Every boxHeight asks (see
-/// setFlexHeight): the parent's props come first, and el's only for a flex or
-/// grid container's child.
-pub const FlexHeight = enum(u8) {
-    // Not asked yet (see CachedHeights)
-    unknown,
-    none,
-    column,
-    row,
-    line,
-    // A grid's, where GridLayout sizes its rows (see layout.gridItemHeight):
-    // stretched to them, a percentage of them, or its own within limits that
-    // are
-    grid_stretch,
-    grid_percent,
-    grid_limits,
-
-    pub fn isGrid(self: FlexHeight) bool {
-        return switch (self) {
-            .grid_stretch, .grid_percent, .grid_limits => true,
-            .unknown, .none, .column, .row, .line => false,
-        };
-    }
-};
-
-pub fn flexHeight(self: *StyleManager, el: *Element) FlexHeight {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .none;
-    // boxParent, keeping the props it reads
-    var next = el.asNode().flatTreeParentElement(self.frame);
-    const row_props = while (next) |p| : (next = p.asNode().flatTreeParentElement(self.frame)) {
-        const props = self.visibilityProps(p);
-        if (boxGenerated(p, props)) {
-            break props;
-        }
-    } else return .none;
-    if (row_props.display != .flex and row_props.display != .grid) {
-        return .none;
-    }
-    const own = self.visibilityProps(el);
-    if (own.position.outOfFlow() or own.box == .contents or own.display == .none) {
-        return .none;
-    }
-    if (row_props.display == .flex and row_props.flex_column) {
-        return .column;
-    }
-    var stretches = switch (own.align_self) {
-        .auto => row_props.align_items == .stretch,
-        .stretch => true,
-        else => false,
-    };
-    if (stretches) {
-        const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
-        stretches = top.unit != .auto and bottom.unit != .auto;
-    }
-    if (row_props.display == .grid) {
-        const geometry = self.geometryProps(el);
-        if (geometry.height.percentage() != null or (geometry.height.unit == .expr and self.heightPercent(el) != null)) {
-            return .grid_percent;
-        }
-        if (stretches and geometry.height.unit == .auto and geometry.aspect_ratio.isNone()) {
-            return .grid_stretch;
-        }
-        return if (geometry.min_height.percentage() != null or geometry.max_height.percentage() != null or geometry.min_height.unit == .expr or geometry.max_height.unit == .expr) .grid_limits else .none;
-    }
-    if (stretches == false) {
-        return .none;
-    }
-    return if (row_props.flex_wrap) .line else .row;
-}
-
-/// A percentage height, of the containing block's when that's definite
-/// (see layout.definiteHeight)
-pub fn heightPercent(self: *StyleManager, el: *Element) ?Percent {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return null;
-    const h = self.geometry.ownProp(self.arena.allocator(), el, "height", self.frame);
-    if (h.percentage()) |p| return p;
-    if (h.unit == .expr) {
-        if (self.evalMathLinear(el, .height)) |p| {
-            if (p.fraction != 0) return p;
-        }
-    }
-    return null;
-}
-
-/// What places a flex row's free space.
-pub const FlexRow = struct {
-    wraps: bool,
-    justify: Justify, // never start, end, left or right
-    // Its items go from its right edge to its left one: direction: rtl or
-    // row-reverse, but not both
-    reversed: bool,
-};
-
-pub fn flexRow(self: *StyleManager, el: *Element) ?FlexRow {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return null;
-    const visibility = self.visibilityProps(el);
-    if (visibility.display != .flex or visibility.flex_column) {
-        return null;
-    }
-    const reverse = visibility.flex_reverse;
-    const reversed = visibility.rtl != reverse;
-    return .{
-        .wraps = visibility.flex_wrap,
-        .justify = switch (visibility.justify) {
-            .start => if (reverse) .flex_end else .flex_start,
-            .end => if (reverse) .flex_start else .flex_end,
-            .left => if (reversed) .flex_end else .flex_start,
-            .right => if (reversed) .flex_start else .flex_end,
-            .stretch => .flex_start,
-            else => |justify| justify,
-        },
-        .reversed = reversed,
-    };
-}
-
-/// What places a flex column's free space, when its items' auto margins
-/// don't take it (see layout.mainShift). Null for a box that isn't one.
-pub fn flexColumnJustify(self: *StyleManager, el: *Element) ?Justify {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return null;
-    const visibility = self.visibilityProps(el);
-    if (visibility.display != .flex or visibility.flex_column == false) {
-        return null;
-    }
-    return switch (visibility.justify) {
-        // left and right aren't on this axis: they're start
-        .start, .left, .right, .stretch => .flex_start,
-        .end => .flex_end,
-        else => |justify| justify,
-    };
-}
-
-pub const AutoBlockMargins = struct {
-    top: bool = false,
-    bottom: bool = false,
-};
-
-/// Which of el's top and bottom margins are auto: in a flex column, they
-/// take its free space (see layout.mainShift).
-pub fn autoBlockMargins(self: *StyleManager, el: *Element) AutoBlockMargins {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .{};
-    if (self.takesMargins(el) == false) {
-        return .{};
-    }
-    const top, const bottom = self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame);
-    return .{ .top = top.unit == .auto, .bottom = bottom.unit == .auto };
-}
-
-/// el's left and right margins: what it takes on its line beyond its width,
-/// an auto one 0. Like margin, from one read: a line walk asks for every
-/// sibling.
-pub fn inlineMarginSides(self: *StyleManager, el: *Element) [2]Percent {
-    var sides: [2]Percent = @splat(.{ .fraction = 0 });
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return sides;
-    const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
-    if (left.isNone() and right.isNone()) {
-        return sides;
-    }
-    inline for (.{ left, right }, .{ Side.left, Side.right }, 0..) |length, side, i| {
-        if (length.percentage()) |percent| {
-            sides[i] = percent;
-        } else if (length.unit == .expr) {
-            sides[i] = self.sideExpression(el, "margin", side) orelse .{ .fraction = 0 };
-        } else {
-            sides[i].px = length.resolve(self, el) orelse 0;
-        }
-    }
-    return sides;
-}
-
-/// The nearest element to el that generates a box, or `el` itself it it does
-pub fn boxElement(self: *StyleManager, el: *Element) ?*Element {
-    self.assertOwns(el);
-    if (self.generatesBox(el)) {
-        return el;
-    }
-    return self.boxParent(el);
-}
-
-/// The nearest ancestor that generates a box
-pub fn boxParent(self: *StyleManager, el: *Element) ?*Element {
-    var parent = el.asNode().flatTreeParentElement(self.frame);
-    while (parent) |p| : (parent = p.asNode().flatTreeParentElement(self.frame)) {
-        if (self.generatesBox(p)) {
-            return p;
-        }
-    }
-    return null;
-}
-
-pub fn generatesBox(self: *StyleManager, el: *Element) bool {
-    return boxGenerated(el, self.visibilityProps(el));
-}
-
-fn boxGenerated(el: *Element, props: Visibility.Computed) bool {
-    if (props.box != .contents) {
-        return true;
-    }
-    const parent = el.asNode().parentNode() orelse return false;
-    // if we're at the root, and we have `display: contents`, we still force a block
-    return parent._type == .document;
-}
-
-/// The nearest ancestor whose width el's percentages and fill resolve
-/// against; null for the viewport. A plain inline box is skipped: a block
-/// inside a span sizes off the block around the span. An absolutely
-/// positioned box sizes off its nearest positioned ancestor, a fixed one
-/// off the viewport.
-pub fn containingBlock(self: *StyleManager, el: *Element) ?*Element {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return self.boxParent(el);
-    switch (self.visibilityProps(el).position) {
-        .fixed => return null,
-        .absolute => {
-            if (el.hasAttributeInterned("popover") and popover.isOpen(el, self.frame)) return null;
-            var current = self.boxParent(el);
-            while (current) |c| : (current = self.boxParent(c)) {
-                if (self.visibilityProps(c).position != .static) {
-                    return c;
-                }
-            }
-            return null;
-        },
-        .static, .relative, .sticky => {},
-    }
-    return self.blockContainer(self.boxParent(el) orelse return null);
-}
-
-/// el, if it's a block container (anything but a plain inline box), else
-/// its containing block. Text in el wraps at this box's width.
-pub fn blockContainer(self: *StyleManager, el: *Element) ?*Element {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return el;
-    var current: ?*Element = el;
-    while (current) |c| : (current = self.boxParent(c)) {
-        if (self.plainInline(c) == false) {
-            return c;
-        }
-    }
-    return null;
-}
-
-/// A plain inline box, like <span> or <b>: text runs through it on the same
-/// line, with no box boundary of its own.
-pub fn isPlainInline(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    return self.plainInline(el);
-}
-
-/// An atomic inline-level box (`inline-block`, `inline-flex`, `inline-grid`,
-/// `inline-table`, or an inline replaced/control element) in normal flow.
-pub fn isAtomicInline(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    const vis = self.visibilityProps(el);
-    if (vis.position.outOfFlow() or vis.floated or vis.display == .none) {
-        return false;
-    }
-    return vis.box == .atomic_inline or (vis.box == .inline_level and el.getTag().isReplacedOrControl());
-}
-
-fn plainInline(self: *StyleManager, el: *Element) bool {
-    const vis = self.visibilityProps(el);
-    if (vis.box != .inline_level or el.getTag().isReplacedOrControl()) {
-        return false;
-    }
-    // Floats and out-of-flow boxes are blockified (flex and grid items
-    // already are, see Visibility.Computed.resolve)
-    return vis.position.outOfFlow() == false and vis.floated == false;
-}
-
-/// The children lay out side by side: a flex row, a grid or a table row.
-/// Elsewhere block children stack and only inline-level ones share a line.
-pub fn laysOutInRow(self: *StyleManager, el: *Element) bool {
-    return self.childFlow(el) != .block;
-}
-
-pub const ChildFlow = enum {
-    // blocks stack, line-level boxes share a line
-    block,
-    // every child on one line: a flex row, a table row
-    row,
-    // a grid's items, in its columns: one after the other, wrapping onto the
-    // next row, or where GridLayout puts them (see gridPlaced)
-    grid,
-};
-
-/// Whether el's text wraps at el's own width: anything but an inline box,
-/// whose text wraps with its line (see layout.contentHeight).
-pub fn wrapsOwnText(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    return switch (self.visibilityProps(el).box) {
-        .inline_level, .contents => false,
-        .atomic_inline, .block_level, .table, .table_row, .table_row_group, .table_cell => true,
-    };
-}
-
-/// How el lays its children out (see layout.Flow).
-// Inline: Flow.of and contentWidth read it for every box, and LLVM stops
-// inlining it once contentsFlow is called from it (flex +0.4%)
-pub inline fn childFlow(self: *StyleManager, el: *Element) ChildFlow {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .block;
-    const vis = self.visibilityProps(el);
-    return switch (vis.display) {
-        .flex => if (vis.flex_column) .block else .row,
-        .grid => if (self.gridStacks(el)) .block else .grid,
-        else => switch (vis.box) {
-            .table_row => .row,
-            .contents => self.contentsFlow(el),
-            else => .block,
-        },
-    };
-}
-
-// A display: contents element's ChildFlow, from its box parent's
-noinline fn contentsFlow(self: *StyleManager, el: *Element) ChildFlow {
-    const parent = self.boxParent(el) orelse return .block;
-    const vis = self.visibilityProps(parent);
-    if (vis.display == .flex and vis.flex_column == false) {
-        return .row;
-    }
-    return .block;
-}
-
-// Whether a grid's items stack, like blocks: it has one column, as wide as
-// it is, and lays them out one after the other.
-fn gridStacks(self: *StyleManager, el: *Element) bool {
-    const grid = self.gridProps(el);
-    return grid.tracks <= 1 and grid.fill_px == 0 and self.gridPlaced(el) == false;
-}
-
-/// Whether GridLayout lays a grid out, whole. The others are layout.Flow's:
-/// their items go one after the other into columns that no content sizes, and
-/// the rows are as tall as what's on them.
-pub fn gridPlaced(self: *StyleManager, el: *Element) bool {
-    if (self.layout_memo.gridPlaced(el)) |placed| {
-        return placed;
-    }
-    const placed = self.placesItems(el);
-    self.layout_memo.setGridPlaced(el, placed);
-    return placed;
-}
-
-fn placesItems(self: *StyleManager, grid: *Element) bool {
-    const props = self.gridProps(grid);
-    if (props.whole or props.flow_column or props.dense or
-        props.rows != .none or props.auto_rows != .none or props.auto_columns != .none or props.areas != .none)
-    {
-        return true;
-    }
-    switch (props.align_content.inGrid()) {
-        .start, .stretch => {},
-        else => return true,
-    }
-    const vis = self.visibilityProps(grid);
-    if (vis.justify != .stretch and props.leavesSpace()) {
-        return true;
-    }
-    if (vis.align_items != .start and vis.align_items != .stretch) {
-        return true;
-    }
-    if (vis.align_items == .stretch and (props.tracks > 1 or props.fill_px != 0)) {
-        return true;
-    }
-    if (props.justify_items != .stretch and props.justify_items != .auto and props.justify_items != .start) {
-        return true;
-    }
-    return self.anyPlacedIn(grid, props);
-}
-
-fn anyPlacedIn(self: *StyleManager, parent: *Element, grid: Grid.Computed) bool {
-    var next = parent.asNode().flatFirstChild(self.frame);
-    while (next) |node| : (next = node.flatNextSibling(self.frame)) {
-        if (self.isPlacedIn(node, grid)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Whether a grid's child, or one of a display: contents child's, goes where
-// layout.Flow doesn't put it
-fn isPlacedIn(self: *StyleManager, node: *Node, grid: Grid.Computed) bool {
-    const el = node.is(Element) orelse {
-        // Text makes an item, which layout.Flow has no column for
-        const text = node.is(Node.CData.Text) orelse return false;
-        return (grid.tracks > 1 or grid.fill_px != 0) and isAllWhitespace(text.ownData()) == false;
-    };
-    switch (self.flowRole(el)) {
-        .none, .out_of_flow => return false,
-        .block, .line, .float, .line_break => {},
-    }
-    if (self.flowsThrough(el)) {
-        return self.anyPlacedIn(el, grid);
-    }
-    const item = self.gridProps(el);
-    if (item.isPlaced(grid)) {
-        return true;
-    }
-    if (item.justify_self != .auto and item.justify_self != .stretch and item.justify_self != .start) {
-        return true;
-    }
-    const align_self = self.visibilityProps(el).align_self;
-    return align_self != .auto and align_self != .stretch and align_self != .start;
-}
-
-/// Whether `node`, new in a grid that wasn't gridPlaced or restyled there,
-/// makes it so.
-pub fn placesGrid(self: *StyleManager, node: *Node) bool {
-    const parent = node.flatTreeParentElement(self.frame) orelse return false;
-    const grid = self.boxElement(parent) orelse return false;
-    return self.visibilityProps(grid).display == .grid and self.isPlacedIn(node, self.gridProps(grid));
-}
-
-/// Horizontal cross-axis shift of a `flex-direction: column` item (factor of
-/// free width, 0 when aligned to the physical left or when auto margins take
-/// the free space). Accounts for RTL flipping `start`/`end`.
-pub const ColumnCrossShift = struct {
-    column: *Element,
-    factor: f64,
-    safe: bool,
-};
-
-pub fn flexColumnCrossShift(self: *StyleManager, el: *Element) ?ColumnCrossShift {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return null;
-    const own = self.visibilityProps(el);
-    if (own.item_of != .other or own.position.outOfFlow() or boxGenerated(el, own) == false) {
-        return null;
-    }
-    const column = self.boxParent(el) orelse return null;
-    const col_props = self.visibilityProps(column);
-    if (col_props.display != .flex or col_props.flex_column == false) {
-        return null;
-    }
-    const left, const right = self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame);
-    if (left.unit == .auto or right.unit == .auto) {
-        return null;
-    }
-    const alignment = if (own.align_self == .auto) col_props.align_items else own.align_self;
-    const is_rtl = col_props.rtl;
-    const factor: f64 = switch (alignment) {
-        .auto, .stretch, .start => if (is_rtl) 1 else return null,
-        .center, .safe_center => 0.5,
-        .end, .safe_end => if (is_rtl) return null else 1,
-    };
-    return .{
-        .column = column,
-        .factor = factor,
-        .safe = alignment == .safe_center or alignment == .safe_end,
-    };
-}
-
-/// Whether `el` is a CSS grid container (`display: grid` or `inline-grid`).
-pub fn isGridContainer(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    return self.visibilityProps(el).display == .grid;
-}
-
-/// The grid whose columns and rows el, an in-flow item, sits in (see
-/// layout.gridItemLeft); null when it stacks its items.
-pub fn gridOf(self: *StyleManager, el: *Element) ?*Element {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return null;
-    const vis = self.visibilityProps(el);
-    if (boxGenerated(el, vis) == false or vis.position.outOfFlow()) {
-        return null;
-    }
-    const parent = self.boxParent(el) orelse return null;
-    if (self.visibilityProps(parent).display != .grid) {
-        return null;
-    }
-    return if (self.gridStacks(parent)) null else parent;
-}
-
-pub fn gridItemFits(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return false;
-    // Every block in normal flow asks: most aren't a grid's or a flex column's
-    const vis = self.visibilityProps(el);
-    if (vis.item_of != .other or boxGenerated(el, vis) == false or vis.position.outOfFlow()) {
-        return false;
-    }
-    const parent = self.boxParent(el) orelse return false;
-    if (self.visibilityProps(parent).display != .grid) {
-        return false;
-    }
-    return self.justifiedIn(self.gridProps(el), parent);
-}
-
-fn justifiedIn(self: *StyleManager, item: Grid.Computed, grid: *Element) bool {
-    const alignment = if (item.justify_self == .auto) self.gridProps(grid).justify_items else item.justify_self;
-    return alignment != .stretch and alignment != .auto;
-}
-
-/// How much of the space around a grid item in its area goes before it: an
-/// auto margin takes it (CSS Grid 1 §10.1), or its alignment places it.
-/// `free` is what there is, less than 0 for an item that overflows.
-pub fn gridShift(self: *StyleManager, el: *Element, grid: *Element, comptime axis: Element.Axis, free: f64) f64 {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return 0;
-    const before, const after = switch (axis) {
-        .width => self.geometry.ownPair(self.arena.allocator(), el, "margin_left", "margin_right", self.frame),
-        .height => self.geometry.ownPair(self.arena.allocator(), el, "margin_top", "margin_bottom", self.frame),
-    };
-    if (before.unit == .auto or after.unit == .auto) {
-        if (before.unit != .auto or free <= 0) {
-            return 0;
-        }
-        return if (after.unit == .auto) 0.5 else 1;
-    }
-    const alignment = switch (axis) {
-        .width => blk: {
-            const own = self.gridProps(el).justify_self;
-            break :blk if (own == .auto) self.gridProps(grid).justify_items else own;
-        },
-        .height => blk: {
-            const own = self.visibilityProps(el).align_self;
-            break :blk if (own == .auto) self.visibilityProps(grid).align_items else own;
-        },
-    };
-    return switch (alignment) {
-        .auto, .stretch, .start => 0,
-        .center => 0.5,
-        .end => 1,
-        .safe_center => if (free > 0) 0.5 else 0,
-        .safe_end => if (free > 0) 1 else 0,
-    };
-}
-
-/// Where a grid's tracks go in it on an axis: its justify-content (.width) or
-/// align-content (.height). Never flex_start, flex_end, left or right.
-pub fn gridAlignment(self: *StyleManager, el: *Element, comptime axis: Element.Axis) Justify {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .start;
-    return switch (axis) {
-        .width => self.visibilityProps(el).justify.inGrid(),
-        .height => self.gridProps(el).align_content.inGrid(),
-    };
-}
-
-pub const Alongside = enum {
-    // on a line of its own, at its parent's left (isBlockLevel)
-    block,
-    // after the boxes and text on its line
-    line,
-    // beside every sibling before it: a flex row's item, a table cell
-    row,
-    // in a grid's columns (gridOf)
-    grid,
-    // beside the floats before it (layout.floatLeft)
-    float,
-};
-
-/// How el sits among its siblings, for its left (see Element.LineCursor):
-/// isFlexRowItem, isTableCell, isBlockLevel and gridOf in one read of its
-/// props and its parent's.
-pub fn alongside(self: *StyleManager, el: *Element) Alongside {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return .line;
-    const vis = self.visibilityProps(el);
-    if (vis.position.outOfFlow()) {
-        return .line;
-    }
-    if (self.boxParent(el)) |parent| {
-        const parent_vis = self.visibilityProps(parent);
-        switch (parent_vis.display) {
-            .flex => if (parent_vis.flex_column == false) return .row,
-            // the grid places its own children (layout.Flow); a display: contents
-            // wrapper sits at the grid's left so its unwrapped children take the cells
-            .grid => if (self.gridStacks(parent) == false) return if (boxGenerated(el, vis)) .grid else .block,
-            .none, .other => {},
-        }
-    }
-    if (vis.floated and vis.box != .contents) {
-        return .float;
-    }
-    return switch (vis.box) {
-        .table_cell => .row,
-        .block_level, .table, .table_row, .table_row_group => .block,
-        .inline_level, .atomic_inline, .contents => .line,
-    };
-}
-
-pub const GridTracks = struct {
-    // tracks of a fixed count
-    tracks: u8,
-    // the least width of each track a repeat(auto-fill, …) adds as many of as
-    // fit; 0 for none
-    fill_px: u16,
-};
-
-/// The columns of a grid whose items layout.Flow puts in them.
-pub fn gridTracks(self: *StyleManager, el: *Element) GridTracks {
-    const grid = self.gridProps(el);
-    return .{ .tracks = grid.tracks, .fill_px = grid.fill_px };
-}
-
-pub const GridColumn = struct {
-    // A line number, negative from the end; 0 for auto
-    start: i16,
-    end: i16,
-    // 0 for none
-    span: u16,
-};
-
-/// The columns an item of such a grid takes.
-pub fn gridColumn(self: *StyleManager, el: *Element) GridColumn {
-    return columnOf(self.gridProps(el));
-}
-
-fn columnOf(item: Grid.Computed) GridColumn {
-    return .{ .start = item.column_start.number, .end = item.column_end.number, .span = if (item.column_start.span != 0) item.column_start.span else item.column_end.span };
-}
-
-pub const GridItem = struct {
-    column: GridColumn,
-    // see gridItemFits
-    fits: bool,
-};
-
-/// gridColumn and gridItemFits for an item of grid `grid` (gridOf), from one
-/// read of its props.
-pub fn gridItem(self: *StyleManager, item: *Element, grid: *Element) GridItem {
-    self.assertOwns(item);
-    self.rebuildIfDirty() catch return .{ .column = .{ .start = 0, .end = 0, .span = 0 }, .fits = false };
-    const props = self.gridProps(item);
-    return .{ .column = columnOf(props), .fits = self.justifiedIn(props, grid) };
-}
-
-pub const GridTrack = Grid.Track;
-
-/// The sizes of such a grid's columns (see Grid.Columns.sizes), null when they
-/// share its width evenly.
-pub fn gridTrackSizes(self: *StyleManager, el: *Element) ?[8]GridTrack {
-    const sizes = self.gridProps(el).sizes;
-    if (sizes == 0) {
-        return null;
-    }
-    var tracks: [8]GridTrack = undefined;
-    for (&tracks, 0..) |*track, i| {
-        track.* = @bitCast(@as(u16, @truncate(sizes >> @intCast(i * 16))));
-    }
-    return tracks;
-}
-
-/// The size of an .expr column, or the most a .capped_expr one takes: a math
-/// function (`clamp(...)`, `calc(...)`) or a length of a font, the viewport
-/// or a container (`2em`, `vw`, `cqi`). `index` is among the grid's columns.
-pub fn evalGridTrack(self: *StyleManager, el: *Element, index: u8, percent_base: f64) ?f64 {
-    const columns = self.gridList(self.frame.local_arena, el, self.gridProps(el).columns, .columns);
-    var target = index;
-    const token = Grid.Track.at(columns, &target) orelse return null;
-    const size = if (Grid.Tokens.arguments(token, "minmax")) |args| (Grid.Tokens.pair(args) orelse return null)[1] else token;
-    return self.evalGridLength(el, size, percent_base);
-}
-
-/// A length, a percentage or a math function in one of el's track lists, in
-/// px. Null for anything else, and for a percentage of nothing.
-pub fn evalGridLength(self: *StyleManager, el: *Element, text: []const u8, percent_base: ?f64) ?f64 {
-    if (std.mem.eql(u8, text, "0")) {
-        return 0;
-    }
-    return @max(0, Calc.eval(text, self, el, percent_base) orelse return null);
-}
-
-pub const GridTokens = Grid.Tokens;
-pub const GridLine = Grid.Line;
-pub const gridNameHash = Grid.nameHash;
-pub const max_grid_tracks = Grid.max_tracks;
-
-/// The track lists and the areas a grid declares, for GridLayout: "" for
-/// none.
-pub const GridTemplate = struct {
-    columns: []const u8 = "",
-    rows: []const u8 = "",
-    auto_columns: []const u8 = "",
-    auto_rows: []const u8 = "",
-    // The strings, among the rows in a shorthand
-    areas: []const u8 = "",
-    by_column: bool = false,
-    dense: bool = false,
-};
-
-pub fn gridTemplate(self: *StyleManager, allocator: Allocator, el: *Element) GridTemplate {
-    const grid = self.gridProps(el);
-    return .{
-        .columns = self.gridList(allocator, el, grid.columns, .columns),
-        .rows = self.gridList(allocator, el, grid.rows, .rows),
-        .auto_columns = self.gridList(allocator, el, grid.auto_columns, .auto_columns),
-        .auto_rows = self.gridList(allocator, el, grid.auto_rows, .auto_rows),
-        .areas = self.gridList(allocator, el, grid.areas, .areas),
-        .by_column = grid.flow_column,
-        .dense = grid.dense,
-    };
-}
-
-fn gridList(self: *StyleManager, allocator: Allocator, el: *Element, source: Grid.Source, comptime list: enum { columns, rows, auto_columns, auto_rows, areas }) []const u8 {
-    const id: properties.Id = switch (source) {
-        .none => return "",
-        .longhand => switch (list) {
-            .columns => .@"grid-template-columns",
-            .rows => .@"grid-template-rows",
-            .auto_columns => .@"grid-auto-columns",
-            .auto_rows => .@"grid-auto-rows",
-            .areas => .@"grid-template-areas",
-        },
-        .template => .@"grid-template",
-        .grid => .grid,
-    };
-    const value = self.cascadedValue(allocator, el, id) orelse return "";
-    if (source == .longhand) {
-        return value;
-    }
-    const sides: Grid.Sides = .of(value);
-    return switch (list) {
-        .columns => sides.columns,
-        .rows, .areas => sides.rows,
-        .auto_columns => Grid.Sides.autoTracks(sides.columns),
-        .auto_rows => Grid.Sides.autoTracks(sides.rows),
-    };
-}
-
-pub const GridLines = struct {
-    column_start: GridLine,
-    column_end: GridLine,
-    row_start: GridLine,
-    row_end: GridLine,
-};
-
-/// Where a grid item's placement puts it.
-pub fn gridLines(self: *StyleManager, el: *Element) GridLines {
-    const item = self.gridProps(el);
-    return .{ .column_start = item.column_start, .column_end = item.column_end, .row_start = item.row_start, .row_end = item.row_end };
-}
-
-/// Whether the margins of el's stacked children collapse where they meet
-/// (CSS 2 §8.3.1): not between a flex column's or a grid's items.
-pub fn collapsesMargins(self: *StyleManager, el: *Element) bool {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return true;
-    return switch (self.visibilityProps(el).display) {
-        .flex, .grid => false,
-        .none, .other => true,
-    };
-}
-
-/// The gap between a flex or grid container's columns (.width) or its rows
-/// (.height), in px. A percentage is no gap: it's of the content box, which
-/// the gaps size.
-pub fn gap(self: *StyleManager, el: *Element, comptime axis: Element.Axis) f64 {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return 0;
-    switch (self.visibilityProps(el).display) {
-        .flex, .grid => {},
-        .none, .other => return 0,
-    }
-    const field = switch (axis) {
-        .width => "column_gap",
-        .height => "row_gap",
-    };
-    const id: properties.Id = switch (axis) {
-        .width => .@"column-gap",
-        .height => .@"row-gap",
-    };
-    const length = self.grid.ownProp(self.arena.allocator(), el, field, self.frame);
-    if (length.unit == .expr) {
-        return @max(0, self.evalMathExpr(el, id, null) orelse 0);
-    }
-    // a calc() can go below 0, a gap can't
-    return @max(0, length.resolve(self, el) orelse 0);
-}
-
-pub fn flexOrder(self: *StyleManager, el: *Element) i32 {
-    self.assertOwns(el);
-    self.rebuildIfDirty() catch return 0;
-    return self.grid.ownProp(self.arena.allocator(), el, "order", self.frame);
-}
-
-pub fn hasOrderedChildren(self: *StyleManager, parent: *Element) bool {
-    self.assertOwns(parent);
-    self.rebuildIfDirty() catch return false;
-    switch (self.visibilityProps(parent).display) {
-        .flex, .grid => {},
-        .none, .other => return false,
-    }
-    if (self.layout_memo.orderedChildren(parent)) |cached| {
-        return cached;
-    }
-    const ordered = self.scanOrderedChildren(parent);
-    self.layout_memo.setOrderedChildren(parent, ordered);
-    return ordered;
-}
-
-fn scanOrderedChildren(self: *StyleManager, parent: *Element) bool {
-    var next = parent.asNode().flatFirstChild(self.frame);
-    while (next) |node| : (next = node.flatNextSibling(self.frame)) {
-        const el = node.is(Element) orelse continue;
-        if (self.flowsThrough(el)) {
-            if (self.scanOrderedChildren(el)) return true;
-            continue;
-        }
-        if (self.flexOrder(el) != 0) return true;
-    }
-    return false;
-}
-
-/// Whether `node` (or an element it flows through via `display: contents`)
-/// carries a non-zero CSS `order` inside a flex or grid box parent.
-pub fn ordersParent(self: *StyleManager, node: *Node) bool {
-    const parent = node.flatTreeParentElement(self.frame) orelse return false;
-    const container = self.boxElement(parent) orelse return false;
-    switch (self.visibilityProps(container).display) {
-        .flex, .grid => {},
-        .none, .other => return false,
-    }
-    const el = node.is(Element) orelse return false;
-    if (self.flowsThrough(el)) {
-        return self.scanOrderedChildren(el);
-    }
-    return self.flexOrder(el) != 0;
-}
 
 /// Evaluates a mixed-unit CSS math expression (`calc()`, `min()`, `max()`,
 /// `clamp()`) against the element's cascaded value for `id`.
@@ -7045,7 +7756,7 @@ fn evaluateQuery(self: *StyleManager, container: *Element, query: *const Contain
     }
 
     const layout = @import("layout.zig");
-    const viewport = self.frame.page.getViewport();
+    const viewport = self.getViewport();
     const holds = query.matches(.{
         .width = if (query.axes.width) layout.innerWidth(container, self.frame) else 0,
         .height = if (query.axes.height) layout.queryHeight(container, self.frame) else 0,
@@ -7079,6 +7790,31 @@ pub fn isTableCell(self: *StyleManager, el: *Element) bool {
         return false;
     }
     return vis.position.outOfFlow() == false and vis.floated == false;
+}
+
+/// The part of a table an in-flow box is, for its column widths (layout.TableCells)
+pub const TablePart = enum { table, group, row, cell, other };
+
+pub fn tablePart(self: *StyleManager, el: *Element) TablePart {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .other;
+    const vis = self.visibilityProps(el);
+    if (vis.display == .none) {
+        return .other;
+    }
+    // A table floated or positioned still lays out its own parts
+    if (vis.box == .table) {
+        return .table;
+    }
+    if (vis.position.outOfFlow() or vis.floated) {
+        return .other;
+    }
+    return switch (vis.box) {
+        .table_row_group => .group,
+        .table_row => .row,
+        .table_cell => .cell,
+        else => .other,
+    };
 }
 
 pub fn isBlockLevel(self: *StyleManager, el: *Element) bool {
@@ -7117,7 +7853,9 @@ pub fn flowRole(self: *StyleManager, el: *Element) FlowRole {
         return .none;
     }
     if (visibility.position.outOfFlow()) {
-        return .out_of_flow;
+        // Tested in here: one more test on every read costs a walk over many
+        // siblings 3%
+        return if (visibility.box == .contents) .line else .out_of_flow;
     }
     if (visibility.floated and visibility.box != .contents) {
         return .float;
@@ -7190,11 +7928,13 @@ pub fn isBlockified(self: *StyleManager, el: *Element) bool {
     return vis.item_of != .none or vis.floated or vis.position.outOfFlow();
 }
 
-/// position: absolute or fixed
+/// position: absolute or fixed. Not for display: contents, which has no box
+/// to take out of the flow.
 pub fn isOutOfFlow(self: *StyleManager, el: *Element) bool {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return false;
-    return self.visibilityProps(el).position.outOfFlow();
+    const vis = self.visibilityProps(el);
+    return vis.position.outOfFlow() and vis.box != .contents;
 }
 
 /// Own property, not inherited.
@@ -7202,6 +7942,14 @@ pub fn position(self: *StyleManager, el: *Element) Position {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return .static;
     return self.visibilityProps(el).position;
+}
+
+/// position, for layout: display: contents has no box to position.
+pub fn boxPosition(self: *StyleManager, el: *Element) Position {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return .static;
+    const vis = self.visibilityProps(el);
+    return if (vis.box == .contents) .static else vis.position;
 }
 
 /// `position: fixed` on `el` or on a box above it.
@@ -7270,6 +8018,10 @@ pub fn heightInsets(self: *StyleManager, el: *Element) ?[2]BoxLength {
         return null;
     }
     if (self.visibilityProps(el).box == .table) {
+        return null;
+    }
+    // min-, max- or fit-content: its content's height, not what's between
+    if (self.geometry.ownProps(self.arena.allocator(), el, self.frame).height.unit == .content) {
         return null;
     }
     switch (el.getTag()) {
@@ -7458,8 +8210,8 @@ pub fn makesMarginFlow(self: *StyleManager, el: *Element) bool {
     return tag == .body or self.isScrollContainer(el) == false;
 }
 
-/// Whether the rest of el's style keeps a margin on that edge in: a padding, a
-/// border, containment, columns, or a ::before or ::after there.
+/// Whether the rest of el's style keeps a margin on that edge in: a padding,
+/// a border, a ::before or ::after, containment or columns.
 pub fn enclosesMargin(self: *StyleManager, el: *Element, comptime edge: LayoutMemo.Edge) bool {
     self.assertOwns(el);
     self.rebuildIfDirty() catch return true;
@@ -7467,14 +8219,19 @@ pub fn enclosesMargin(self: *StyleManager, el: *Element, comptime edge: LayoutMe
     if (self.geometry.ownProp(allocator, el, "padding_" ++ @tagName(edge), self.frame).isNone() == false) {
         return true;
     }
+    if (self.borderWidth(el, @field(Side, @tagName(edge))) != 0) {
+        return true;
+    }
+    if (self.generatedBox(el, if (edge == .top) .before else .after)) |box| {
+        if (box.stopsMargins()) {
+            return true;
+        }
+    }
     if (self.enclosure.hasRules() or el._flags.has_inline_style) {
         const own = self.enclosure.ownProps(allocator, el, self.frame);
         if (own.contained or own.column_count or own.column_width) {
             return true;
         }
-    }
-    if (self.borderSide(el, @field(Side, @tagName(edge))) > 0) {
-        return true;
     }
     if (self.pseudoBoxSize(el, if (edge == .top) .before else .after, null)) |box| {
         if (box.kind != .left and box.kind != .right and box.holds_margins) {
@@ -7864,6 +8621,15 @@ fn Group(comptime Spec: type) type {
             }
         };
 
+        // Rules that only matter to an element another one sets something on
+        // (see Border.isReset): checked after those, and only then
+        const has_resets = @hasDecl(Spec, "isReset");
+        const Resets = struct {
+            document: Rules = .{},
+            shadows: std.ArrayList(Rules) = .empty,
+        };
+        resets: if (has_resets) Resets else void = if (has_resets) .{} else {},
+
         // The document's rules
         document: Rules = .{},
 
@@ -7920,6 +8686,9 @@ fn Group(comptime Spec: type) type {
 
             self.document.other_rules = .{};
             self.shadows = .empty;
+            if (comptime has_resets) {
+                self.resets = .{};
+            }
             self.has_important = false;
             self.has_rules = false;
             try self.document.other_rules.ensureTotalCapacity(allocator, caps.other_rules);
@@ -7927,11 +8696,16 @@ fn Group(comptime Spec: type) type {
 
         // `tree`: the rule's, see StyleManager.trees
         fn bucket(self: *Self, allocator: Allocator, tree: u16, placement: Placement, rule: Rule) !void {
-            const rules = if (tree == 0) &self.document else blk: {
-                if (self.shadows.items.len < tree) {
-                    try self.shadows.appendNTimes(allocator, .{}, tree - self.shadows.items.len);
+            const is_reset = if (comptime has_resets) rule.props.unresolved == 0 and Spec.isReset(rule.props.values) else false;
+            const document, const shadows = if (comptime has_resets)
+                (if (is_reset) .{ &self.resets.document, &self.resets.shadows } else .{ &self.document, &self.shadows })
+            else
+                .{ &self.document, &self.shadows };
+            const rules = if (tree == 0) document else blk: {
+                if (shadows.items.len < tree) {
+                    try shadows.appendNTimes(allocator, .{}, tree - shadows.items.len);
                 }
-                break :blk &self.shadows.items[tree - 1];
+                break :blk &shadows.items[tree - 1];
             };
             const list: *RuleList = switch (placement) {
                 .parent => |key| try rules.parent.list(allocator, key),
@@ -7944,7 +8718,8 @@ fn Group(comptime Spec: type) type {
                 placed.run = list.items(.run)[list.len - 1];
             }
             try list.append(allocator, placed);
-            self.has_rules = true;
+            // Resets alone set nothing
+            self.has_rules = self.has_rules or is_reset == false;
             if (rule.priority & IMPORTANT_BIT != 0) {
                 self.has_important = true;
             }
@@ -7954,6 +8729,12 @@ fn Group(comptime Spec: type) type {
             self.document.stamp(sm);
             for (self.shadows.items) |*rules| {
                 rules.stamp(sm);
+            }
+            if (comptime has_resets) {
+                self.resets.document.stamp(sm);
+                for (self.resets.shadows.items) |*rules| {
+                    rules.stamp(sm);
+                }
             }
         }
 
@@ -7967,6 +8748,9 @@ fn Group(comptime Spec: type) type {
         // in their own lists.
         fn truncate(self: *Self, cut: u32) void {
             self.document.truncate(cut);
+            if (comptime has_resets) {
+                self.resets.document.truncate(cut);
+            }
         }
 
         // A list holds its rules in doc order: those from `cut` on are its tail
@@ -8104,22 +8888,35 @@ fn Group(comptime Spec: type) type {
             defer fill_check.exit(previous);
 
             var p: Cascaded = .{};
+            if (@hasDecl(Spec, "startFromUa")) {
+                Spec.startFromUa(&p, el);
+            }
             var priorities: Priorities(Declared) = .initFill(0);
 
-            const inline_style = inlineDeclared(Declared, el, frame);
-            if (inline_style.isEmpty() == false) {
-                inline for (.{ .normal, .important }, .{ INLINE_PRIORITY, INLINE_IMPORTANT_PRIORITY }) |importance, priority| {
-                    const inline_declared = inline_style.resolved(importance, .{ .style_manager = &frame._style_manager, .el = el });
-                    inline for (fields) |field| {
-                        if (@field(inline_declared, field)) |value| {
-                            @field(p, field) = value;
-                            priorities.set(@field(Field, field), priority);
+            if (comptime Declared.names.len != 0) {
+                const inline_style = inlineDeclared(Declared, el, frame);
+                if (inline_style.isEmpty() == false) {
+                    inline for (.{ .normal, .important }, .{ INLINE_PRIORITY, INLINE_IMPORTANT_PRIORITY }) |importance, priority| {
+                        const inline_declared = inline_style.resolved(importance, .{ .style_manager = &frame._style_manager, .el = el });
+                        inline for (fields) |field| {
+                            if (@field(inline_declared, field)) |value| {
+                                @field(p, field) = value;
+                                priorities.set(@field(Field, field), priority);
+                            }
                         }
                     }
                 }
             }
 
-            self.applyRules(&p, &priorities, el, frame);
+            if (self.has_rules) {
+                applyRules(&self.document, self.shadows.items, &p, &priorities, el, frame);
+            }
+            if (comptime has_resets) {
+                const takes_resets = if (comptime @hasDecl(Spec, "takesResets")) Spec.takesResets(&p, el, frame) else Spec.isReset(p) == false;
+                if (takes_resets) {
+                    applyRules(&self.resets.document, self.resets.shadows.items, &p, &priorities, el, frame);
+                }
+            }
 
             if (@hasDecl(Spec, "finish")) {
                 Spec.finish(&p, el, frame, &priorities);
@@ -8142,7 +8939,10 @@ fn Group(comptime Spec: type) type {
                 }
             }
 
-            self.applyRules(&p, &priorities, el, frame);
+            applyRules(&self.document, self.shadows.items, &p, &priorities, el, frame);
+            if (comptime has_resets) {
+                applyRules(&self.resets.document, self.resets.shadows.items, &p, &priorities, el, frame);
+            }
 
             inline for (fields) |field| {
                 if (@field(declared, field) != null and priorities.get(@field(Field, field)) != INLINE_PRIORITY) {
@@ -8160,33 +8960,30 @@ fn Group(comptime Spec: type) type {
 
         // checkRules keeps the strongest rule per property, so the order the
         // lists are walked in doesn't change the result.
-        fn applyRules(self: *const Self, p: *Cascaded, priorities: *Priorities(Declared), el: *Element, frame: *Frame) void {
-            if (self.has_rules == false) {
-                return;
-            }
+        fn applyRules(of_document: *const Rules, of_shadows: []const Rules, p: *Cascaded, priorities: *Priorities(Declared), el: *Element, frame: *Frame) void {
             var has: ElementHas = .{};
             const document = frame.document.asNode();
             const trees = frame._style_manager.elementTrees(el) orelse {
-                return self.document.apply(p, priorities, el, &has, .{ .scope = document }, frame);
+                return of_document.apply(p, priorities, el, &has, .{ .scope = document }, frame);
             };
             if (trees.own == 0) {
-                self.document.apply(p, priorities, el, &has, .{ .scope = document }, frame);
-            } else if (self.shadowRules(trees.own)) |rules| {
+                of_document.apply(p, priorities, el, &has, .{ .scope = document }, frame);
+            } else if (shadowRules(of_shadows, trees.own)) |rules| {
                 rules.apply(p, priorities, el, &has, .{ .scope = document, .tree = trees.own_root }, frame);
             }
             // A host, matched by the :host rules of the tree it hosts. A
             // compound with a class or tag never matches the featureless host:
             // they're all in other_rules.
-            if (self.shadowRules(trees.hosted)) |rules| {
+            if (shadowRules(of_shadows, trees.hosted)) |rules| {
                 checkRules(&rules.other_rules, p, priorities, el, &has, .{ .scope = document, .tree = trees.hosted_root }, frame);
             }
         }
 
-        fn shadowRules(self: *const Self, tree: u16) ?*const Rules {
-            if (tree == 0 or tree > self.shadows.items.len) {
+        fn shadowRules(shadows: []const Rules, tree: u16) ?*const Rules {
+            if (tree == 0 or tree > shadows.len) {
                 return null;
             }
-            return &self.shadows.items[tree - 1];
+            return &shadows[tree - 1];
         }
 
         inline fn count(comptime field: std.meta.FieldEnum(Work)) void {
@@ -9401,6 +10198,23 @@ pub const Justify = enum(u4) {
             .flex_start, .left => .start,
             .flex_end, .right => .end,
             else => self,
+        };
+    }
+
+    // align-content, for a grid's rows: flex_start is only normal and stretch
+    fn parseRows(value: []const u8) Justify {
+        var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+        while (it.next()) |token| {
+            for ([_][]const u8{ "flex-start", "baseline" }) |start| {
+                if (std.ascii.eqlIgnoreCase(token, start)) {
+                    return .start;
+                }
+            }
+        }
+        return switch (parse(value)) {
+            .flex_end => .end,
+            .left, .right => .start,
+            else => |justify| justify,
         };
     }
 
@@ -10684,7 +11498,7 @@ pub const Calc = struct {
 const Visibility = struct {
     const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap", "justify-content", "align-items", "align-self", "position", "float", "content-visibility", "direction" };
+        const names = [_][]const u8{ "display", "visibility", "opacity", "pointer-events", "flex-flow", "flex-direction", "flex-wrap", "place-content", "justify-content", "place-items", "align-items", "place-self", "align-self", "position", "float", "content-visibility", "direction" };
 
         const reaches = [_]Reach.Field{
             .{ .field = "visibility_hidden", .reach = .none, .properties = &.{"visibility"} },
@@ -10727,6 +11541,9 @@ const Visibility = struct {
                     self.flex_wrap = isWrap(value);
                 },
                 .@"align-items" => self.align_items = SelfAlignment.parse(value),
+                .@"place-items" => self.align_items = SelfAlignment.parse(placeParts(value)[0]),
+                .@"place-self" => self.align_self = SelfAlignment.parse(placeParts(value)[0]),
+                .@"place-content" => self.justify = .parse(placeParts(value)[1]),
                 .@"align-self" => self.align_self = SelfAlignment.parse(value),
                 .@"justify-content" => {
                     self.justify = Justify.parse(value);
@@ -10980,6 +11797,10 @@ const Visibility = struct {
         if (priorities.get(.direction) == 0 or p.direction == .revert_layer) {
             p.direction = .fromAttribute(el);
         }
+        // dialog { position: absolute } dialog:modal { position: fixed }
+        if (priorities.get(.position) == 0 and isHtmlDialog(el)) {
+            p.position = if (isModalDialog(el, frame)) .fixed else .absolute;
+        }
         p.caption = p.keyword == .table_caption or (p.keyword == .ua and el.getTag() == .caption);
         p.line_break = el.getTag() == .br;
         // `revert` is the UA's value, as if nothing declared one
@@ -10991,6 +11812,47 @@ const Visibility = struct {
         }
     }
 };
+
+fn isHtmlDialog(el: *Element) bool {
+    return el._type == .html and el.getTag() == .dialog;
+}
+
+fn isModalDialog(el: *Element, frame: *Frame) bool {
+    const dialog = el.is(Element.Html.Dialog) orelse return false;
+    return dialog.isModal(frame);
+}
+
+// HTML Rendering §15.3.3 "Flow content": a dialog is as wide and tall as its
+// content, between both inline insets (both block ones too when modal), its
+// auto margins centering it there.
+//   dialog { inset-inline: 0; width: fit-content; height: fit-content }
+//   dialog:modal { inset-block: 0; overflow: auto }, and max sizes
+fn dialogGeometry(p: anytype, el: *Element, frame: *Frame, priorities: anytype) void {
+    const zero: Length = .{ .unit = .px };
+    if (priorities.get(.width) == 0) p.width = .{ .unit = .content };
+    if (priorities.get(.height) == 0) p.height = .{ .unit = .content };
+    if (priorities.get(.left) == 0) p.left = zero;
+    if (priorities.get(.right) == 0) p.right = zero;
+    if (isModalDialog(el, frame)) {
+        if (priorities.get(.top) == 0) p.top = zero;
+        if (priorities.get(.bottom) == 0) p.bottom = zero;
+        // max-width, max-height: calc(100% - 6px - 2em). A Length has one
+        // relative term, so its em is 16px.
+        const limit: Length = .parse("calc(100% - 38px)");
+        if (priorities.get(.max_width) == 0) p.max_width = limit;
+        if (priorities.get(.max_height) == 0) {
+            p.max_height = limit;
+            frame._style_manager.has_percent_height_limit = true;
+        }
+        inline for (.{ "x", "y" }) |axis| {
+            if (priorities.get(@field(Geometry.Field, "overflow_" ++ axis ++ "_scrolls")) == 0) {
+                @field(p, "overflow_" ++ axis ++ "_scrolls") = true;
+                @field(p, "overflow_" ++ axis ++ "_clips") = true;
+                @field(p, "overflow_" ++ axis ++ "_couples") = true;
+            }
+        }
+    }
+}
 
 /// The margins and paddings the UA stylesheet gives el (Chrome 159's
 /// html.css), top, right, bottom, left; null when they're all 0. Headings
@@ -11035,11 +11897,105 @@ pub fn uaEdges(el: *Element, frame: *const Frame) ?UaEdges {
             .padding = .{ .{ .value = 0.35, .unit = .em }, .{ .value = 0.75, .unit = .em }, .{ .value = 0.625, .unit = .em }, .{ .value = 0.75, .unit = .em } },
         },
         .legend => .{ .padding = .{ .{}, .{ .value = 2, .unit = .px }, .{}, .{ .value = 2, .unit = .px } } },
+        .dialog => .{ .margin = @splat(.{ .unit = .auto }), .padding = @splat(em) },
         // Quirks mode only (HTML Rendering §15.3.3 "Flow content")
         .form => if (el.asNode().getDocument(frame).isQuirksMode()) .{ .margin = .{ zero, zero, em, zero } } else null,
         // Any input, as in Chrome, not only an image button
-        .img, .embed, .object, .marquee, .input => spaceEdges(el),
+        .img, .embed, .object, .marquee => .{ .margin = spaceMargin(el, null) orelse return null },
+        .input => blk: {
+            const padding = inputPadding(el);
+            const space = spaceMargin(el, inputMargin(el));
+            if (padding == null and space == null) {
+                break :blk null;
+            }
+            break :blk .{ .margin = space orelse @splat(zero), .padding = padding orelse @splat(.{}) };
+        },
+        .button => .{ .padding = padding_button },
+        .textarea => .{ .padding = @splat(.{ .value = 2, .unit = .px }) },
         else => null,
+    };
+}
+
+// revert-layer is read as revert: what earlier layers declare isn't kept
+fn isRevert(value: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(value, "revert") or std.ascii.eqlIgnoreCase(value, "revert-layer");
+}
+
+/// The borders Chrome 159's UA stylesheet gives el, the same on its four
+/// sides but for hr's. Where the platform draws the control (a checkbox, a
+/// file input), there's none.
+pub const UaBorder = struct {
+    width: f32,
+    bottom: f32,
+    style: []const u8,
+    color: []const u8,
+
+    fn of(width: f32, style: []const u8, color: []const u8) UaBorder {
+        return .{ .width = width, .bottom = width, .style = style, .color = color };
+    }
+};
+
+pub fn uaBorder(el: *Element) ?UaBorder {
+    if (mayHaveUaBorder(el) == false) {
+        return null;
+    }
+    const gray = "rgb(118, 118, 118)";
+    const black = "rgb(0, 0, 0)";
+    return switch (el.getTag()) {
+        .button => .of(2, "outset", black),
+        .select, .textarea => .of(1, "solid", gray),
+        .iframe => .of(if (hasFrameBorder(el)) 2 else 0, "inset", "currentcolor"),
+        .dialog => .of(3, "solid", "currentcolor"),
+        .fieldset => .of(2, "groove", "rgb(239, 239, 239)"),
+        .hr => .{
+            .width = 1,
+            // size counts the borders in
+            .bottom = if ((hrSize(el) orelse 2) <= 1) 0 else 1,
+            .style = if (el.hasAttributeSafe(comptime .wrap("noshade")) or el.hasAttributeSafe(comptime .wrap("color"))) "solid" else "inset",
+            .color = "currentcolor",
+        },
+        .input => switch ((el.is(Input) orelse return null)._input_type) {
+            .submit, .reset, .button => .of(2, "outset", black),
+            .color => .of(1, "solid", black),
+            .checkbox, .radio, .range, .file, .image, .hidden => null,
+            else => .of(2, "inset", gray),
+        },
+        else => null,
+    };
+}
+
+// Without the attributes: every size read asks
+inline fn mayHaveUaBorder(el: *const Element) bool {
+    return switch (el.getTag()) {
+        .input, .button, .select, .textarea, .iframe, .fieldset, .hr, .dialog => el._type == .html,
+        else => false,
+    };
+}
+
+fn hasFrameBorder(iframe: *Element) bool {
+    const value = iframe.getAttributeSafe(comptime .wrap("frameborder")) orelse return true;
+    // Not a number is 0
+    return (reflection.parseInteger(value) orelse 0) != 0;
+}
+
+// An hr's size attribute: its height, borders included. Not a number is 0.
+fn hrSize(hr: *Element) ?u32 {
+    const value = hr.getAttributeSafe(comptime .wrap("size")) orelse return null;
+    return std.math.lossyCast(u32, reflection.parseInteger(value) orelse 0);
+}
+
+/// Whether the UA stylesheet sizes el's border box
+pub fn uaBorderBox(el: *const Element) bool {
+    if (el._type != .html) {
+        return false;
+    }
+    return switch (el.getTag()) {
+        .button, .select, .table, .meter, .progress => true,
+        .input => switch ((@constCast(el).is(Input) orelse return false)._input_type) {
+            .search, .checkbox, .radio, .color, .submit, .reset, .button => true,
+            else => false,
+        },
+        else => false,
     };
 }
 
@@ -11055,17 +12011,41 @@ fn isImageInput(el: *Element) bool {
     return input._input_type == .image;
 }
 
-// hspace and vspace map to the margins (HTML Rendering §15.4.3, §15.5.15)
-fn spaceEdges(el: *Element) ?UaEdges {
+const padding_button = [4]Length{ .{ .value = 1, .unit = .px }, .{ .value = 6, .unit = .px }, .{ .value = 1, .unit = .px }, .{ .value = 6, .unit = .px } };
+
+fn inputPadding(el: *Element) ?[4]Length {
+    return switch ((el.is(Input) orelse return null)._input_type) {
+        .submit, .reset, .button => padding_button,
+        .date, .time, .@"datetime-local", .month, .week => .{ .{}, .{}, .{}, .{ .value = 1, .unit = .px } },
+        .checkbox, .radio, .range, .file, .image, .hidden => null,
+        .text, .password, .email, .url, .tel, .search, .number, .color => .{ .{ .value = 1, .unit = .px }, .{ .value = 2, .unit = .px }, .{ .value = 1, .unit = .px }, .{ .value = 2, .unit = .px } },
+    };
+}
+
+// Chrome's for a checkbox and a radio button (top, right, bottom, left)
+fn inputMargin(el: *Element) ?[4]Length {
+    const px = struct {
+        fn of(value: f32) Length {
+            return .{ .value = value, .unit = .px };
+        }
+    }.of;
+    return switch ((el.is(Input) orelse return null)._input_type) {
+        .checkbox => .{ px(3), px(3), px(3), px(4) },
+        .radio => .{ px(3), px(3), px(0), px(5) },
+        else => null,
+    };
+}
+
+// hspace and vspace map to the margins (HTML Rendering §15.4.3, §15.5.15),
+// each over the UA sheet's on its axis
+fn spaceMargin(el: *Element, ua: ?[4]Length) ?[4]Length {
     const h = Geometry.attributeDimension(el, comptime .wrap("hspace"), true);
     const v = Geometry.attributeDimension(el, comptime .wrap("vspace"), true);
     if (h == null and v == null) {
-        return null;
+        return ua;
     }
-    const zero: Length = .{ .unit = .px };
-    const x = h orelse zero;
-    const y = v orelse zero;
-    return .{ .margin = .{ y, x, y, x } };
+    const base = ua orelse @as([4]Length, @splat(.{ .unit = .px }));
+    return .{ v orelse base[0], h orelse base[1], v orelse base[2], h orelse base[3] };
 }
 
 fn blockMargin(px: f32) UaEdges {
@@ -11092,7 +12072,7 @@ fn inList(el: *Element) bool {
 /// An element's box: its size and how it scrolls.
 const Geometry = struct {
     const Declared = struct {
-        const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "min-height", "max-height", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "flex", "flex-grow", "flex-shrink", "flex-basis", "margin", "margin-inline", "margin-block", "margin-left", "margin-right", "margin-top", "margin-bottom", "margin-inline-start", "margin-inline-end", "margin-block-start", "margin-block-end", "inset", "inset-inline", "left", "right", "inset-inline-start", "inset-inline-end", "inset-block", "top", "bottom", "inset-block-start", "inset-block-end", "z-index", "padding", "padding-inline", "padding-block", "padding-top", "padding-right", "padding-bottom", "padding-left", "padding-inline-start", "padding-inline-end", "padding-block-start", "padding-block-end", "box-sizing", "aspect-ratio", "clear" };
+        const names = [_][]const u8{ "overflow-x", "overflow-y", "overscroll-behavior-x", "overscroll-behavior-y", "width", "height", "min-width", "max-width", "min-height", "max-height", "min-inline-size", "max-inline-size", "min-block-size", "max-block-size", "flex", "flex-grow", "flex-shrink", "flex-basis", "margin", "margin-inline", "margin-block", "margin-left", "margin-right", "margin-top", "margin-bottom", "margin-inline-start", "margin-inline-end", "margin-block-start", "margin-block-end", "inset", "inset-inline", "left", "right", "inset-inline-start", "inset-inline-end", "inset-block", "top", "bottom", "inset-block-start", "inset-block-end", "z-index", "aspect-ratio", "clear", "all", "padding", "padding-inline", "padding-block", "padding-top", "padding-right", "padding-bottom", "padding-left", "padding-inline-start", "padding-inline-end", "padding-block-start", "padding-block-end", "box-sizing" };
 
         // The unitless lengths of quirks mode are let through: apply reads
         // them as px in any
@@ -11329,7 +12309,7 @@ const Geometry = struct {
                     }
                 },
                 .padding => {
-                    const sides = boxSides(value, Length.parseEdge) orelse return;
+                    const sides = boxSides(value, parsePadding) orelse return;
                     self.padding_top = sides.top;
                     self.padding_right = sides.right;
                     self.padding_bottom = sides.bottom;
@@ -11338,47 +12318,47 @@ const Geometry = struct {
                     self.padding_right_rtl = sides.right;
                 },
                 .@"padding-inline" => {
-                    const sides = inlineSides(value, Length.parseEdge) orelse return;
+                    const sides = inlineSides(value, parsePadding) orelse return;
                     self.padding_left = sides.left;
                     self.padding_right = sides.right;
                     self.padding_left_rtl = sides.right;
                     self.padding_right_rtl = sides.left;
                 },
                 .@"padding-block" => {
-                    const sides = inlineSides(value, Length.parseEdge) orelse return;
+                    const sides = inlineSides(value, parsePadding) orelse return;
                     self.padding_top = sides.left;
                     self.padding_bottom = sides.right;
                 },
                 .@"padding-top", .@"padding-block-start" => {
-                    self.padding_top = Length.parseEdge(value);
+                    self.padding_top = parsePadding(value);
                 },
                 .@"padding-right" => {
-                    self.padding_right = Length.parseEdge(value);
+                    self.padding_right = parsePadding(value);
                     self.padding_right_rtl = self.padding_right;
                 },
                 .@"padding-bottom", .@"padding-block-end" => {
-                    self.padding_bottom = Length.parseEdge(value);
+                    self.padding_bottom = parsePadding(value);
                 },
                 .@"padding-left" => {
-                    self.padding_left = Length.parseEdge(value);
+                    self.padding_left = parsePadding(value);
                     self.padding_left_rtl = self.padding_left;
                 },
                 .@"padding-inline-start" => {
-                    self.padding_left = Length.parseEdge(value);
+                    self.padding_left = parsePadding(value);
                     self.padding_right_rtl = self.padding_left;
                 },
                 .@"padding-inline-end" => {
-                    self.padding_right = Length.parseEdge(value);
+                    self.padding_right = parsePadding(value);
                     self.padding_left_rtl = self.padding_right;
                 },
                 .@"box-sizing" => {
-                    const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-                    self.box_sizing = if (std.ascii.eqlIgnoreCase(trimmed, "border-box"))
-                        .border_box
-                    else if (std.ascii.eqlIgnoreCase(trimmed, "inherit"))
-                        .inherit
-                    else
-                        .content_box;
+                    self.box_sizing = .parse(value);
+                },
+                .all => {
+                    self.box_sizing = .parse(value);
+                    const edge = parsePadding(value);
+                    self.padding_top, self.padding_right = .{ edge, edge };
+                    self.padding_bottom, self.padding_left = .{ edge, edge };
                 },
                 .@"aspect-ratio" => {
                     const parsed = AspectRatio.parse(value) orelse return;
@@ -11387,6 +12367,10 @@ const Geometry = struct {
                 },
                 else => {},
             }
+        }
+
+        fn parsePadding(text: []const u8) Length {
+            return if (isRevert(std.mem.trim(u8, text, &std.ascii.whitespace))) ua_padding else .parseEdge(text);
         }
 
         // top and bottom only from boxSides
@@ -11490,23 +12474,25 @@ const Geometry = struct {
             grows: bool,
             shrinks: bool,
             basis: Length,
+            grow: f64,
+            shrink: f64,
 
             // `none | auto | <flex-grow> <flex-shrink>? || <flex-basis>`
             fn parse(value: []const u8) Flex {
                 const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
                 if (std.ascii.eqlIgnoreCase(trimmed, "none")) {
-                    return .{ .grows = false, .shrinks = false, .basis = .{} };
+                    return .{ .grows = false, .shrinks = false, .basis = .{}, .grow = 0, .shrink = 0 };
                 }
                 if (std.ascii.eqlIgnoreCase(trimmed, "auto")) {
-                    return .{ .grows = true, .shrinks = true, .basis = .{} };
+                    return .{ .grows = true, .shrinks = true, .basis = .{}, .grow = 1, .shrink = 1 };
                 }
                 for ([_][]const u8{ "initial", "inherit", "unset", "revert", "revert-layer" }) |keyword| {
                     if (std.ascii.eqlIgnoreCase(trimmed, keyword)) {
-                        return .{ .grows = false, .shrinks = true, .basis = .{} };
+                        return .{ .grows = false, .shrinks = true, .basis = .{}, .grow = 0, .shrink = 1 };
                     }
                 }
-                var grows: ?bool = null;
-                var shrinks: ?bool = null;
+                var grows: ?f64 = null;
+                var shrinks: ?f64 = null;
                 var basis: ?Length = null;
                 var it: Components = .{ .value = trimmed };
                 while (it.next()) |token| {
@@ -11515,15 +12501,17 @@ const Geometry = struct {
                         continue;
                     };
                     if (grows == null) {
-                        grows = factor > 0;
+                        grows = factor;
                     } else if (shrinks == null) {
-                        shrinks = factor > 0;
+                        shrinks = factor;
                     } else {
                         // A unitless 0 after both factors
                         basis = .{ .unit = .px };
                     }
                 }
-                return .{ .grows = grows orelse true, .shrinks = shrinks orelse true, .basis = basis orelse .{ .unit = .percent } };
+                const grow = grows orelse 1;
+                const shrink = shrinks orelse 1;
+                return .{ .grows = grow > 0, .shrinks = shrink > 0, .basis = basis orelse .{ .unit = .percent }, .grow = grow, .shrink = shrink };
             }
         };
 
@@ -11618,6 +12606,10 @@ const Geometry = struct {
         if (p.min_height.percentage() != null or p.max_height.percentage() != null or p.min_height.unit == .expr or p.max_height.unit == .expr) {
             frame._style_manager.has_percent_height_limit = true;
         }
+        p.bordered = frame._style_manager.hasBorderStyle(el);
+        if (priorities.get(.box_sizing) == 0 or p.box_sizing == .ua) {
+            p.box_sizing = if (uaBorderBox(el)) .border_box else .content_box;
+        }
         if (uaEdges(el, frame)) |left_to_right| {
             var ua = left_to_right;
             const same_sides = std.meta.eql(ua.margin[1], ua.margin[3]) and std.meta.eql(ua.padding[1], ua.padding[3]);
@@ -11631,9 +12623,13 @@ const Geometry = struct {
                 if (margin_prios[i] == 0) {
                     @field(p, "margin_" ++ side) = ua.margin[i];
                 }
-                if (padding_prios[i] == 0) {
+                if (padding_prios[i] == 0 or @field(p, "padding_" ++ side).unit == ua_padding.unit) {
                     @field(p, "padding_" ++ side) = ua.padding[i];
                 }
+            }
+        } else inline for (.{ "top", "right", "bottom", "left" }) |side| {
+            if (@field(p, "padding_" ++ side).unit == ua_padding.unit) {
+                @field(p, "padding_" ++ side) = .{};
             }
         }
         if (dimensionHintsOf(el)) |hints| {
@@ -11644,7 +12640,17 @@ const Geometry = struct {
                 if (dimensionHint(el, hints, .height)) |length| p.height = length;
             }
         }
+        if (isHtmlDialog(el)) {
+            dialogGeometry(p, el, frame, priorities);
+        }
         switch (el.getTag()) {
+            .hr => if (priorities.get(.height) == 0) {
+                // Its size counts its two borders in
+                const size = hrSize(el) orelse return;
+                if (size > 1) {
+                    p.height = .{ .value = @floatFromInt(size - 2), .unit = .px };
+                }
+            },
             .img, .video => {
                 // A loaded image's natural ratio, which `auto` prefers to a
                 // declared one, and to the attributes' (CSS Sizing 4 §5.1)
@@ -11809,8 +12815,27 @@ const Geometry = struct {
     }
 
     // One field, not two bools: every matching rule pays for each field
-    const BoxSizing = enum(u2) { content_box, border_box, inherit };
-    const Computed = packed struct(u977) {
+    // A reverted padding: until finish. A padding has no intrinsic sizes.
+    const ua_padding: Length = .{ .unit = .content };
+
+    const BoxSizing = enum(u2) {
+        content_box,
+        border_box,
+        inherit,
+        ua, // revert: until finish
+
+        fn parse(value: []const u8) BoxSizing {
+            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+            if (std.ascii.eqlIgnoreCase(trimmed, "border-box")) return .border_box;
+            if (std.ascii.eqlIgnoreCase(trimmed, "inherit")) return .inherit;
+            return if (isRevert(trimmed)) .ua else .content_box;
+        }
+    };
+
+    const Computed = packed struct(u978) {
+        // Whether a side has a border style, from the border group: most
+        // boxes have none, and every size read asks
+        bordered: bool = false,
         overflow_x_scrolls: bool = false,
         overflow_x_clips: bool = false,
         overflow_y_clips: bool = false,
@@ -12746,6 +13771,515 @@ const Enclosure = struct {
     }
 };
 
+/// The ::before and ::after of an element that are blocks in its flow, or a
+/// flex column's items: what layout needs for the height they take. Read off the rules' other groups.
+const Generated = struct {
+    const Declared = struct {
+        const names = [_][]const u8{};
+        const reaches = [_]Reach.Field{};
+
+        before_block: ?bool = null,
+        before_hidden: ?bool = null,
+        before_context: ?bool = null,
+        before_content: ?GeneratedContent.Kind = null,
+        before_out_of_flow: ?bool = null,
+        before_floated: ?bool = null,
+        before_clear_left: ?bool = null,
+        before_clear_right: ?bool = null,
+        before_border_box: ?bool = null,
+        before_height: ?Length = null,
+        before_min_height: ?Length = null,
+        before_padding_top: ?Length = null,
+        before_padding_bottom: ?Length = null,
+        before_border_top: ?Length = null,
+        before_border_bottom: ?Length = null,
+        before_margin_top: ?Length = null,
+        before_margin_bottom: ?Length = null,
+        before_column_start: ?i8 = null,
+        before_column_end: ?i8 = null,
+        before_column_span: ?u8 = null,
+        before_row_start: ?i8 = null,
+        before_row_end: ?i8 = null,
+        before_row_span: ?u8 = null,
+        before_placed: ?bool = null,
+
+        after_block: ?bool = null,
+        after_hidden: ?bool = null,
+        after_context: ?bool = null,
+        after_content: ?GeneratedContent.Kind = null,
+        after_out_of_flow: ?bool = null,
+        after_floated: ?bool = null,
+        after_clear_left: ?bool = null,
+        after_clear_right: ?bool = null,
+        after_border_box: ?bool = null,
+        after_height: ?Length = null,
+        after_min_height: ?Length = null,
+        after_padding_top: ?Length = null,
+        after_padding_bottom: ?Length = null,
+        after_border_top: ?Length = null,
+        after_border_bottom: ?Length = null,
+        after_margin_top: ?Length = null,
+        after_margin_bottom: ?Length = null,
+        after_column_start: ?i8 = null,
+        after_column_end: ?i8 = null,
+        after_column_span: ?u8 = null,
+        after_row_start: ?i8 = null,
+        after_row_end: ?i8 = null,
+        after_row_span: ?u8 = null,
+        after_placed: ?bool = null,
+
+        fn of(comptime side: []const u8, props: *const Declarations, content: ?GeneratedContent.Kind) Declared {
+            var self: Declared = .{};
+            const visibility = &props.visibility;
+            const geometry = &props.geometry;
+            if (visibility.keyword) |keyword| {
+                const block, const context = switch (keyword) {
+                    .block, .list_item, .block_ruby => .{ true, false },
+                    .flow_root, .flow_root_list_item, .table, .flex, .grid, .webkit_box => .{ true, true },
+                    else => .{ false, false },
+                };
+                @field(self, side ++ "_block") = block;
+                @field(self, side ++ "_context") = context;
+                @field(self, side ++ "_hidden") = keyword == .none or keyword == .contents;
+            }
+            @field(self, side ++ "_content") = content;
+            if (visibility.position) |value| {
+                @field(self, side ++ "_out_of_flow") = value.outOfFlow();
+            }
+            if (visibility.float) |float| {
+                @field(self, side ++ "_floated") = float != .none;
+            }
+            if (geometry.box_sizing) |box_sizing| {
+                @field(self, side ++ "_border_box") = box_sizing == .border_box;
+            }
+            inline for (.{ "clear_left", "clear_right", "height", "min_height", "padding_top", "padding_bottom", "margin_top", "margin_bottom" }) |field| {
+                @field(self, side ++ "_" ++ field) = @field(geometry, field);
+            }
+            const grid = &props.grid;
+            inline for (.{ "column_start", "column_end", "column_span", "row_start", "row_end", "row_span" }) |field| {
+                @field(self, side ++ "_" ++ field) = @field(grid, field);
+            }
+            inline for (.{ "column_start_name", "column_end_name", "row_start_name", "row_end_name" }) |field| {
+                if (@field(grid, field)) |area| {
+                    @field(self, side ++ "_placed") = (@field(self, side ++ "_placed") orelse false) or area != 0;
+                }
+            }
+            // A rule that sets a border's style without its width, or the
+            // other way around, isn't put together with the one that does
+            inline for (.{ "top", "bottom" }) |edge| {
+                if (@field(props.border, edge ++ "_style")) |style| {
+                    @field(self, side ++ "_border_" ++ edge) = if (style == .line) @field(props.border, edge ++ "_width") else .{};
+                }
+            }
+            return self;
+        }
+
+        // An element's own style isn't its pseudo-elements'
+        fn apply(_: *Declared, _: properties.Id, _: []const u8) void {}
+    };
+
+    // Whether neither is a block: only a display makes one, its content and
+    // sizes don't matter without it. Few rules do, against the
+    // `*::before { box-sizing: border-box }` of most pages.
+    // pub: Group looks for it with @hasDecl
+    pub fn isReset(own: Computed) bool {
+        return own.before_block == false and own.after_block == false;
+    }
+
+    // Whether el's resets count without a block: a flex column's ::before and
+    // ::after are items whatever their display. pub as isReset is.
+    pub fn takesResets(p: *Computed, el: *Element, frame: *Frame) bool {
+        if (isReset(p.*) and frame._style_manager.hasGeneratedItems(el) == false) {
+            return false;
+        }
+        p.with_resets = true;
+        return true;
+    }
+
+    const Computed = struct {
+        // Whether the resets are in: without a block, only for what was a flex
+        // column then (see takesResets)
+        with_resets: bool = false,
+
+        before_block: bool = false,
+        before_hidden: bool = false,
+        before_context: bool = false,
+        before_content: GeneratedContent.Kind = .none,
+        before_out_of_flow: bool = false,
+        before_floated: bool = false,
+        before_clear_left: bool = false,
+        before_clear_right: bool = false,
+        before_border_box: bool = false,
+        before_height: Length = .{},
+        before_min_height: Length = .{},
+        before_padding_top: Length = .{},
+        before_padding_bottom: Length = .{},
+        before_border_top: Length = .{},
+        before_border_bottom: Length = .{},
+        before_margin_top: Length = .{ .unit = .px },
+        before_margin_bottom: Length = .{ .unit = .px },
+        // In a grid: its lines, and whether they're an area's, which isn't
+        // followed
+        before_column_start: i8 = 0,
+        before_column_end: i8 = 0,
+        before_column_span: u8 = 0,
+        before_row_start: i8 = 0,
+        before_row_end: i8 = 0,
+        before_row_span: u8 = 0,
+        before_placed: bool = false,
+
+        after_block: bool = false,
+        after_hidden: bool = false,
+        after_context: bool = false,
+        after_content: GeneratedContent.Kind = .none,
+        after_out_of_flow: bool = false,
+        after_floated: bool = false,
+        after_clear_left: bool = false,
+        after_clear_right: bool = false,
+        after_border_box: bool = false,
+        after_height: Length = .{},
+        after_min_height: Length = .{},
+        after_padding_top: Length = .{},
+        after_padding_bottom: Length = .{},
+        after_border_top: Length = .{},
+        after_border_bottom: Length = .{},
+        after_margin_top: Length = .{ .unit = .px },
+        after_margin_bottom: Length = .{ .unit = .px },
+        // In a grid: its lines, and whether they're an area's, which isn't
+        // followed
+        after_column_start: i8 = 0,
+        after_column_end: i8 = 0,
+        after_column_span: u8 = 0,
+        after_row_start: i8 = 0,
+        after_row_end: i8 = 0,
+        after_row_span: u8 = 0,
+        after_placed: bool = false,
+    };
+};
+
+/// An element's ::before or ::after that is a block in its flow, or an item of
+/// the flex column or grid it is.
+pub const GeneratedBox = struct {
+    // Its declared height, null for its content's
+    height: ?f64,
+    min_height: f64,
+    border_box: bool,
+    // Its paddings and borders. A percentage is of the element's inner width.
+    edges: Percent,
+    margin_top: f64,
+    margin_bottom: f64,
+    auto_margins: AutoBlockMargins,
+    clear: Clear,
+    // In a grid
+    column: GridLines,
+    row: GridLines,
+    // Whether it holds a line of text
+    text: bool,
+    // Whether margins can't go through it whatever its height
+    context: bool,
+
+    /// Whether margins stop at it. They collapse through an empty one.
+    pub fn stopsMargins(self: *const GeneratedBox) bool {
+        return self.context or self.text or self.min_height > 0 or self.edges.px > 0 or self.edges.fraction > 0 or (self.height orelse 0) > 0;
+    }
+};
+
+const GeneratedSide = enum { before, after };
+
+pub fn generatedBox(self: *StyleManager, el: *Element, comptime side: GeneratedSide) ?GeneratedBox {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    if (self.generated.hasRules() == false) {
+        return null;
+    }
+    const own = self.generatedProps(el);
+    const name = @tagName(side);
+    if (@field(own, name ++ "_block") == false or @field(own, name ++ "_floated")) {
+        return null;
+    }
+    return self.generatedBoxOf(el, side, &own);
+}
+
+/// The first or last item of el, a flex column or a grid: its ::before or
+/// ::after, whatever its display or float (CSS Flexbox 1 §4, CSS Grid 1 §6).
+pub fn generatedItem(self: *StyleManager, el: *Element, comptime side: GeneratedSide) ?GeneratedBox {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return null;
+    if (self.hasGeneratedItems(el) == false) {
+        return null;
+    }
+    if (self.generated_content == false) {
+        self.unlisted_columns = true;
+        return null;
+    }
+    var own = self.generatedProps(el);
+    if (own.with_resets == false) {
+        // Read before it had items
+        _ = self.generated.memo.remove(el);
+        own = self.generatedProps(el);
+    }
+    if (@field(own, @tagName(side) ++ "_hidden")) {
+        return null;
+    }
+    if (@field(own, @tagName(side) ++ "_placed") and self.visibilityProps(el).display == .grid) {
+        // In an area: TODO
+        return null;
+    }
+    return self.generatedBoxOf(el, side, &own);
+}
+
+/// Whether el is a flex column or a grid, whose ::before and ::after are items
+pub fn hasGeneratedItems(self: *StyleManager, el: *Element) bool {
+    self.assertOwns(el);
+    self.rebuildIfDirty() catch return false;
+    const visibility = self.visibilityProps(el);
+    return switch (visibility.display) {
+        .flex => visibility.flex_column,
+        .grid => true,
+        .none, .other => false,
+    };
+}
+
+fn generatedProps(self: *StyleManager, el: *Element) Generated.Computed {
+    const fills = self.generated.fills;
+    const own = self.generated.ownProps(self.arena.allocator(), el, self.frame);
+    if (self.generated.fills != fills and own.with_resets) {
+        if (self.generated_blocks) |*blocks| {
+            blocks.put(self.arena.allocator(), el, {}) catch {
+                self.generated_blocks = null;
+            };
+        }
+    }
+    return own;
+}
+
+fn generatedBoxOf(self: *StyleManager, el: *Element, comptime side: GeneratedSide, own: *const Generated.Computed) ?GeneratedBox {
+    const name = @tagName(side);
+    if (@field(own, name ++ "_content") == .none or @field(own, name ++ "_out_of_flow")) {
+        return null;
+    }
+    var edges: Percent = .{ .fraction = 0 };
+    inline for (.{ "_padding_top", "_padding_bottom", "_border_top", "_border_bottom" }) |field| {
+        const length = @field(own, name ++ field);
+        if (length.percentage()) |percent| {
+            edges.fraction += percent.fraction;
+            edges.px += percent.px;
+        } else {
+            edges.px += @max(0, length.resolve(self, el) orelse 0);
+        }
+    }
+    const left = @field(own, name ++ "_clear_left");
+    const right = @field(own, name ++ "_clear_right");
+    const margin_top = @field(own, name ++ "_margin_top");
+    const margin_bottom = @field(own, name ++ "_margin_bottom");
+    return .{
+        .height = @field(own, name ++ "_height").resolve(self, el),
+        .min_height = @field(own, name ++ "_min_height").resolve(self, el) orelse 0,
+        .border_box = @field(own, name ++ "_border_box"),
+        .edges = edges,
+        .margin_top = margin_top.resolve(self, el) orelse 0,
+        .margin_bottom = margin_bottom.resolve(self, el) orelse 0,
+        .auto_margins = .{ .top = margin_top.unit == .auto, .bottom = margin_bottom.unit == .auto },
+        .clear = if (left and right) .both else if (left) .left else if (right) .right else .none,
+        .column = .{
+            .start = @field(own, name ++ "_column_start"),
+            .end = @field(own, name ++ "_column_end"),
+            .span = @field(own, name ++ "_column_span"),
+        },
+        .row = .{
+            .start = @field(own, name ++ "_row_start"),
+            .end = @field(own, name ++ "_row_end"),
+            .span = @field(own, name ++ "_row_span"),
+        },
+        .text = @field(own, name ++ "_content") == .text,
+        .context = @field(own, name ++ "_context"),
+    };
+}
+
+/// The widths of a box's borders, and whether each has a style: without one
+/// it has no width. Own values.
+const Border = struct {
+    const Declared = struct {
+        // A shorthand comes before its longhands, so a later longhand wins
+        const names = [_][]const u8{ "all", "border", "border-width", "border-style", "border-block", "border-inline", "border-block-width", "border-inline-width", "border-block-style", "border-inline-style", "border-top", "border-block-start", "border-right", "border-inline-end", "border-bottom", "border-block-end", "border-left", "border-inline-start", "border-top-width", "border-block-start-width", "border-right-width", "border-inline-end-width", "border-bottom-width", "border-block-end-width", "border-left-width", "border-inline-start-width", "border-top-style", "border-block-start-style", "border-right-style", "border-inline-end-style", "border-bottom-style", "border-block-end-style", "border-left-style", "border-inline-start-style" };
+        const reaches = [_]Reach.Field{};
+
+        top_style: ?Style = null,
+        right_style: ?Style = null,
+        bottom_style: ?Style = null,
+        left_style: ?Style = null,
+        top_width: ?Length = null,
+        right_width: ?Length = null,
+        bottom_width: ?Length = null,
+        left_width: ?Length = null,
+
+        fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
+            switch (id) {
+                .border, .all => {
+                    const line = Line.parse(value);
+                    inline for (.{ "top", "right", "bottom", "left" }) |side| {
+                        self.setLine(side, line);
+                    }
+                },
+                .@"border-block" => {
+                    const line = Line.parse(value);
+                    self.setLine("top", line);
+                    self.setLine("bottom", line);
+                },
+                .@"border-inline" => {
+                    const line = Line.parse(value);
+                    self.setLine("left", line);
+                    self.setLine("right", line);
+                },
+                .@"border-width", .@"border-style" => {
+                    var sides: [4]?grammar.Component = @splat(null);
+                    var it: grammar.Components = .init(value);
+                    for (&sides) |*side| {
+                        side.* = it.next() orelse break;
+                    }
+                    const top = sides[0] orelse return;
+                    const right = sides[1] orelse top;
+                    const bottom = sides[2] orelse top;
+                    const left = sides[3] orelse right;
+                    if (id == .@"border-width") {
+                        self.top_width, self.right_width = .{ width(top), width(right) };
+                        self.bottom_width, self.left_width = .{ width(bottom), width(left) };
+                    } else {
+                        self.top_style, self.right_style = .{ styleOf(top), styleOf(right) };
+                        self.bottom_style, self.left_style = .{ styleOf(bottom), styleOf(left) };
+                    }
+                },
+                .@"border-block-width", .@"border-inline-width", .@"border-block-style", .@"border-inline-style" => {
+                    var it: grammar.Components = .init(value);
+                    const start = it.next() orelse return;
+                    const end = it.next() orelse start;
+                    switch (id) {
+                        .@"border-block-width" => {
+                            self.top_width, self.bottom_width = .{ width(start), width(end) };
+                        },
+                        .@"border-inline-width" => {
+                            self.left_width, self.right_width = .{ width(start), width(end) };
+                        },
+                        .@"border-block-style" => {
+                            self.top_style, self.bottom_style = .{ styleOf(start), styleOf(end) };
+                        },
+                        else => {
+                            self.left_style, self.right_style = .{ styleOf(start), styleOf(end) };
+                        },
+                    }
+                },
+                .@"border-top", .@"border-block-start" => self.setLine("top", .parse(value)),
+                .@"border-right", .@"border-inline-end" => self.setLine("right", .parse(value)),
+                .@"border-bottom", .@"border-block-end" => self.setLine("bottom", .parse(value)),
+                .@"border-left", .@"border-inline-start" => self.setLine("left", .parse(value)),
+                .@"border-top-width", .@"border-block-start-width" => self.top_width = Line.parse(value).width,
+                .@"border-top-style", .@"border-block-start-style" => self.top_style = Line.parse(value).style,
+                .@"border-right-width", .@"border-inline-end-width" => self.right_width = Line.parse(value).width,
+                .@"border-right-style", .@"border-inline-end-style" => self.right_style = Line.parse(value).style,
+                .@"border-bottom-width", .@"border-block-end-width" => self.bottom_width = Line.parse(value).width,
+                .@"border-bottom-style", .@"border-block-end-style" => self.bottom_style = Line.parse(value).style,
+                .@"border-left-width", .@"border-inline-start-width" => self.left_width = Line.parse(value).width,
+                .@"border-left-style", .@"border-inline-start-style" => self.left_style = Line.parse(value).style,
+                else => {},
+            }
+        }
+
+        fn setLine(self: *Declared, comptime side: []const u8, line: Line) void {
+            @field(self, side ++ "_style") = line.style;
+            @field(self, side ++ "_width") = line.width;
+        }
+    };
+
+    // Whether no side has a style, so no border: a rule can then only take
+    // one away or size it (`border: 0`, on every element of many pages)
+    // pub: Group looks for it with @hasDecl
+    pub fn isReset(own: Computed) bool {
+        return own.top_style == .none and own.right_style == .none and own.bottom_style == .none and own.left_style == .none;
+    }
+
+    // The UA's, which any declaration beats. Before the rules, not in finish:
+    // a reset only counts against a style. pub as isReset is.
+    pub fn startFromUa(p: *Computed, el: *Element) void {
+        const ua = uaBorder(el) orelse return;
+        p.* = .{ .top_style = .line, .right_style = .line, .bottom_style = .line, .left_style = .line };
+        const line: Length = .{ .value = ua.width, .unit = .px };
+        p.top_width, p.right_width = .{ line, line };
+        p.bottom_width, p.left_width = .{ .{ .value = ua.bottom, .unit = .px }, line };
+    }
+
+    // What's reverted takes the UA's
+    pub fn finish(p: *Computed, el: *Element, _: *Frame, _: *const Priorities(Declared)) void {
+        inline for (.{ "top", "right", "bottom", "left" }) |side| {
+            if (@field(p, side ++ "_style") == .ua) {
+                @field(p, side ++ "_style") = if (uaBorder(el) != null) .line else .none;
+            }
+            if (@field(p, side ++ "_width").unit == .auto) {
+                const ua = uaBorder(el);
+                @field(p, side ++ "_width") = if (ua) |u|
+                    .{ .value = if (comptime std.mem.eql(u8, side, "bottom")) u.bottom else u.width, .unit = .px }
+                else
+                    medium;
+            }
+        }
+    }
+
+    const Style = enum(u2) {
+        none,
+        line,
+        ua, // revert: until finish
+    };
+
+    const medium: Length = .{ .value = 3, .unit = .px };
+    // A reverted width: until finish
+    const ua_width: Length = .{};
+
+    const Computed = struct {
+        top_style: Style = .none,
+        right_style: Style = .none,
+        bottom_style: Style = .none,
+        left_style: Style = .none,
+        top_width: Length = medium,
+        right_width: Length = medium,
+        bottom_width: Length = medium,
+        left_width: Length = medium,
+    };
+
+    // A side's `<width> || <style> || <color>`, in any order
+    const Line = struct {
+        style: Style = .none,
+        width: Length = medium,
+
+        fn parse(value: []const u8) Line {
+            if (isRevert(std.mem.trim(u8, value, &std.ascii.whitespace))) {
+                return .{ .style = .ua, .width = ua_width };
+            }
+            var line: Line = .{};
+            var it: grammar.Components = .init(value);
+            while (it.next()) |component| {
+                if (styleOf(component) == .line) {
+                    line.style = .line;
+                } else if (component.isLength(.non_negative) or component.isKeyword(&.{ "thin", "thick" })) {
+                    line.width = width(component);
+                }
+            }
+            return line;
+        }
+    };
+
+    fn width(component: grammar.Component) Length {
+        if (component.isKeyword(&.{"thin"})) return .{ .value = 1, .unit = .px };
+        if (component.isKeyword(&.{"thick"})) return .{ .value = 5, .unit = .px };
+        if (isRevert(component.text)) return ua_width;
+        const length = Length.parseEdge(component.text);
+        return if (length.unit == .auto) medium else length;
+    }
+
+    fn styleOf(component: grammar.Component) Style {
+        if (isRevert(component.text)) return .ua;
+        return if (component.isKeyword(&.{ "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset" })) .line else .none;
+    }
+};
+
 /// How far transform's translations and the translate property move the box.
 /// Own values. They're read on every position read, like a vertical inset:
 /// nothing laid out holds them, but the hit bands and the origins do.
@@ -13038,51 +14572,88 @@ pub const Container = struct {
     };
 };
 
-/// A grid container's tracks, and where an item sits among them. The gaps
-/// are a flex container's too.
-const Grid = struct {
-    // Lines and tracks past it are at it: a list, a line or a span can ask for
-    // any number
-    const max_tracks = 10_000;
-
-    const Declared = struct {
+/// Where a box sits: its position and whether it floats.
+/// A grid container's tracks, and where an item sits among them. The rows' sizes
+/// aren't read. The gaps are a flex container's too.
+pub const Grid = struct {
+    pub const Declared = struct {
         // A shorthand comes before its longhands, so a later longhand wins
-        const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-template-rows", "grid-template-areas", "grid-auto-flow", "grid-auto-columns", "grid-auto-rows", "grid-area", "grid-column", "grid-column-start", "grid-column-end", "grid-row", "grid-row-start", "grid-row-end", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap", "grid-column-gap", "align-content", "justify-items", "justify-self", "flex", "flex-basis", "order" };
+        const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-template-areas", "grid-auto-flow", "grid-area", "grid-column", "grid-column-start", "grid-column-end", "gap", "grid-gap", "row-gap", "grid-row-gap", "column-gap", "grid-column-gap", "align-content", "place-content", "place-items", "justify-items", "place-self", "justify-self", "flex", "flex-basis", "flex-grow", "flex-shrink", "order", "grid-template-rows", "grid-auto-rows", "grid-row", "grid-row-start", "grid-row-end" };
         const reaches = [_]Reach.Field{};
 
         // What layout.Flow takes of the column list, see Columns
         tracks: ?u8 = null,
-        fill_px: ?u16 = null,
-        sizes: ?u128 = null,
-        whole: ?bool = null,
-        // Where each list was declared: GridLayout reads it from there
-        columns: ?Source = null,
-        rows: ?Source = null,
-        auto_columns: ?Source = null,
-        auto_rows: ?Source = null,
-        areas: ?Source = null,
+        // Whether it has a repeat(auto-fill) or (auto-fit), and the latter
+        fills: ?bool = null,
+        fits: ?bool = null,
+        // Whether GridTemplate has the columns' sizes
+        sized: ?bool = null,
+        area_columns: ?u8 = null,
+        area_rows: ?u8 = null,
+        rows: ?u8 = null,
+        // Whether GridTemplate has sizes for them
+        sized_rows: ?bool = null,
+        sized_auto_rows: ?bool = null,
         flow_column: ?bool = null,
         dense: ?bool = null,
-        column_start: ?Line = null,
-        column_end: ?Line = null,
-        row_start: ?Line = null,
-        row_end: ?Line = null,
+        column_start: ?i8 = null,
+        column_end: ?i8 = null,
+        column_span: ?u8 = null,
+        row_start: ?i8 = null,
+        row_end: ?i8 = null,
+        row_span: ?u8 = null,
+        // What its lines name, see GridTemplate.nameHash: with a number, that one
+        // of the lines with that name
+        column_start_name: ?u28 = null,
+        column_end_name: ?u28 = null,
+        row_start_name: ?u28 = null,
+        row_end_name: ?u28 = null,
         row_gap: ?Length = null,
         column_gap: ?Length = null,
         align_content: ?Justify = null,
-        justify_items: ?SelfAlignment = null,
-        justify_self: ?SelfAlignment = null,
+        justify_items: ?InlineAlignment = null,
+        justify_self: ?InlineAlignment = null,
         flex_basis: ?Length = null,
+        flex_grow: ?FlexFactor = null,
+        flex_shrink: ?FlexFactor = null,
         order: ?i32 = null,
+
+        // Whether it can put an item elsewhere than after the one before it
+        // (see layout.hasOrder)
+        fn places(self: *const Declared) bool {
+            inline for (.{ "fits", "area_columns", "dense", "sized_rows", "sized_auto_rows", "column_start", "column_end", "column_span", "row_start", "row_end", "row_span" }) |field| {
+                if (@field(self, field)) |value| {
+                    if (if (@TypeOf(value) == bool) value else value != 0) {
+                        return true;
+                    }
+                }
+            }
+            return (self.rows orelse 0) > 1 or (self.column_start_name orelse 0) != 0 or (self.row_start_name orelse 0) != 0 or
+                (self.column_end_name orelse 0) != 0 or (self.row_end_name orelse 0) != 0;
+        }
 
         fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
             switch (id) {
-                .flex => self.setBasis(Geometry.Declared.Flex.parse(value).basis),
+                .flex => {
+                    const flex: Geometry.Declared.Flex = .parse(value);
+                    self.setBasis(flex.basis);
+                    self.flex_grow = .of(flex.grow);
+                    self.flex_shrink = .of(flex.shrink);
+                },
                 .@"flex-basis" => self.setBasis(.parseBasis(value)),
+                .@"flex-grow" => if (Geometry.Declared.flexFactor(value)) |factor| {
+                    self.flex_grow = .of(factor);
+                },
+                .@"flex-shrink" => if (Geometry.Declared.flexFactor(value)) |factor| {
+                    self.flex_shrink = .of(factor);
+                },
                 .order => self.order = parseOrder(value),
-                .@"align-content" => self.align_content = Justify.parse(value),
-                .@"justify-items" => self.justify_items = SelfAlignment.parse(value),
-                .@"justify-self" => self.justify_self = SelfAlignment.parse(value),
+                .@"align-content" => self.align_content = .parseRows(value),
+                .@"place-content" => self.align_content = .parseRows(placeParts(value)[0]),
+                .@"place-items" => self.justify_items = .parse(placeParts(value)[1]),
+                .@"place-self" => self.justify_self = .parse(placeParts(value)[1]),
+                .@"justify-items" => self.justify_items = .parse(value),
+                .@"justify-self" => self.justify_self = .parse(value),
                 // row [column]
                 .gap, .@"grid-gap" => {
                     var it: Geometry.Declared.Components = .{ .value = value };
@@ -13092,12 +14663,32 @@ const Grid = struct {
                 },
                 .@"row-gap", .@"grid-row-gap" => self.row_gap = .parse(value),
                 .@"column-gap", .@"grid-column-gap" => self.column_gap = .parse(value),
-                .grid, .@"grid-template" => self.setTemplate(value, if (id == .grid) .grid else .template),
-                .@"grid-template-columns" => self.setColumns(value, .longhand),
-                .@"grid-template-rows" => self.rows = Source.longhand.of(value, "none"),
-                .@"grid-template-areas" => self.areas = Source.longhand.of(value, "none"),
-                .@"grid-auto-columns" => self.auto_columns = Source.longhand.of(value, "auto"),
-                .@"grid-auto-rows" => self.auto_rows = Source.longhand.of(value, "auto"),
+                // [rows / columns], or one side auto-flow: `auto-flow /
+                // columns` flows by row, `rows / auto-flow` by column
+                .grid, .@"grid-template" => {
+                    self.setColumns("none");
+                    self.setRows("none");
+                    self.flow_column = false;
+                    self.dense = hasKeyword(value, "dense");
+                    const template: GridTemplate.Shorthand = .parse(value);
+                    self.setAreas(template.rows);
+                    if (hasKeyword(template.rows, "auto-flow") == false) {
+                        self.setRows(template.rows);
+                    }
+                    if (id == .grid) {
+                        self.sized_auto_rows = GridTemplate.AutoTracks.autoFlow(template.rows).isSizedRows();
+                    }
+                    const columns = template.columns orelse return;
+                    if (hasKeyword(columns, "auto-flow")) {
+                        self.flow_column = true;
+                    } else {
+                        self.setColumns(columns);
+                    }
+                },
+                .@"grid-template-columns" => self.setColumns(value),
+                .@"grid-template-rows" => self.setRows(value),
+                .@"grid-auto-rows" => self.sized_auto_rows = GridTemplate.AutoTracks.parse(value).isSizedRows(),
+                .@"grid-template-areas" => self.setAreas(value),
                 .@"grid-auto-flow" => {
                     self.flow_column = hasKeyword(value, "column");
                     self.dense = hasKeyword(value, "dense");
@@ -13105,37 +14696,51 @@ const Grid = struct {
                 // row-start / column-start / row-end / column-end
                 .@"grid-area" => {
                     var it = std.mem.splitScalar(u8, value, '/');
-                    const row_start: Line = .parse(it.first());
-                    const column_start = lineAfter(&it, row_start);
-                    self.row_start = row_start;
-                    self.column_start = column_start;
-                    self.row_end = lineAfter(&it, row_start);
-                    self.column_end = lineAfter(&it, column_start);
+                    const row = it.next() orelse "auto";
+                    const column = it.next();
+                    self.setLines("row", row, it.next());
+                    // Its row's name when it has no other
+                    self.setLines("column", column orelse Line.named(row), it.next());
                 },
-                .@"grid-column" => {
+                inline .@"grid-row", .@"grid-column" => |shorthand| {
                     var it = std.mem.splitScalar(u8, value, '/');
-                    const start: Line = .parse(it.first());
-                    self.column_start = start;
-                    self.column_end = lineAfter(&it, start);
+                    const start = it.next() orelse "auto";
+                    self.setLines(if (shorthand == .@"grid-row") "row" else "column", start, it.next());
                 },
-                .@"grid-row" => {
-                    var it = std.mem.splitScalar(u8, value, '/');
-                    const start: Line = .parse(it.first());
-                    self.row_start = start;
-                    self.row_end = lineAfter(&it, start);
-                },
-                .@"grid-column-start" => self.column_start = .parse(value),
-                .@"grid-column-end" => self.column_end = .parse(value),
-                .@"grid-row-start" => self.row_start = .parse(value),
-                .@"grid-row-end" => self.row_end = .parse(value),
+                .@"grid-row-start" => self.setLine("row", "start", value),
+                .@"grid-row-end" => self.setLine("row", "end", value),
+                .@"grid-column-start" => self.setLine("column", "start", value),
+                .@"grid-column-end" => self.setLine("column", "end", value),
                 else => {},
             }
         }
 
-        // A shorthand's next line. One it leaves out is auto, or the area
-        // `pair`, the line before it on its axis, names.
-        fn lineAfter(it: *std.mem.SplitIterator(u8, .scalar), pair: Line) Line {
-            return if (it.next()) |value| .parse(value) else if (pair.number == 0 and pair.span == 0) pair else .{};
+        /// pub: Declarations looks for it with @hasDecl
+        pub fn accepts(id: properties.Id, value: []const u8) bool {
+            if (id != .order or parseOrder(value) != null) {
+                return true;
+            }
+            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+            // Valid, though it isn't read: a calc()
+            return std.ascii.eqlIgnoreCase(trimmed, "inherit") or std.mem.findScalar(u8, trimmed, '(') != null;
+        }
+
+        // An <integer>, clamped as Chrome does; null for anything else. inherit
+        // isn't read either.
+        fn parseOrder(value: []const u8) ?i32 {
+            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
+            for ([_][]const u8{ "initial", "unset", "revert", "revert-layer" }) |keyword| {
+                if (std.ascii.eqlIgnoreCase(trimmed, keyword)) {
+                    return 0;
+                }
+            }
+            const negative = std.mem.startsWith(u8, trimmed, "-");
+            const digits = if (negative or std.mem.startsWith(u8, trimmed, "+")) trimmed[1..] else trimmed;
+            // parseInt also takes 1_000
+            if (digits.len == 0 or std.mem.findNone(u8, digits, "0123456789") != null) {
+                return null;
+            }
+            return std.fmt.parseInt(i32, trimmed, 10) catch if (negative) std.math.minInt(i32) else std.math.maxInt(i32);
         }
 
         // Read only when Geometry's flex_sized_basis says there's one: the
@@ -13146,530 +14751,827 @@ const Grid = struct {
             }
         }
 
-        // rows / columns, the strings among the rows being the areas. In
-        // `grid`, one side can be auto-flow with the size of the tracks it
-        // adds: `auto-flow / columns` flows by row, `rows / auto-flow` by
-        // column.
-        fn setTemplate(self: *Declared, value: []const u8, source: Source) void {
-            const sides: Sides = .of(value);
-            self.rows = source.of(sides.rows, "none");
-            self.areas = if (std.mem.findAny(u8, sides.rows, "\"'") == null) .none else source;
-            self.setColumns(sides.columns, source);
-            if (source != .grid) {
-                return;
-            }
-            const by_column = hasKeyword(sides.columns, "auto-flow");
-            self.flow_column = by_column;
-            self.dense = hasKeyword(if (by_column) sides.columns else sides.rows, "dense");
-            self.auto_rows = .none;
-            self.auto_columns = .none;
-            if (by_column) {
-                self.setColumns("none", source);
-                self.auto_columns = source.of(Sides.autoTracks(sides.columns), "auto");
-            } else if (hasKeyword(sides.rows, "auto-flow")) {
-                self.rows = .none;
-                self.auto_rows = source.of(Sides.autoTracks(sides.rows), "auto");
-            }
+        fn setColumns(self: *Declared, value: []const u8) void {
+            const columns: GridTemplate.Tracks = .parse(value);
+            self.tracks = if (columns.len == 0) trackCount(value, true) else columns.count();
+            self.fills = columns.fill_len != 0;
+            self.fits = columns.fits;
+            self.sized = columns.isSized();
         }
 
-        fn setColumns(self: *Declared, value: []const u8, source: Source) void {
-            const columns: Columns = .parse(value);
-            self.tracks = columns.tracks;
-            self.fill_px = columns.fill_px;
-            self.sizes = columns.sizes;
-            self.whole = columns.whole;
-            self.columns = source.of(value, "none");
+        fn setRows(self: *Declared, value: []const u8) void {
+            const rows: GridTemplate.Tracks = .parse(value);
+            // Those with areas are counted by them
+            self.rows = if (std.mem.findAny(u8, value, "\"'") != null) 0 else if (rows.len == 0) trackCount(value, true) else rows.count() +| rows.fill_len;
+            self.sized_rows = rows.isSizedRows();
         }
 
-        fn hasKeyword(value: []const u8, keyword: []const u8) bool {
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-            while (it.next()) |token| {
-                if (std.ascii.eqlIgnoreCase(token, keyword)) {
-                    return true;
-                }
-            }
-            return false;
+        fn setAreas(self: *Declared, value: []const u8) void {
+            const areas: GridTemplate.Areas = .parse(value);
+            self.area_columns = areas.columns;
+            self.area_rows = areas.rows;
         }
 
-        fn parseOrder(value: []const u8) ?i32 {
-            const trimmed = std.mem.trim(u8, value, &std.ascii.whitespace);
-            return std.fmt.parseInt(i32, trimmed, 10) catch null;
-        }
-    };
-
-    // The declaration a list is in: its own property's, or a shorthand's
-    const Source = enum(u2) {
-        none,
-        longhand,
-        template, // grid-template
-        grid,
-
-        // None when `value` is `initial`, the list's initial value, or a
-        // keyword for it
-        fn of(self: Source, value: []const u8, initial: []const u8) Source {
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
-            while (it.next()) |token| {
-                if (std.ascii.eqlIgnoreCase(token, initial) == false and isWide(token) == false) {
-                    return self;
-                }
-            }
-            return .none;
-        }
-    };
-
-    // The two sides of a grid-template or grid value: rows / columns
-    const Sides = struct {
-        rows: []const u8,
-        columns: []const u8 = "",
-
-        fn of(value: []const u8) Sides {
-            var tokens: Tokens = .{ .rest = value };
-            while (tokens.next()) |token| {
-                // A slash can touch what's on its sides: 20px/1fr
-                const slash = if (std.mem.findAny(u8, token[0..1], "[\"'") != null) null else tokenSlash(token);
-                if (slash) |i| {
-                    const at = @intFromPtr(token.ptr) - @intFromPtr(value.ptr) + i;
-                    return .{ .rows = value[0..at], .columns = value[at + 1 ..] };
-                }
-            }
-            return .{ .rows = value };
+        // Without an end, a named start is both
+        fn setLines(self: *Declared, comptime axis: []const u8, start_value: []const u8, end_value: ?[]const u8) void {
+            const start = Line.parse(start_value);
+            const end = Line.parse(end_value orelse Line.named(start_value));
+            @field(self, axis ++ "_start_name") = start.name;
+            @field(self, axis ++ "_end_name") = end.name;
+            @field(self, axis ++ "_start") = start.number;
+            @field(self, axis ++ "_end") = end.number;
+            @field(self, axis ++ "_span") = @max(start.span, end.span);
         }
 
-        // Outside a function's arguments: calc(100% / 3)
-        fn tokenSlash(token: []const u8) ?usize {
-            var depth: u32 = 0;
-            for (token, 0..) |c, i| {
-                switch (c) {
-                    '(' => depth += 1,
-                    ')' => depth -|= 1,
-                    '/' => if (depth == 0) return i,
-                    else => {},
-                }
-            }
-            return null;
-        }
-
-        // What an auto-flow side says of the tracks it adds
-        fn autoTracks(side: []const u8) []const u8 {
-            var rest = std.mem.trim(u8, side, &std.ascii.whitespace);
-            while (true) {
-                const end = std.mem.findAny(u8, rest, &std.ascii.whitespace) orelse rest.len;
-                const word = rest[0..end];
-                if (std.ascii.eqlIgnoreCase(word, "auto-flow") == false and std.ascii.eqlIgnoreCase(word, "dense") == false) {
-                    return rest;
-                }
-                rest = std.mem.trimStart(u8, rest[end..], &std.ascii.whitespace);
+        fn setLine(self: *Declared, comptime axis: []const u8, comptime side: []const u8, value: []const u8) void {
+            const line = Line.parse(value);
+            @field(self, axis ++ "_" ++ side) = line.number;
+            @field(self, axis ++ "_" ++ side ++ "_name") = line.name;
+            const span = &@field(self, axis ++ "_span");
+            if (line.span != 0 or span.* == null) {
+                span.* = line.span;
             }
         }
-    };
 
-    /// A track list's tokens: a size, a function with its arguments, a line's
-    /// [names], a row's string.
-    pub const Tokens = struct {
-        rest: []const u8,
+        // One side of grid-column: a line number, `span n`, an area's name,
+        // or auto (a name no area has is auto too)
+        const Line = struct {
+            number: i8 = 0,
+            span: u8 = 0,
+            name: u28 = 0,
 
-        pub fn next(self: *Tokens) ?[]const u8 {
-            const text = std.mem.trimStart(u8, self.rest, &std.ascii.whitespace);
-            if (text.len == 0) {
-                return null;
+            // `value` if it's a name, else auto
+            fn named(value: []const u8) []const u8 {
+                const line = parse(value);
+                return if (line.name != 0 and line.number == 0) value else "auto";
             }
-            const end = switch (text[0]) {
-                '[' => through(text, ']'),
-                '"', '\'' => |quote| through(text, quote),
-                else => blk: {
-                    var depth: u32 = 0;
-                    for (text, 0..) |c, i| {
-                        switch (c) {
-                            '(' => depth += 1,
-                            ')' => {
-                                depth -|= 1;
-                                // Minified, the next one can follow it:
-                                // minmax(0,1fr)minmax(0,1fr)
-                                if (depth == 0) break :blk i + 1;
-                            },
-                            '[', '"', '\'' => if (depth == 0) break :blk i,
-                            else => if (depth == 0 and std.ascii.isWhitespace(c)) break :blk i,
-                        }
-                    }
-                    break :blk text.len;
-                },
-            };
-            self.rest = text[end..];
-            return text[0..end];
-        }
 
-        fn through(text: []const u8, close: u8) usize {
-            return if (std.mem.findScalarPos(u8, text, 1, close)) |i| i + 1 else text.len;
-        }
-
-        /// The arguments of a call of `name`, null for any other token.
-        pub fn arguments(token: []const u8, name: []const u8) ?[]const u8 {
-            if (std.ascii.startsWithIgnoreCase(token, name) == false) {
-                return null;
-            }
-            const rest = token[name.len..];
-            return if (rest.len >= 2 and rest[0] == '(' and rest[rest.len - 1] == ')') rest[1 .. rest.len - 1] else null;
-        }
-
-        /// A function's two arguments, trimmed: what's before its last
-        /// comma, not one in a function among them, and after it.
-        pub fn pair(args: []const u8) ?[2][]const u8 {
-            var depth: u32 = 0;
-            var last: ?usize = null;
-            for (args, 0..) |c, i| {
-                switch (c) {
-                    '(' => depth += 1,
-                    ')' => depth -|= 1,
-                    ',' => if (depth == 0) {
-                        last = i;
-                    },
-                    else => {},
-                }
-            }
-            const comma = last orelse return null;
-            return .{ std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), std.mem.trim(u8, args[comma + 1 ..], &std.ascii.whitespace) };
-        }
-
-        /// repeat()'s count and its list
-        pub fn repeat(token: []const u8) ?[2][]const u8 {
-            const args = arguments(token, "repeat") orelse return null;
-            const comma = std.mem.findScalar(u8, args, ',') orelse return null;
-            return .{ std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), args[comma + 1 ..] };
-        }
-    };
-
-    // A column list as layout.Flow takes it: tracks no content sizes, that
-    // fill the grid.
-    const Columns = struct {
-        // How many; 0 for none
-        tracks: u8 = 0,
-        // Or the least width of each track a repeat(auto-fill, …) adds as
-        // many of as fit, alone in its list; 0 for none
-        fill_px: u16 = 0,
-        // Each one's size, the first in the lowest bits (see Track). 0 when
-        // they share the grid's width evenly.
-        sizes: u128 = 0,
-        // Anything else is GridLayout's
-        whole: bool = false,
-
-        const max_sized = 8;
-
-        fn parse(value: []const u8) Columns {
-            var list: List = .{};
-            if (list.add(value, false) == false) {
-                return .{ .whole = true };
-            }
-            if (list.count == 0) {
-                return .{ .fill_px = list.fill_px };
-            }
-            if (list.flex > 0 and list.flex < 100) {
-                // They leave some of the width: .3fr .2fr
-                return .{ .whole = true };
-            }
-            const count: u8 = @intCast(list.count);
-            if (list.equal and list.first.kind == .fr) {
-                return .{ .tracks = count };
-            }
-            // A lone track isn't as wide as the grid
-            return if (count == 1 or count > max_sized) .{ .whole = true } else .{ .tracks = count, .sizes = list.sizes };
-        }
-
-        const List = struct {
-            count: u32 = 0,
-            fill_px: u16 = 0,
-            sizes: u128 = 0,
-            // The fr tracks', × 100
-            flex: u32 = 0,
-            first: Track = .{},
-            equal: bool = true,
-
-            // False for a list that isn't layout.Flow's
-            fn add(self: *List, value: []const u8, repeated: bool) bool {
-                var tokens: Tokens = .{ .rest = value };
-                while (tokens.next()) |token| {
-                    if (token[0] == '[' or std.ascii.eqlIgnoreCase(token, "none") or isWide(token)) {
-                        continue;
-                    }
-                    if (self.fill_px != 0) {
-                        return false;
-                    }
-                    if (Tokens.repeat(token)) |args| {
-                        const times, const tracks = args;
-                        if (std.ascii.eqlIgnoreCase(times, "auto-fill")) {
-                            self.fill_px = fillPx(tracks) orelse return false;
-                            if (self.count != 0 or repeated) {
-                                return false;
-                            }
-                            continue;
-                        }
-                        const count = std.fmt.parseInt(u8, times, 10) catch return false;
-                        if (repeated) {
-                            return false;
-                        }
-                        for (0..count) |_| {
-                            if (self.add(tracks, true) == false) {
-                                return false;
-                            }
-                        }
-                        continue;
-                    }
-                    const track = Track.parse(token) orelse return false;
-                    if (self.count == std.math.maxInt(u8)) {
-                        return false;
-                    }
-                    if (self.count == 0) {
-                        self.first = track;
-                    } else if (track != self.first) {
-                        self.equal = false;
-                    }
-                    if (track.kind == .fr) {
-                        self.flex += track.value;
-                    }
-                    if (self.count < max_sized) {
-                        self.sizes |= @as(u128, @as(u16, @bitCast(track))) << @intCast(self.count * 16);
-                    }
-                    self.count += 1;
+            fn isName(token: []const u8) bool {
+                inline for (.{ "auto", "initial", "inherit", "unset", "revert", "revert-layer" }) |keyword| {
+                    if (std.ascii.eqlIgnoreCase(token, keyword)) return false;
                 }
                 return true;
             }
 
-            // The width of minmax(200px, 1fr)
-            fn fillPx(tracks: []const u8) ?u16 {
-                var tokens: Tokens = .{ .rest = tracks };
-                const token = tokens.next() orelse return null;
-                if (tokens.next() != null) {
-                    return null;
+            fn parse(value: []const u8) Line {
+                var line: Line = .{};
+                var is_span = false;
+                var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+                while (it.next()) |token| {
+                    if (std.ascii.eqlIgnoreCase(token, "span")) {
+                        is_span = true;
+                        continue;
+                    }
+                    const n = std.fmt.parseInt(i32, token, 10) catch {
+                        if (isName(token)) {
+                            line.name = GridTemplate.nameHash(token);
+                        }
+                        continue;
+                    };
+                    if (is_span) {
+                        line.span = @intCast(std.math.clamp(n, 1, 255));
+                    } else {
+                        line.number = @intCast(std.math.clamp(n, -127, 127));
+                    }
                 }
-                const min, const max = Tokens.pair(Tokens.arguments(token, "minmax") orelse return null) orelse return null;
-                const least = Track.parse(min) orelse return null;
-                const most = Track.parseMax(max) orelse return null;
-                return if (least.kind == .px and least.value > 0 and most.kind == .fr and most.value >= 100) least.value else null;
+                if (is_span and line.span == 0) {
+                    line.span = 1;
+                }
+                if (is_span) {
+                    // TODO: a span to a line of that name
+                    line.name = 0;
+                }
+                return line;
             }
         };
-    };
 
-    /// A column's size, for layout.Flow
-    pub const Track = packed struct(u16) {
-        // px, fr × 100, % × 10; nothing for the kinds evalGridTrack finds
-        value: u13 = 0,
-        kind: enum(u3) {
-            none,
-            px,
-            fr,
-            percent,
-            expr,
-            // minmax(0, 948px): what's left, up to there
-            capped,
-            capped_expr,
-        } = .none,
-
-        // Null for one its items' content sizes
-        fn parse(token: []const u8) ?Track {
-            if (Tokens.arguments(token, "minmax")) |args| {
-                const min, const max = Tokens.pair(args) orelse return null;
-                var track = Track.parseMax(max) orelse return null;
-                if (track.kind == .fr and std.ascii.eqlIgnoreCase(min, "auto")) {
-                    // minmax(auto, Nfr) has an automatic minimum size from content: GridLayout sizes it.
-                    return null;
-                }
-                const least = Track.parse(min) orelse return null;
-                if (least.kind == .fr or least.kind == .expr or least.value != 0) {
-                    return null;
-                }
-                switch (track.kind) {
-                    .fr => {},
-                    .px => track.kind = .capped,
-                    .percent, .expr => track = .{ .kind = .capped_expr },
-                    .none, .capped, .capped_expr => return null,
-                }
-                return track;
-            }
-            // Bare `<flex>` is `minmax(auto, <flex>)` (CSS Grid §7.2.3): content can size it.
-            if (std.ascii.endsWithIgnoreCase(token, "fr")) {
-                return null;
-            }
-            return Track.parseNonFr(token);
-        }
-
-        fn parseMax(token: []const u8) ?Track {
-            if (std.ascii.endsWithIgnoreCase(token, "fr")) {
-                const factor = std.fmt.parseFloat(f64, token[0 .. token.len - 2]) catch return null;
-                return Track.exact(.fr, factor * 100);
-            }
-            return Track.parseNonFr(token);
-        }
-
-        fn parseNonFr(token: []const u8) ?Track {
-            if (Calc.isCalc(token)) {
-                return .{ .kind = .expr };
-            }
-            const length = units.parse(token) catch return null;
-            return switch (length.unit) {
-                .none, .px => Track.exact(.px, length.value) orelse .{ .kind = .expr },
-                .percentage => Track.exact(.percent, length.value * 10) orelse .{ .kind = .expr },
-                .deg, .grad, .rad, .turn => null,
-                else => if (length.value == 0) .{ .kind = .px } else .{ .kind = .expr },
-            };
-        }
-
-        // Null for a value that doesn't fit
-        fn exact(kind: @FieldType(Track, "kind"), value: f64) ?Track {
-            if (value < 0 or value > std.math.maxInt(u13) or value != @round(value)) {
-                return null;
-            }
-            return .{ .kind = kind, .value = @intFromFloat(value) };
-        }
-
-        // The `target`-th of a list, its repeat()s written out
-        fn at(value: []const u8, target: *u8) ?[]const u8 {
-            var tokens: Tokens = .{ .rest = value };
-            while (tokens.next()) |token| {
-                if (token[0] == '[') {
-                    continue;
-                }
-                if (Tokens.repeat(token)) |args| {
-                    const times, const tracks = args;
-                    const count = std.fmt.parseInt(u8, times, 10) catch return null;
-                    for (0..count) |_| {
-                        if (Track.at(tracks, target)) |found| {
-                            return found;
-                        }
-                    }
-                    continue;
-                }
-                if (target.* == 0) {
-                    return token;
-                }
-                target.* -= 1;
-            }
-            return null;
-        }
-    };
-
-    /// What one side of an item's placement names: a line by its number or its
-    /// name, or how many tracks from its other side's. All 0 for auto.
-    pub const Line = packed struct(u64) {
-        // Negative from the end
-        number: i16 = 0,
-        span: u16 = 0,
-        // See nameHash
-        name: u32 = 0,
-
-        fn parse(value: []const u8) Line {
-            var number: i32 = 0;
-            var name: u32 = 0;
-            var is_span = false;
-            var it = std.mem.tokenizeAny(u8, value, &std.ascii.whitespace);
+        // How many tracks a list has whose sizes GridTemplate.Tracks can't hold
+        fn trackCount(value: []const u8, repeats: bool) u8 {
+            var count: u8 = 0;
+            var it: GridTemplate.TrackIterator = .{ .value = value };
             while (it.next()) |token| {
-                if (std.ascii.eqlIgnoreCase(token, "span")) {
-                    is_span = true;
-                } else if (std.fmt.parseInt(i32, token, 10)) |n| {
-                    number = n;
-                } else |_| if (std.ascii.eqlIgnoreCase(token, "auto") == false and isWide(token) == false) {
-                    name = nameHash(token);
+                if (std.ascii.eqlIgnoreCase(token, "none") or std.ascii.eqlIgnoreCase(token, "subgrid")) {
+                    continue;
                 }
+                const args = GridTemplate.arguments(token, "repeat") orelse {
+                    count +|= 1;
+                    continue;
+                };
+                if (repeats == false) {
+                    // repeat() doesn't nest
+                    return 0;
+                }
+                const comma = std.mem.indexOfScalar(u8, args, ',') orelse continue;
+                const times = std.fmt.parseInt(u8, std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), 10) catch 2;
+                count +|= times *| trackCount(args[comma + 1 ..], false);
             }
-            if (is_span) {
-                // To the next line of a name isn't modelled
-                return .{ .span = @intCast(std.math.clamp(number, 1, max_tracks)) };
-            }
-            return .{ .number = @intCast(std.math.clamp(number, -max_tracks, max_tracks)), .name = name };
-        }
-
-        // Neither a line nor more than the track an item takes anyway
-        fn isAuto(self: Line) bool {
-            return self.number == 0 and self.name == 0 and self.span <= 1;
+            return count;
         }
     };
 
-    fn isWide(token: []const u8) bool {
-        inline for (.{ "initial", "unset", "inherit", "revert", "revert-layer" }) |keyword| {
-            if (std.ascii.eqlIgnoreCase(token, keyword)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /// A line's or an area's name, 0 being none
-    pub fn nameHash(name: []const u8) u32 {
-        const hash: u32 = @truncate(std.hash.Wyhash.hash(0, name));
-        return if (hash == 0) 1 else hash;
-    }
-
-    const Computed = packed struct {
+    const Computed = packed struct(u381) {
         tracks: u8 = 0,
-        fill_px: u16 = 0,
-        sizes: u128 = 0,
-        whole: bool = false,
-        columns: Source = .none,
-        rows: Source = .none,
-        auto_columns: Source = .none,
-        auto_rows: Source = .none,
-        areas: Source = .none,
+        fills: bool = false,
+        fits: bool = false,
+        sized: bool = false,
+        area_columns: u8 = 0,
+        area_rows: u8 = 0,
+        rows: u8 = 0,
+        sized_rows: bool = false,
+        sized_auto_rows: bool = false,
         flow_column: bool = false,
         dense: bool = false,
-        column_start: Line = .{},
-        column_end: Line = .{},
-        row_start: Line = .{},
-        row_end: Line = .{},
+        column_start: i8 = 0,
+        column_end: i8 = 0,
+        column_span: u8 = 0,
+        row_start: i8 = 0,
+        row_end: i8 = 0,
+        row_span: u8 = 0,
+        column_start_name: u28 = 0,
+        column_end_name: u28 = 0,
+        row_start_name: u28 = 0,
+        row_end_name: u28 = 0,
         // `normal` is auto: no gap
         row_gap: Length = .{},
         column_gap: Length = .{},
-        // `normal` stretches, here too
-        align_content: Justify = .stretch,
-        justify_items: SelfAlignment = .stretch,
-        justify_self: SelfAlignment = .auto,
+        // `normal` stretches
+        // .flex_start for `normal`: its auto rows stretch
+        align_content: Justify = .flex_start,
+        justify_items: InlineAlignment = .{ .to = .stretch },
+        justify_self: InlineAlignment = .{ .to = .auto },
         // A flex item's: here and not with its width, which every box has
         flex_basis: Length = .{},
+        flex_grow: FlexFactor = .of(0),
+        flex_shrink: FlexFactor = .of(1),
         order: i32 = 0,
+    };
+};
 
-        // Whether a grid's columns can leave some of its width: only an fr
-        // takes what there is
-        fn leavesSpace(self: Computed) bool {
-            if (self.sizes == 0) {
-                // They share it evenly, but where there's only an auto one
-                return self.tracks == 0 and self.fill_px == 0;
+/// A grid's template: its columns' sizes and its named areas. Apart from Grid,
+/// which every flex and grid item reads: only a grid that declares one of the two
+/// has a use for this.
+pub const GridTemplate = struct {
+    const Declared = struct {
+        // A shorthand comes before its longhands, so a later longhand wins
+        const names = [_][]const u8{ "grid", "grid-template", "grid-template-columns", "grid-template-areas", "grid-auto-columns", "grid-template-rows", "grid-auto-rows" };
+        const reaches = [_]Reach.Field{};
+
+        columns: ?Tracks = null,
+        column_lines: ?LineNames = null,
+        areas: ?Areas = null,
+        // The first one, when it's a list
+        auto_columns: ?Track = null,
+        rows: ?Tracks = null,
+        row_lines: ?LineNames = null,
+        auto_rows: ?AutoTracks = null,
+
+        fn apply(self: *Declared, id: properties.Id, value: []const u8) void {
+            switch (id) {
+                .grid, .@"grid-template" => {
+                    const template: Shorthand = .parse(value);
+                    self.areas = .parse(template.rows);
+                    self.setColumns(template.columns orelse "none");
+                    self.setRows(template.rows);
+                    if (id == .grid) {
+                        self.auto_columns = autoFlowTrack(template.columns orelse "");
+                        self.auto_rows = .autoFlow(template.rows);
+                    }
+                },
+                .@"grid-template-columns" => self.setColumns(value),
+                .@"grid-template-areas" => self.areas = .parse(value),
+                .@"grid-template-rows" => self.setRows(value),
+                .@"grid-auto-rows" => self.auto_rows = .parse(value),
+                .@"grid-auto-columns" => {
+                    var it: TrackIterator = .{ .value = value };
+                    self.auto_columns = Track.parse(it.next() orelse "") orelse .{};
+                },
+                else => {},
             }
-            for (0..Columns.max_sized) |i| {
-                const track: Track = @bitCast(@as(u16, @truncate(self.sizes >> @intCast(i * 16))));
-                if (track.kind == .fr) {
-                    return false;
+        }
+
+        fn setColumns(self: *Declared, value: []const u8) void {
+            self.columns = .parse(value);
+            self.column_lines = .parse(value);
+        }
+
+        fn setRows(self: *Declared, value: []const u8) void {
+            self.rows = .parse(value);
+            self.row_lines = .parse(value);
+        }
+
+        // The size after the grid shorthand's `auto-flow [dense]`, auto without
+        fn autoFlowTrack(columns: []const u8) Track {
+            var auto_flow = false;
+            var it: TrackIterator = .{ .value = columns };
+            while (it.next()) |token| {
+                if (std.ascii.eqlIgnoreCase(token, "auto-flow")) {
+                    auto_flow = true;
+                } else if (std.ascii.eqlIgnoreCase(token, "dense") == false) {
+                    return if (auto_flow) Track.parse(token) orelse .{} else .{};
                 }
             }
-            return true;
-        }
-
-        // Whether an item goes where layout.Flow wouldn't put it in `grid`: on
-        // a row it names or on several, at a line with a name, past the
-        // grid's columns, or out of the tree's order
-        fn isPlaced(self: Computed, grid: Computed) bool {
-            if (self.row_start.isAuto() == false or self.row_end.isAuto() == false or self.order != 0) {
-                return true;
-            }
-            if (self.column_start.name != 0 or self.column_end.name != 0) {
-                return true;
-            }
-            if (grid.fill_px != 0) {
-                // As many columns as fit: layout.Flow keeps it among them
-                return false;
-            }
-            const start = lineIndex(self.column_start.number, grid.tracks);
-            const end = lineIndex(self.column_end.number, grid.tracks);
-            const span: i32 = @max(1, if (self.column_start.span != 0) self.column_start.span else self.column_end.span);
-            const from = start orelse if (end) |e| e - span else 0;
-            const to = if (start == null or end == null) from + span else if (end.? == from) from + 1 else end.?;
-            return from < 0 or to <= from or to > @max(1, grid.tracks);
-        }
-
-        // From the first line, null for auto
-        fn lineIndex(number: i32, tracks: i32) ?i32 {
-            if (number == 0) {
-                return null;
-            }
-            return if (number > 0) number - 1 else tracks + 1 + number;
+            return .{};
         }
     };
+
+    const Computed = struct {
+        columns: Tracks = .{},
+        column_lines: LineNames = .{},
+        areas: Areas = .{},
+        auto_columns: Track = .{},
+        rows: Tracks = .{},
+        row_lines: LineNames = .{},
+        auto_rows: AutoTracks = .{},
+
+        // The line, from 1 or from the end, that an item's `name` is for (CSS Grid
+        // 1 §8.3): its area's, else the first one with that name, or the `number`th
+        fn line(self: *const Computed, comptime axis: []const u8, comptime side: []const u8, names: *const LineNames, name: u28, number: i8) ?i8 {
+            const is_start = comptime std.mem.eql(u8, side, "start");
+            if (number != 0) {
+                return names.find(name, number);
+            }
+            for (self.areas.items[0..self.areas.len]) |area| {
+                const first, const last = if (comptime std.mem.eql(u8, axis, "column")) .{ area.first, area.last } else .{ area.row, area.last_row };
+                if (area.name == name) {
+                    return @intCast(if (is_start) @min(first, 125) + 1 else @min(last, 125) + 2);
+                }
+                // An area names its lines too
+                if (hashMore(area.name, "-start") == name) {
+                    return @intCast(@min(first, 125) + 1);
+                }
+                if (hashMore(area.name, "-end") == name) {
+                    return @intCast(@min(last, 125) + 2);
+                }
+            }
+            return names.find(hashMore(name, "-" ++ side), 1) orelse names.find(name, 1);
+        }
+    };
+
+    // The [names] of a track list's lines
+    const LineNames = struct {
+        len: u8 = 0,
+        // Whether it has more than `items` holds
+        more: bool = false,
+        items: [12]Name = @splat(.{}),
+
+        const Name = packed struct(u32) {
+            name: u24 = 0, // nameHash's low bits
+
+            // From 1, or from the end (-1) after a repeat(auto-fill)
+            line: i8 = 0,
+        };
+
+        fn parse(value: []const u8) LineNames {
+            var self: LineNames = .{};
+            if (std.mem.findScalar(u8, value, '[') == null) {
+                return self;
+            }
+            var line: i32 = 1;
+            var filled: ?u8 = null;
+            self.append(value, &line, &filled, true);
+            if (filled) |first| {
+                // `line` is past the last track: counted from it
+                for (self.items[first..self.len]) |*item| {
+                    item.line = @intCast(@max(-127, item.line - line - 1));
+                }
+            }
+            return self;
+        }
+
+        // `filled`: how many names come before the repeat(auto-fill)
+        fn append(self: *LineNames, value: []const u8, line: *i32, filled: *?u8, repeats: bool) void {
+            var it: TrackIterator = .{ .value = value };
+            while (true) {
+                while (it.pos < value.len and std.ascii.isWhitespace(value[it.pos])) {
+                    it.pos += 1;
+                }
+                if (it.pos == value.len) {
+                    return;
+                }
+                if (value[it.pos] == '[') {
+                    const close = std.mem.findScalarPos(u8, value, it.pos, ']') orelse return;
+                    var names = std.mem.tokenizeAny(u8, value[it.pos + 1 .. close], &std.ascii.whitespace);
+                    while (names.next()) |name| {
+                        if (self.len == self.items.len or line.* > 126) {
+                            self.more = true;
+                            break;
+                        }
+                        self.items[self.len] = .{ .name = @truncate(nameHash(name)), .line = @intCast(line.*) };
+                        self.len += 1;
+                    }
+                    it.pos = close + 1;
+                    continue;
+                }
+                const token = it.next() orelse return;
+                const args = arguments(token, "repeat") orelse {
+                    line.* += 1;
+                    continue;
+                };
+                if (repeats == false) {
+                    // repeat() doesn't nest: the list isn't valid (see Tracks)
+                    return;
+                }
+                const comma = std.mem.findScalar(u8, args, ',') orelse return;
+                const list = args[comma + 1 ..];
+                if (std.fmt.parseInt(u8, std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), 10)) |times| {
+                    for (0..times) |_| {
+                        if (self.more) break;
+                        self.append(list, line, filled, false);
+                    }
+                } else |_| {
+                    // Its own names are on as many lines as it's repeated: TODO
+                    self.more = self.more or std.mem.findScalar(u8, list, '[') != null;
+                    filled.* = self.len;
+                }
+            }
+        }
+
+        // The nth line with that name, from the last one below 0
+        fn find(self: *const LineNames, name: u28, nth: i8) ?i8 {
+            var left: i32 = @intCast(@abs(nth));
+            for (0..self.len) |i| {
+                const item = self.items[if (nth > 0) i else self.len - 1 - i];
+                if (item.name == @as(u24, @truncate(name))) {
+                    left -= 1;
+                    if (left == 0) {
+                        return item.line;
+                    }
+                }
+            }
+            return null;
+        }
+    };
+
+    // A list of tracks: each entry so many times over, or all of them `times`
+    const Tracks = TracksOf(8);
+    // grid-auto-rows: seldom more than one
+    const AutoTracks = TracksOf(3);
+
+    fn TracksOf(comptime max_entries: usize) type {
+        return struct {
+            len: u8 = 0,
+            times: u8 = 1,
+            // The entries of a repeat(auto-fill) or (auto-fit), none without
+            fill_at: u8 = 0,
+            fill_len: u8 = 0,
+            fits: bool = false,
+            counts: [max_entries]u8 = @splat(0),
+            entries: [max_entries]Track = @splat(.{}),
+
+            const Self = @This();
+
+            // Empty when there are none, or their sizes aren't known: subgrid, or too
+            // many of different sizes
+            fn parse(value: []const u8) Self {
+                if (std.mem.findAny(u8, value, "\"'") != null) {
+                    return withAreas(value);
+                }
+                var it: TrackIterator = .{ .value = value };
+                const first = it.next() orelse return .{};
+                var self: Self = .{};
+                if (it.next() == null) {
+                    if (arguments(first, "repeat")) |args| {
+                        const comma = std.mem.findScalar(u8, args, ',') orelse return .{};
+                        if (std.fmt.parseInt(u8, std.mem.trim(u8, args[0..comma], &std.ascii.whitespace), 10)) |times| {
+                            if (self.append(args[comma + 1 ..], false) == false) {
+                                return .{};
+                            }
+                            if (self.len == 1) {
+                                self.counts[0] *|= times;
+                            } else {
+                                self.times = @max(1, times);
+                            }
+                            return self;
+                        } else |_| {}
+                    }
+                }
+                return if (self.append(value, true)) self else .{};
+            }
+
+            fn append(self: *Self, value: []const u8, repeats: bool) bool {
+                var it: TrackIterator = .{ .value = value };
+                while (it.next()) |token| {
+                    if (arguments(token, "repeat")) |args| {
+                        const comma = std.mem.findScalar(u8, args, ',') orelse return false;
+                        const list = args[comma + 1 ..];
+                        const keyword = std.mem.trim(u8, args[0..comma], &std.ascii.whitespace);
+                        // repeat() doesn't nest
+                        if (repeats == false) {
+                            return false;
+                        }
+                        if (std.fmt.parseInt(u8, keyword, 10)) |times| {
+                            for (0..times) |_| {
+                                if (self.append(list, false) == false) return false;
+                            }
+                            continue;
+                        } else |_| {}
+                        self.fits = std.ascii.eqlIgnoreCase(keyword, "auto-fit");
+                        if (self.fill_len != 0 or (self.fits == false and std.ascii.eqlIgnoreCase(keyword, "auto-fill") == false)) {
+                            return false;
+                        }
+                        const at_entry = self.len;
+                        var repeated: TrackIterator = .{ .value = list };
+                        while (repeated.next()) |t| {
+                            if (self.add(parseTrack(t) orelse return false, false) == false) return false;
+                        }
+                        self.fill_at = at_entry;
+                        self.fill_len = self.len - at_entry;
+                        continue;
+                    }
+                    if (self.add(parseTrack(token) orelse return false, self.len > self.fill_at + self.fill_len) == false) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            // `merges`: whether it can be one more of the last entry
+            fn add(self: *Self, track: Track, merges: bool) bool {
+                if (merges and self.len != 0 and std.meta.eql(self.entries[self.len - 1], track) and self.counts[self.len - 1] != 255) {
+                    self.counts[self.len - 1] += 1;
+                    return true;
+                }
+                if (self.len == max_entries) {
+                    return false;
+                }
+                self.entries[self.len] = track;
+                self.counts[self.len] = 1;
+                self.len += 1;
+                return true;
+            }
+
+            // One whose size isn't read, a clamp(), shares the width, no smaller than
+            // the first px length in it
+            fn parseTrack(token: []const u8) ?Track {
+                if (Track.parse(token)) |track| {
+                    return track;
+                }
+                if (std.mem.findScalar(u8, token, '(') == null) {
+                    return null;
+                }
+                var track: Track = .{ .min = .{ .kind = .length, .length = .{ .unit = .px } }, .max = .{ .kind = .fr, .length = .{ .value = 1 } } };
+                var it = std.mem.tokenizeAny(u8, token, " \t\n\r(),");
+                while (it.next()) |part| {
+                    if (std.ascii.endsWithIgnoreCase(part, "px")) {
+                        track.min.length = .parse(part);
+                        break;
+                    }
+                }
+                return track;
+            }
+
+            // The size after each row's areas, auto without one
+            fn withAreas(value: []const u8) Self {
+                var rows: Self = .{};
+                var rest = value;
+                while (std.mem.findAny(u8, rest, "\"'")) |open| {
+                    const close = std.mem.findScalarPos(u8, rest, open + 1, rest[open]) orelse break;
+                    rest = rest[close + 1 ..];
+                    const end = std.mem.findAny(u8, rest, "\"'") orelse rest.len;
+                    var it: TrackIterator = .{ .value = rest[0..end] };
+                    if (rows.add(Track.parse(it.next() orelse "auto") orelse .{}, true) == false) {
+                        return .{};
+                    }
+                }
+                return rows;
+            }
+
+            // Those after the grid shorthand's `auto-flow [dense]`, none without
+            fn autoFlow(value: []const u8) Self {
+                const keyword = std.ascii.findIgnoreCase(value, "auto-flow") orelse return .{};
+                const rest = std.mem.trimStart(u8, value[keyword + "auto-flow".len ..], &std.ascii.whitespace);
+                return parse(if (std.ascii.startsWithIgnoreCase(rest, "dense")) rest["dense".len..] else rest);
+            }
+
+            // Without those of a repeat(auto-fill)
+            fn count(self: *const Self) u8 {
+                return self.once() *| self.times;
+            }
+
+            fn once(self: *const Self) u8 {
+                var total: u8 = 0;
+                for (self.counts[0..self.len], 0..) |n, i| {
+                    if (i < self.fill_at or i >= self.fill_at + self.fill_len) total +|= n;
+                }
+                return total;
+            }
+
+            // Track `i`, `fill` of them being the repeat(auto-fill)'s
+            fn at(self: *const Self, i: u32, fill: u32) Track {
+                var left = if (self.times > 1) i % @max(1, self.once()) else i;
+                var entry: usize = 0;
+                while (entry < self.len) : (entry += 1) {
+                    if (entry == self.fill_at and self.fill_len != 0) {
+                        if (left < fill) {
+                            return self.entries[entry + left % self.fill_len];
+                        }
+                        left -= fill;
+                        entry += self.fill_len;
+                        if (entry >= self.len) break;
+                    }
+                    if (left < self.counts[entry]) {
+                        return self.entries[entry];
+                    }
+                    left -= self.counts[entry];
+                }
+                return .{};
+            }
+
+            // The same with the list going on both ways, auto without one
+            fn around(self: *const Self, i: i64) Track {
+                const total = self.count();
+                return if (total == 0) .{} else self.at(@intCast(@mod(i, total)), 0);
+            }
+
+            // Whether columns aren't what most grids have: ones that share the width
+            // evenly, like repeat(3, 1fr)
+            fn isSized(self: *const Self) bool {
+                if (self.len == 0) {
+                    return false;
+                }
+                const first = self.entries[0];
+                if (self.fill_len != 0) {
+                    // As many as their least width lets fit, so each has it
+                    return self.len != 1 or first.max.kind != .fr or first.max.length.value < 1 or first.min.kind != .length;
+                }
+                if (first.max.kind != .fr or first.max.length.value * @as(f32, @floatFromInt(self.count())) < 1) {
+                    return true;
+                }
+                for (self.entries[0..self.len]) |track| {
+                    if (track.max != first.max or track.min.isZero() == false) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            fn isSizedRows(self: *const Self) bool {
+                for (self.entries[0..self.len]) |track| {
+                    if (track.min.kind != .auto or track.max.kind != .auto) return true;
+                }
+                return false;
+            }
+
+            fn hasPercent(self: *const Self) bool {
+                for (self.entries[0..self.len]) |track| {
+                    if (track.min.length.percentage() != null or track.max.length.percentage() != null or track.min.length.unit == .expr or track.max.length.unit == .expr) return true;
+                }
+                return false;
+            }
+        };
+    }
+
+    // `rows / columns`, the rows holding the areas' strings
+    const Shorthand = struct {
+        rows: []const u8,
+        columns: ?[]const u8,
+
+        fn parse(value: []const u8) Shorthand {
+            const slash = std.mem.findScalar(u8, value, '/') orelse return .{ .rows = value, .columns = null };
+            return .{ .rows = value[0..slash], .columns = value[slash + 1 ..] };
+        }
+    };
+
+    const Size = packed struct(u64) {
+        // A .fr's factor is its value
+        length: Length = .{},
+        kind: enum(u4) { auto, min_content, max_content, length, fr, fit_content } = .auto,
+        // min(100%, length): no more than the grid's
+        within: bool = false,
+        _: u23 = 0,
+
+        fn parse(token: []const u8) ?Size {
+            if (arguments(token, "min")) |args| {
+                if (std.mem.findScalar(u8, args, ',')) |comma| {
+                    const a = std.mem.trim(u8, args[0..comma], &std.ascii.whitespace);
+                    const b = std.mem.trim(u8, args[comma + 1 ..], &std.ascii.whitespace);
+                    const other: ?[]const u8 = if (std.mem.eql(u8, a, "100%")) b else if (std.mem.eql(u8, b, "100%")) a else null;
+                    if (other) |o| {
+                        if (parse(o)) |parsed_size| {
+                            var size = parsed_size;
+                            size.within = true;
+                            if (size.kind == .length and size.length.percentage() == null) return size;
+                        }
+                    }
+                }
+            }
+            inline for (.{ .{ "auto", .auto }, .{ "min-content", .min_content }, .{ "max-content", .max_content } }) |keyword| {
+                if (std.ascii.eqlIgnoreCase(token, keyword[0])) {
+                    return .{ .kind = keyword[1] };
+                }
+            }
+            if (std.ascii.endsWithIgnoreCase(token, "fr")) {
+                const factor = std.fmt.parseFloat(f32, token[0 .. token.len - 2]) catch return null;
+                return if (factor >= 0 and std.math.isFinite(factor)) .{ .kind = .fr, .length = .{ .value = factor } } else null;
+            }
+            const length: Length = .parse(token);
+            return switch (length.unit) {
+                .auto, .content => null,
+                else => .{ .kind = .length, .length = length },
+            };
+        }
+
+        fn isZero(self: Size) bool {
+            return self.kind == .length and self.length.isZero();
+        }
+    };
+
+    const Track = struct {
+        min: Size = .{},
+        max: Size = .{},
+
+        fn parse(token: []const u8) ?Track {
+            if (arguments(token, "minmax")) |args| {
+                var depth: usize = 0;
+                const comma = for (args, 0..) |c, i| {
+                    switch (c) {
+                        '(' => depth += 1,
+                        ')' => depth -|= 1,
+                        ',' => if (depth == 0) break i,
+                        else => {},
+                    }
+                } else return null;
+                const min = Size.parse(std.mem.trim(u8, args[0..comma], &std.ascii.whitespace)) orelse return null;
+                const max = Size.parse(std.mem.trim(u8, args[comma + 1 ..], &std.ascii.whitespace)) orelse return null;
+                return if (min.kind == .fr) null else .{ .min = min, .max = max };
+            }
+            if (arguments(token, "fit-content")) |args| {
+                var max = Size.parse(std.mem.trim(u8, args, &std.ascii.whitespace)) orelse return null;
+                if (max.kind != .length) {
+                    return null;
+                }
+                max.kind = .fit_content;
+                return .{ .max = max };
+            }
+            const size = Size.parse(token) orelse return null;
+            return .{ .min = if (size.kind == .fr) .{} else size, .max = size };
+        }
+    };
+
+    pub const Areas = struct {
+        len: u8 = 0,
+        columns: u8 = 0,
+        rows: u8 = 0,
+        // Whether it has more than `items` holds
+        more: bool = false,
+        // The first ones: a grid seldom has more
+        items: [8]Area = @splat(.{}),
+
+        // 0-based, `last` included
+        pub const Area = struct { name: u28 = 0, first: u8 = 0, last: u8 = 0, row: u8 = 0, last_row: u8 = 0 };
+
+        // Each row's names in a string of its own
+        fn parse(value: []const u8) Areas {
+            var self: Areas = .{};
+            var row: u8 = 0;
+            var rest = value;
+            while (std.mem.findAny(u8, rest, "\"'")) |open| : (row +|= 1) {
+                const close = std.mem.findScalarPos(u8, rest, open + 1, rest[open]) orelse break;
+                var column: u8 = 0;
+                var it = std.mem.tokenizeAny(u8, rest[open + 1 .. close], &std.ascii.whitespace);
+                while (it.next()) |cell| {
+                    // Within what a GridLines's lines hold
+                    if (column == 100) {
+                        break;
+                    }
+                    if (cell[0] != '.') {
+                        self.add(nameHash(cell), column, row);
+                    }
+                    column += 1;
+                }
+                self.columns = @max(self.columns, column);
+                rest = rest[close + 1 ..];
+                self.rows = row +| 1;
+            }
+            return self;
+        }
+
+        fn add(self: *Areas, name: u28, column: u8, row: u8) void {
+            for (self.items[0..self.len]) |*area| {
+                if (area.name == name) {
+                    area.first = @min(area.first, column);
+                    area.last = @max(area.last, column);
+                    area.last_row = row;
+                    return;
+                }
+            }
+            if (self.len < self.items.len) {
+                self.items[self.len] = .{ .name = name, .first = column, .last = column, .row = row, .last_row = row };
+                self.len += 1;
+            } else {
+                self.more = true;
+            }
+        }
+
+        fn find(self: *const Areas, name: u28) ?Area {
+            if (name == 0) {
+                return null;
+            }
+            for (self.items[0..self.len]) |area| {
+                if (area.name == name) {
+                    return area;
+                }
+            }
+            return null;
+        }
+    };
+
+    // An area's name, never 0: a computed value can't hold slices of its
+    // declarations
+    fn nameHash(name: []const u8) u28 {
+        return hashMore(0xbf29ce4, name);
+    }
+
+    // FNV-1a: that of a name and a suffix, from the name's
+    fn hashMore(hash: u28, name: []const u8) u28 {
+        var result: u32 = hash;
+        for (name) |c| {
+            result = ((result ^ c) *% 0x01000193) & std.math.maxInt(u28);
+        }
+        return @intCast(@max(1, result));
+    }
+
+    // A track list's tracks as written, a function with its arguments. Skips
+    // the lines' [names].
+    const TrackIterator = struct {
+        value: []const u8,
+        pos: usize = 0,
+
+        fn next(self: *TrackIterator) ?[]const u8 {
+            const v = self.value;
+            while (self.pos < v.len) {
+                if (std.ascii.isWhitespace(v[self.pos])) {
+                    self.pos += 1;
+                } else if (v[self.pos] == '[') {
+                    self.pos = (std.mem.findScalarPos(u8, v, self.pos, ']') orelse v.len - 1) + 1;
+                } else {
+                    break;
+                }
+            }
+            if (self.pos == v.len) {
+                return null;
+            }
+            const start = self.pos;
+            var depth: usize = 0;
+            while (self.pos < v.len) : (self.pos += 1) {
+                switch (v[self.pos]) {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -|= 1;
+                        // Minified, the next one can follow it:
+                        // minmax(0,1fr)200px
+                        if (depth == 0) {
+                            self.pos += 1;
+                            break;
+                        }
+                    },
+                    '[' => if (depth == 0) break,
+                    else => |c| if (depth == 0 and std.ascii.isWhitespace(c)) break,
+                }
+            }
+            return v[start..self.pos];
+        }
+    };
+
+    // What's between the parentheses of `token`, a call of `name`
+    fn arguments(token: []const u8, comptime name: []const u8) ?[]const u8 {
+        if (std.ascii.startsWithIgnoreCase(token, name ++ "(") == false) {
+            return null;
+        }
+        const inner = token[name.len + 1 ..];
+        return if (std.mem.endsWith(u8, inner, ")")) inner[0 .. inner.len - 1] else inner;
+    }
+};
+
+/// A flex-grow or flex-shrink factor, in the bits Grid.Computed has spare: a
+/// float with 5 exponent and 9 mantissa bits, 0.00003 to 131,000. A factor above
+/// 0 stays above it: layout divides by the sum of the factors of items that flex.
+const FlexFactor = enum(u14) {
+    zero = 0,
+    _,
+
+    // From and to an f32's bits. An f16 would do, but reading one is a function
+    // call on x86.
+    const shift = 23 - 9;
+    const bias = (127 - 15) << 23;
+
+    fn of(factor: f64) FlexFactor {
+        if (factor <= 0) {
+            return .zero;
+        }
+        const least: f64 = fromBits(1);
+        const most: f64 = fromBits(std.math.maxInt(u14));
+        const bits: u32 = @bitCast(@as(f32, @floatCast(std.math.clamp(factor, least, most))));
+        return @fromBackingInt(@intCast((bits - bias + (1 << (shift - 1))) >> shift));
+    }
+
+    fn value(self: FlexFactor) f64 {
+        return if (self == .zero) 0 else fromBits(@backingInt(self));
+    }
+
+    fn fromBits(bits: u14) f32 {
+        return @bitCast((@as(u32, bits) << shift) + bias);
+    }
 };
 
 /// Every group's share of one declaration block, so a sheet's block is folded
@@ -13863,22 +15765,29 @@ const Declarations = struct {
     // Once each: two groups can read the same property (`flex`)
     const names = blk: {
         @setEvalBranchQuota(100_000);
-        const all = Visibility.Declared.names ++ Geometry.Declared.names ++ Border.Declared.names ++ TouchAction.Declared.names ++ Text.Declared.names ++ TextWrap.Declared.names ++ FontSize.Declared.names ++ Grid.Declared.names ++ Container.Declared.names ++ Transform.Declared.names ++ Enclosure.Declared.names;
+        const all = Visibility.Declared.names ++ Geometry.Declared.names ++ TouchAction.Declared.names ++ Text.Declared.names ++ TextWrap.Declared.names ++ FontSize.Declared.names ++ Grid.Declared.names ++ GridTemplate.Declared.names ++ Container.Declared.names ++ Transform.Declared.names ++ Enclosure.Declared.names ++ Border.Declared.names;
         var unique: [all.len][]const u8 = undefined;
         var len: usize = 0;
-        next: for (all) |name| {
-            for (unique[0..len]) |seen| {
-                if (std.mem.eql(u8, seen, name)) {
-                    continue :next;
+        for ([_]bool{ false, true }) |sourced| {
+            next: for (all) |name| {
+                if (foldsInSourceOrder(name) != sourced) {
+                    continue;
                 }
+                for (unique[0..len]) |seen| {
+                    if (std.mem.eql(u8, seen, name)) {
+                        continue :next;
+                    }
+                }
+                unique[len] = name;
+                len += 1;
             }
-            unique[len] = name;
-            len += 1;
         }
         break :blk unique[0..len].*;
     };
 
     visibility: Visibility.Declared = .{},
+    // Before geometry, which reads it: ownValuesChanged refills in this order
+    border: Border.Declared = .{},
     geometry: Geometry.Declared = .{},
     border: Border.Declared = .{},
     touch_action: TouchAction.Declared = .{},
@@ -13886,9 +15795,26 @@ const Declarations = struct {
     text_wrap: TextWrap.Declared = .{},
     font_size: FontSize.Declared = .{},
     grid: Grid.Declared = .{},
+    grid_template: GridTemplate.Declared = .{},
     container: Container.Declared = .{},
     transform: Transform.Declared = .{},
     enclosure: Enclosure.Declared = .{},
+    // The groups apply reached, a bit per index in group_fields: the others
+    // declare nothing, and there are many fields to look through
+    applied: u16 = 0,
+
+    // The groups reading each property, a bit per index in group_fields:
+    // most are read by one
+    const readers = blk: {
+        @setEvalBranchQuota(100_000);
+        var result: [properties.known_count]u16 = @splat(0);
+        for (group_fields, 0..) |field, i| {
+            for (@FieldType(Declarations, field).names) |name| {
+                result[@backingInt(@field(properties.Id, name))] |= 1 << i;
+            }
+        }
+        break :blk result;
+    };
 
     // A sheet's invalid value is dropped as an inline style's is
     pub fn accepts(id: properties.Id, value: []const u8) bool {
@@ -13904,22 +15830,47 @@ const Declarations = struct {
     }
 
     fn apply(self: *Declarations, id: properties.Id, value: []const u8) void {
-        inline for (group_fields) |field| {
-            @field(self, field).apply(id, value);
+        const groups = readers[@backingInt(id)];
+        self.applied |= groups;
+        inline for (group_fields, 0..) |field, i| {
+            if (groups & (1 << i) != 0) {
+                @field(self, field).apply(id, value);
+            }
         }
     }
 
     fn isRelevant(self: *const Declarations) bool {
-        inline for (group_fields) |field| {
-            if (declaresAny(&@field(self, field))) {
+        inline for (0..group_fields.len) |i| {
+            if (self.declaresGroup(i)) {
                 return true;
             }
         }
         return false;
     }
+
+    // Whether it declares something of the group at index `i` in group_fields
+    inline fn declaresGroup(self: *const Declarations, comptime i: usize) bool {
+        return self.applied & (1 << i) != 0 and declaresAny(&@field(self, group_fields[i]));
+    }
 };
 
-const group_fields = @typeInfo(Declarations).@"struct".field_names;
+// All but `applied`, the last one
+const group_fields = blk: {
+    const names = @typeInfo(Declarations).@"struct".field_names;
+    std.debug.assert(std.mem.eql(u8, names[names.len - 1], "applied"));
+    break :blk names[0 .. names.len - 1].*;
+};
+
+// Every group with a memo: `generated`'s values are read off a rule's others,
+// for the few rules that need it (see addGeneratedRule)
+const memo_fields = blk: {
+    var names: [group_fields.len + 1][]const u8 = undefined;
+    for (group_fields, 0..) |field, i| {
+        names[i] = field;
+    }
+    names[group_fields.len] = "generated";
+    break :blk names;
+};
 
 // Each group's memo, by its index in group_fields
 const group_memos = blk: {
@@ -13930,12 +15881,22 @@ const group_memos = blk: {
     break :blk memos;
 };
 
+// The groups holding what a rule sets in `group`: a geometry entry knows
+// whether its element has a border (see Geometry.finish)
+fn groupMemos(group: Memo) Memos {
+    var memos: Memos = .initOne(group);
+    if (group == .border) {
+        memos.insert(.geometry);
+    }
+    return memos;
+}
+
 // The groups `declared` sets a value in
 fn declaredGroups(declared: *const Declarations) Memos {
     var groups: Memos = .empty;
-    inline for (group_fields) |field| {
-        if (declaresAny(&@field(declared, field))) {
-            groups.insert(@field(Memo, field));
+    inline for (group_fields, 0..) |field, i| {
+        if (declared.declaresGroup(i)) {
+            groups = groups.unionWith(groupMemos(@field(Memo, field)));
         }
     }
     return groups;
@@ -14159,7 +16120,7 @@ fn inlineDeclared(comptime Declared: type, el: *Element, frame: *Frame) Slots(De
         return extractDeclared(Declared, style.asCSSStyleDeclaration().declarationBlock(), frame);
     }
     const attr = el.getAttributeInterned("style") orelse return .{};
-    return foldDeclarations(Declared, CssParser.parseDeclarationsList(attr));
+    return foldDeclarations(Declared, CssParser.parseDeclarationsList(attr), frame);
 }
 
 /// For the maps keyed by property id. Ids are small and dense, so a multiply
@@ -14187,16 +16148,25 @@ fn isLazy(id: properties.Id) bool {
 // materialized object is built from: a normal declaration never overrides an
 // earlier !important one, and an empty value removes the property. The tracked
 // properties are matched case-insensitively.
-fn foldDeclarations(comptime Declared: type, declarations: CssParser.DeclarationsIterator) Slots(Declared) {
+fn foldDeclarations(comptime Declared: type, declarations: CssParser.DeclarationsIterator, frame: *const Frame) Slots(Declared) {
     var slots: Slots(Declared) = .{};
     var it = declarations;
     while (it.next()) |declaration| {
         // Custom properties, `content` and the animation properties have no
         // slot: they're read from the parsed object.
         const id = trackedId(declaration.name) orelse continue;
-        slots.apply(id, declaration.value, declaration.important);
+        if (Cascade.keepsDeclaration(id, declaration.value, frame)) {
+            slots.apply(id, declaration.value, declaration.important);
+        }
     }
     return slots;
+}
+
+// The border shorthands overlap without one holding the other (border-top,
+// border-width), and `all` sets every property: the last one written wins. Of
+// what `all` sets, only properties.resetByAll's read it, for the UA's.
+fn foldsInSourceOrder(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "border") or std.mem.startsWith(u8, name, "padding") or std.mem.eql(u8, name, "all") or std.mem.eql(u8, name, "box-sizing");
 }
 
 /// One block's winning value per property in `Declared.names`, folded in
@@ -14213,8 +16183,23 @@ fn Slots(comptime Declared: type) type {
         // Whether a value applied used var(): it may have been replaced since
         uses_var: bool = false,
 
-        // How many values were written, which numbers each (see ordered)
-        written: u16 = 0,
+        // When each slot from first_sourced on was last written, see inOrder
+        source_order: [Declared.names.len - first_sourced]u8 = undefined,
+        sourced: u8 = 0,
+        last_sourced: u8 = 0,
+        // Whether theirs isn't the order of `names`
+        reorder: bool = false,
+
+        // Those come last in `names`
+        const first_sourced = for (Declared.names, 0..) |name, i| {
+            if (foldsInSourceOrder(name)) break i;
+        } else Declared.names.len;
+
+        comptime {
+            for (Declared.names[first_sourced..]) |name| {
+                std.debug.assert(foldsInSourceOrder(name));
+            }
+        }
 
         const ids = blk: {
             var result: [Declared.names.len]properties.Id = undefined;
@@ -14264,11 +16249,17 @@ fn Slots(comptime Declared: type) type {
             if (self.set.isSet(slot) == false) {
                 self.slots[slot] = .{};
             }
-            if (self.slots[slot].apply(value, important)) {
-                self.written +|= 1;
-                self.slots[slot].position = self.written;
-            }
+            const applied = self.slots[slot].apply(value, important);
             self.set.setValue(slot, self.slots[slot].value != null);
+            if (comptime first_sourced < Declared.names.len) {
+                if (applied and slot >= first_sourced) {
+                    // Most blocks write them in the order of `names`
+                    self.reorder = self.reorder or important or slot < self.last_sourced;
+                    self.last_sourced = @intCast(slot);
+                    self.source_order[slot - first_sourced] = self.sourced;
+                    self.sourced +|= 1;
+                }
+            }
             self.uses_var = self.uses_var or uses_var;
             if (value.len != 0) {
                 self.dropSides(id, important);
@@ -14327,6 +16318,57 @@ fn Slots(comptime Declared: type) type {
             }
         }
 
+        // The slots holding a value, in the order they fold: that of `names`,
+        // but for those of foldsInSourceOrder, the last ones.
+        fn inOrder(self: *const Self) Ordered {
+            var ordered: Ordered = .{ .set = self.set };
+            if (comptime first_sourced < Declared.names.len) {
+                if (self.reorder) {
+                    self.orderSourced(&ordered);
+                }
+            }
+            return ordered;
+        }
+
+        noinline fn orderSourced(self: *const Self, ordered: *Ordered) void {
+            for (first_sourced..Declared.names.len) |slot| {
+                if (self.set.isSet(slot)) {
+                    ordered.set.unset(slot);
+                    ordered.borders[ordered.len] = @intCast(slot);
+                    ordered.len += 1;
+                }
+            }
+            std.sort.insertion(u8, ordered.borders[0..ordered.len], self, foldsBefore);
+        }
+
+        fn foldsBefore(self: *const Self, a: u8, b: u8) bool {
+            if (self.slots[a].important != self.slots[b].important) {
+                return self.slots[b].important;
+            }
+            return self.source_order[a - first_sourced] < self.source_order[b - first_sourced];
+        }
+
+        const Ordered = struct {
+            set: std.StaticBitSet(Declared.names.len),
+            borders: [Declared.names.len - first_sourced]u8 = undefined,
+            len: u8 = 0,
+            index: u8 = 0,
+
+            fn next(self: *Ordered) ?usize {
+                if (self.set.toggleFirstSet()) |slot| {
+                    return slot;
+                }
+                if (comptime first_sourced == Declared.names.len) {
+                    return null;
+                }
+                if (self.index == self.len) {
+                    return null;
+                }
+                defer self.index += 1;
+                return self.borders[self.index];
+            }
+        };
+
         fn isEmpty(self: *const Self) bool {
             return self.set.count() == 0;
         }
@@ -14345,8 +16387,8 @@ fn Slots(comptime Declared: type) type {
         // property makes of an invalid value. See resolved and unresolved.
         fn props(self: *const Self, comptime importance: Importance) Declared {
             var p: Declared = .{};
-            var order: [Declared.names.len]u8 = undefined;
-            for (self.ordered(&order)) |slot| {
+            var it = self.inOrder();
+            while (it.next()) |slot| {
                 const s = self.slots[slot];
                 switch (importance) {
                     .any => {},
@@ -14364,8 +16406,8 @@ fn Slots(comptime Declared: type) type {
                 return self.props(importance);
             }
             var p: Declared = .{};
-            var order: [Declared.names.len]u8 = undefined;
-            for (self.ordered(&order)) |slot| {
+            var it = self.inOrder();
+            while (it.next()) |slot| {
                 const s = self.slots[slot];
                 switch (importance) {
                     .any => {},
@@ -14386,7 +16428,7 @@ fn Slots(comptime Declared: type) type {
             }
             var count: usize = 0;
             var uses_var = false;
-            var it = self.set.iterator(.{});
+            var it = self.inOrder();
             while (it.next()) |slot| {
                 const s = self.slots[slot];
                 if (s.important != (importance == .important)) {
@@ -14400,8 +16442,8 @@ fn Slots(comptime Declared: type) type {
             }
             const block = try allocator.alloc(Var.Declaration, count);
             var i: usize = 0;
-            var order: [Declared.names.len]u8 = undefined;
-            for (self.ordered(&order)) |slot| {
+            it = self.inOrder();
+            while (it.next()) |slot| {
                 const s = self.slots[slot];
                 if (s.important != (importance == .important)) {
                     continue;
@@ -14455,25 +16497,18 @@ const Slot = struct {
     // When its value was written, among its block's
     position: u16 = 0,
 
-    // Whether it now holds `value`
+    // False when it loses to the !important one it holds
     fn apply(self: *Slot, value: []const u8, important: bool) bool {
         if (self.important and !important) {
             return false;
         }
         if (value.len == 0) {
             self.* = .{};
-            return false;
+            return true;
         }
         self.value = value;
         self.important = important;
         return true;
-    }
-
-    fn foldsBefore(self: *const Slot, other: *const Slot) bool {
-        if (self.important != other.important) {
-            return other.important;
-        }
-        return self.position < other.position;
     }
 };
 
@@ -15150,8 +17185,7 @@ fn parsedRules(self: *StyleManager, maybe_property: ?*LazyRules) ![]const Parsed
     var parsed: std.ArrayList(ParsedRule) = .empty;
 
     for (property.rules.items) |rule| {
-        const selectors = SelectorParser.parseList(arena, rule.selector_text) catch continue;
-        for (selectors) |selector| {
+        for (try self.selectors.parse(rule.selector_text)) |selector| {
             {
                 // we don't use buckets for custom properties (are property name
                 // lookup is more efficient), but we still want to skip dynamic
@@ -15451,7 +17485,7 @@ fn rootFontSize(self: *StyleManager, source: anytype, parent: ?*Element, hops: u
 
 /// The px in a vw or a vh
 pub fn viewportUnit(self: *StyleManager, axis: enum { width, height }) f64 {
-    const viewport = self.frame.page.getViewport();
+    const viewport = self.getViewport();
     return @as(f64, @floatFromInt(switch (axis) {
         .width => viewport.width,
         .height => viewport.height,
@@ -15922,12 +17956,12 @@ test "StyleManager: inlineDeclared: scan matches the parsed style object" {
         .{},
         .{ .geometry = .{ .width = .{ .value = 100, .unit = .px }, .height = .{ .value = 96, .unit = .px } } },
         .{ .geometry = .{ .height = .{} } },
-        .{ .geometry = .{ .width = .{ .value = 50, .unit = .percent }, .height = .{} } },
+        .{ .geometry = .{ .width = .{ .value = 50, .unit = .percent } } },
         .{ .geometry = .{ .width = .{ .value = 2, .unit = .em } } },
         .{ .visibility = .{ .keyword = .flex } },
         .{ .visibility = .{ .keyword = .inline_grid } },
         .{ .geometry = .{ .width = .{ .unit = .content } }, .visibility = .{ .position = .absolute, .float = .left } },
-        .{ .geometry = .{ .width = .{ .unit = .content } }, .visibility = .{ .position = .relative, .float = .none } },
+        .{ .visibility = .{ .position = .relative, .float = .none } },
     };
 
     var i: usize = 0;
@@ -15935,13 +17969,19 @@ test "StyleManager: inlineDeclared: scan matches the parsed style object" {
     while (child) |node| : (child = node.nextSibling()) {
         const el = node.is(Element) orelse continue;
         // std's expectEqual: testing's can't compare an optional struct
-        const scanned = inlineDeclared(Declarations, el, frame).props(.any);
+        var scanned = inlineDeclared(Declarations, el, frame).props(.any);
+        // What it declares is in the groups it says it applied
+        inline for (group_fields, 0..) |field, group| {
+            try testing.expectEqual(declaresAny(&@field(scanned, field)), scanned.declaresGroup(group));
+        }
+        scanned.applied = 0;
         try std.testing.expectEqual(expected[i], scanned);
         try std.testing.expectEqual(expected[i].visibility, inlineDeclared(Visibility.Declared, el, frame).props(.any));
         try std.testing.expectEqual(expected[i].geometry, inlineDeclared(Geometry.Declared, el, frame).props(.any));
         // scanning never creates the style object
         try testing.expectEqual(null, el.existingStyle(frame));
-        const materialized = extractDeclared(Declarations, (try el.getOrCreateStyle(frame)).asCSSStyleDeclaration().declarationBlock(), frame).props(.any);
+        var materialized = extractDeclared(Declarations, (try el.getOrCreateStyle(frame)).asCSSStyleDeclaration().declarationBlock(), frame).props(.any);
+        materialized.applied = 0;
         try std.testing.expectEqual(expected[i], materialized);
         i += 1;
     }
@@ -16055,6 +18095,19 @@ test "StyleManager: memo: reuse and invalidation" {
     sm.sheetModified();
     try testing.expectEqual(false, sm.isHidden(p, .{}));
     try testing.expectEqual(2, sm.visibility.memo.count());
+}
+
+test "StyleManager: FlexFactor" {
+    for ([_]f64{ 0, 0.25, 0.5, 1, 1.5, 2, 3, 12, 100, 1024 }) |factor| {
+        try testing.expectEqual(factor, FlexFactor.of(factor).value());
+    }
+    for ([_]f64{ 0.001, 0.1, 0.3333, 1.618, 33.33, 999, 9999, 99999 }) |factor| {
+        try testing.expectDelta(factor, FlexFactor.of(factor).value(), factor * 0.001);
+    }
+    // Too small or too large to hold
+    try testing.expectEqual(true, FlexFactor.of(1e-30).value() > 0);
+    try testing.expectEqual(true, FlexFactor.of(1e30).value() > 130_000);
+    try testing.expectEqual(FlexFactor.of(1e30), FlexFactor.of(std.math.inf(f64)));
 }
 
 test "StyleManager: memo: an inline write it doesn't cascade keeps it" {
@@ -18697,6 +20750,40 @@ test "StyleManager: margins: a chain of first children deeper than the stack" {
     try testing.expectEqual(30, layout.boxTop(body.as(Element), frame));
 }
 
+test "StyleManager: border resets are only matched on an element with a border style" {
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+    const sm = &frame._style_manager;
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const style = (try doc.createElement("style", null, frame)).asNode();
+    try style.setTextContent("div { border: 0 } .a { border-width: 9px } .line { border: 2px solid } .off { border-style: none }", frame);
+    _ = try html.appendChild(style, frame);
+    const plain = try doc.createElement("div", null, frame);
+    _ = try html.appendChild(plain.asNode(), frame);
+    const line = try doc.createElement("div", null, frame);
+    try line.setAttributeSafe(comptime .wrap("class"), .wrap("line"), frame);
+    _ = try html.appendChild(line.asNode(), frame);
+
+    const work = &@TypeOf(sm.border).work;
+    // Rules are built by the first read
+    try testing.expectEqual(0, sm.borderWidth(plain, .top));
+    try testing.expectEqual(1, sm.border.resets.document.subject.tag.count());
+    work.* = .{};
+    sm.border.memo.clear();
+    sm.geometry.memo.clear();
+    try testing.expectEqual(0, sm.borderWidth(plain, .top));
+    try testing.expectEqual(0, work.matches);
+    // `.line` beats `div`
+    try testing.expectEqual(2, sm.borderWidth(line, .top));
+
+    try line.setAttributeSafe(comptime .wrap("class"), .wrap("line a"), frame);
+    try testing.expectEqual(2, sm.borderWidth(line, .top));
+    try line.setAttributeSafe(comptime .wrap("class"), .wrap("line off"), frame);
+    try testing.expectEqual(0, sm.borderWidth(line, .top));
+}
+
 test "StyleManager: memo: tree, class and focus changes keep only boxes that didn't move" {
     const layout = @import("layout.zig");
 
@@ -18763,9 +20850,9 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
         ,
         // Rows and columns whose items have a flex-basis, with and without a
         // declared size of their own
-        \\.blk { height: 10px; flex: 1 1 50px } .tall { height: 90px; flex-basis: 40px } .box { width: 200px; height: 150px }
+        \\.blk { height: 10px; flex: 1 1 50px } .tall { height: 90px; flex-basis: 40px; flex-shrink: 2.5 } .box { width: 200px; height: 150px }
         \\.row { display: flex } .on.row { flex-direction: column } .same { flex: 0 0 30%; min-width: 0 }
-        \\.wide { width: 200px; flex-basis: 120px } .on { flex: 1 } .ib { width: 70px; height: 12px } .same.row { flex-wrap: wrap }
+        \\.wide { width: 200px; flex-basis: 120px } .on { flex: 3 } .ib { width: 70px; height: 12px } .same.row { flex-wrap: wrap }
         \\.abs { position: absolute } .hid { display: none } .on + .tall { flex: none } .wide > .ib { flex-basis: content }
         ,
         // Wrapping rows whose items are in display: contents boxes
@@ -18779,6 +20866,103 @@ test "StyleManager: memo: tree, class and focus changes keep only boxes that did
         \\.row { display: flex; gap: 3px 5px } .on.row { flex-flow: row-reverse wrap } .same { display: contents } .ib { direction: ltr }
         \\.wide { width: 200px; margin-left: 4px; justify-content: end } .on { flex: 0 1 40px; justify-content: left }
         \\.abs { position: absolute } .hid { display: none } .box > .row { justify-content: center } .on + .row { flex-direction: row-reverse }
+        ,
+        // Borders: in sizes, around margins, and under positioned boxes
+        \\.blk { height: 10px; border: 1px solid } .tall { height: 30px; margin-top: 9px } .box { padding: 2px; border-bottom: 3px solid; width: 50%; box-sizing: border-box }
+        \\.row { display: flex; border-left: 4px solid } .on { border: solid; border-width: 5px 0 1px; margin: 7px 0 } .same { height: 50%; border-top: 2px solid }
+        \\.wide { position: relative; height: 90px; border: 6px solid } .on.wide { border-style: none } .ib { display: inline-block; height: 12px; border-right: 2px solid }
+        \\.abs { position: absolute; top: 10%; left: 3px; bottom: 5px } .hid { display: none } .on + .row { border: 0 }
+        ,
+        // Lines through display: contents boxes, some of them positioned
+        \\.blk { height: 10px } .tall { height: 30px; font-size: 30px } .box { width: 260px; padding-left: 10px }
+        \\.row, .same { display: contents } .ib { display: inline-block; width: 40px; height: 12px } .on { display: inline-block; width: 25px; margin-left: 5px }
+        \\.wide { float: left; width: 20px; height: 8px } .abs { position: absolute } .hid { display: none } .row > .row { position: absolute; left: 9px }
+        \\.same > .same { position: relative; top: 3px; left: 7px; transform: translate(4px, 2px) } .on + .blk { display: contents; white-space: pre }
+        ,
+        // Tables: the cells of every row share the columns' widths
+        \\.box, .row { display: table; width: 400px } .row { width: auto } :is(.box, .row) > div { display: table-row } :is(.box, .row) > div > div { display: table-cell }
+        \\.blk { height: 10px; width: 60px } .tall { width: 90px; height: 30px } .ib { width: 25%; padding: 1px 4px } .wide { min-width: 80px }
+        \\.on { padding: 3px } .same { display: inline-block; width: 70px } .abs { position: absolute } .hid { display: none } .on + div { width: 45px }
+        ,
+        // ::before and ::after boxes: around margins, floats and wrapped text
+        \\.blk { height: 10px; margin: 7px 0 9px } .tall::before { content: ""; display: block; height: 30px } .box { width: 200px }
+        \\.box::after { content: ""; display: block; padding-bottom: 25% } .on::before, .on::after { content: ""; display: table }
+        \\.wide::before { content: ""; display: block; margin: 5px 0 3px; border-top: 2px solid } .same > .tall::before { display: none }
+        \\.ib { float: left; width: 50px; height: 12px } .row { display: flex } .abs { position: absolute; top: 3px } .hid { display: none }
+        \\.on > .blk::after { content: "x"; display: block; clear: both } .same + .same::before { content: ""; display: block; height: 6px }
+        ,
+        // ::before and ::after as the items of flex columns
+        \\.blk { height: 10px; margin: 2px 0 } .tall { height: 90px } .tall::before { content: ""; height: 30px } .box { width: 200px; height: 150px }
+        \\.row, .box, .on { display: flex; flex-direction: column; gap: 4px } .box { justify-content: space-between } .row::after { content: ""; padding-bottom: 25% }
+        \\.on::before { content: "x"; margin-bottom: auto } .on::after { content: ""; float: left; margin-top: 3px } .same > .on::before { display: none }
+        \\.wide { width: 300px; min-height: 60px; justify-content: center } .ib { flex: 1; min-height: 5px } .same { display: contents }
+        \\.abs { position: absolute; top: 3px } .hid { display: none } .on + .row { height: 80px } .same + .box::after { content: ""; height: 6px }
+        ,
+        // Flex columns whose items and text are in display: contents boxes
+        \\.box { display: flex; flex-direction: column; width: 90px; height: 160px; gap: 4px } .same { display: contents } .on { display: contents; font-size: 20px }
+        \\.row { display: flex; flex-direction: column; justify-content: space-between; min-height: 60px } .blk { height: 10px; margin: 2px 0 } .tall { height: 90px }
+        \\.ib { flex: 1; min-height: 5px } .same > .box { flex: 1 } .on + .row { height: 80px } .wide { width: 30px } .abs { position: absolute } .hid { display: none }
+        ,
+        // Grids with columns of different sizes, some of them their content's
+        \\.blk { height: 10px } .tall { height: 30px; width: 90px } .box { display: grid; width: 400px; grid-template: "a b" / auto 1fr; gap: 3px 5px }
+        \\.row { display: grid; grid-template-columns: 60px minmax(0, 2fr) 25% } .on.row { grid-template-columns: fit-content(80px) auto } .same { grid-area: b }
+        \\.wide { grid-column: span 2; min-width: 120px } .on { padding: 0 7px } .ib { justify-self: start } .same + .on { grid-area: a }
+        \\.abs { position: absolute } .hid { display: none } .on > .row { grid-template-columns: 50px 1fr; width: 200px } .blk + .same { grid-column: 1 }
+        ,
+        // Grids whose items go to rows, areas and implicit columns
+        \\.blk { height: 10px } .tall { height: 30px; grid-row: span 2 } .box { display: grid; width: 300px; grid-template-columns: 1fr 1fr; gap: 3px 5px }
+        \\.row { display: grid; grid-template-areas: "a b" "a c"; grid-auto-columns: 20px } .on.row { grid-auto-flow: column dense; grid-template-rows: auto auto }
+        \\.same { grid-area: 1 / 1 } .wide { grid-column: span 3 } .ib { display: contents } .on { grid-row: 2; margin: 2px 0 } .same + .on { grid-area: c }
+        \\.abs { position: absolute } .hid { display: none } .box::after { content: ""; grid-row: 1; height: 7px } .on > .box { display: inline-grid } .blk + .same { order: -1 }
+        ,
+        // Grids whose rows have sizes, in heights that come from around them
+        \\.blk { min-height: 10px } .tall { height: 30px; grid-row: span 2 } .box { display: grid; height: 200px; grid-template-rows: auto 1fr 20%; gap: 3px 5px }
+        \\.row { display: grid; min-height: 90px; grid-auto-rows: minmax(15px, auto) 2fr } .on.row { height: 50%; grid-template-rows: 1fr fit-content(12px) }
+        \\.same { display: flex; height: 120px } .wide { min-height: 0; grid-column: 2 } .ib { display: contents } .on { margin: 2px 0 } .same + .on { display: flex; flex-direction: column; height: 150px }
+        \\.abs { position: absolute; top: 2px; bottom: 9px } .hid { display: none } .on > .box { flex: 1; height: auto } .wide > .row { max-height: 40px } .blk + .same { height: 25% }
+        ,
+        // Grids that align and stretch their items, with heights and without
+        \\.blk { min-height: 10px } .tall { height: 30px; align-self: center } .box { display: grid; grid-template-columns: 1fr 1fr; align-items: end; gap: 3px 5px }
+        \\.row { display: grid; grid-template-columns: 1fr 1fr 1fr } .on.row { height: 120px; align-content: center } .wide { min-height: 60px; margin: auto 0 } .wide.row { place-content: space-between }
+        \\.same { display: grid; height: 90px; place-items: center } .ib { height: 50% } .on { align-self: stretch; margin: 2px 0 } .same > .on { height: 100%; display: flex; flex-direction: column }
+        \\.abs { position: absolute } .hid { display: none } .on > .blk { flex: 1 } .box > .same { height: auto } .box > .row { display: contents } .blk + .box { height: 25% }
+        ,
+        // Grids with as many columns as fit, without the empty ones, and names for
+        // their lines
+        \\.blk { height: 10px } .tall { height: 30px; grid-column: main } .box { display: grid; width: 300px; grid-template-columns: repeat(auto-fit, minmax(70px, 1fr)); gap: 3px 5px }
+        \\.row { display: grid; grid-template-columns: [full-start] 20px [main-start] 1fr [main-end] 20px [full-end] } .on.row { width: 250px; grid-template-columns: 30px repeat(auto-fill, 40px 20px) }
+        \\.same { display: grid; grid-template-columns: 15px repeat(10, 1fr) } .wide { grid-column: full } .ib { display: contents } .on { grid-column-end: span 2; margin: 2px 0 } .same + .on { width: 40px }
+        \\.abs { position: absolute } .hid { display: none } .box.box::after { content: ""; height: 7px } .on > .box { width: auto; grid-template-columns: repeat(auto-fit, 60px) }
+        ,
+        // Grids whose items, text, ::before and ::after are in one flow of cells
+        \\.blk { height: 10px } .tall { height: 30px; width: 90px } .same { display: contents } .on { display: contents; font-size: 20px }
+        \\.box { display: grid; width: 200px; grid-template-columns: 1fr 1fr 1fr; gap: 3px 5px } .row { display: grid; grid-template-columns: max-content 1fr }
+        \\.box::before { content: ""; height: 8px } .row::after { content: "x"; padding-top: 4px } .same + .row::before { content: ""; display: table }
+        \\.wide { grid-column: span 2 } .ib { justify-self: start; height: 5px } .on > .box { grid-column: 2 } .abs { position: absolute } .hid { display: none }
+        ,
+        // Grids that place their items in their areas, from the left or the right
+        \\.blk { height: 10px; width: 60px } .tall { height: 30px; justify-self: end } .box { display: grid; width: 260px; justify-items: center; padding-left: 10px }
+        \\.row { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 5px } .on.row { grid-template-columns: 90px max-content } .on { direction: rtl } .same { display: contents }
+        \\.wide { width: 200px; justify-self: safe center } .ib { width: 50%; height: 5px; justify-self: self-start } .box > .box { grid-template-columns: 120px }
+        \\.abs { position: absolute } .hid { display: none } .on > .blk { margin-left: auto } .on + .tall { grid-column: 2; margin: 0 4px } .blk + .blk { justify-self: right }
+        ,
+        // Grids with a column for each item, their vertical margins in the row
+        \\.blk { height: 10px; margin: 3px 0 } .tall { height: 30px; width: 90px } .box { display: grid; width: 260px; grid-auto-flow: column; gap: 2px 4px; justify-content: center }
+        \\.row { display: grid; grid: auto / auto-flow 1fr } .on.row { grid-auto-columns: 40px } .on { direction: rtl; margin-top: 6px } .same { display: contents }
+        \\.wide { display: grid; grid-template-columns: 1fr 1fr } .ib { justify-self: end; height: 5px; margin-bottom: 7px } .box > .box { justify-content: normal; width: auto } .on > .box { grid-template-columns: repeat(auto-fill, minmax(70px, 1fr)) }
+        \\.abs { position: absolute } .hid { display: none } .box::after { content: "x" } .on + .tall { grid-column: span 2 } .blk + .row { justify-content: space-between }
+        ,
+        // Rows whose growing and shrinking items are in display: contents boxes
+        \\.blk { height: 10px; width: 60px } .tall { height: 30px; width: 150px } .same { display: contents } .on { display: contents; font-size: 20px }
+        \\.box { display: flex; width: 200px; gap: 3px 5px } .row { display: flex; justify-content: space-between } .same > .box { flex-direction: row-reverse }
+        \\.wide { flex: 1; height: 8px } .ib { width: 90px; flex-shrink: 0 } .on > .blk { margin-left: auto } .same + .row { align-items: center; float: left }
+        \\.abs { position: absolute } .hid { display: none }
+        ,
+        // Containers whose items have an order, their children coming and going
+        \\.blk { height: 10px; order: -1 } .tall { height: 30px; width: 80px; order: 2 } .same { display: contents } .ib { order: 1; flex: 1; min-height: 5px }
+        \\.box { display: flex; flex-wrap: wrap; width: 200px; gap: 3px 5px; order: 1 } .row { display: flex; flex-direction: column; justify-content: center }
+        \\.on { display: grid; grid-template-columns: 60px 1fr max-content; order: -2 } .wide { width: 120px; height: 8px } .on.box { flex-wrap: nowrap }
+        \\.abs { position: absolute; order: -3 } .hid { display: none } .same > .row { height: 90px } .box > .on { width: 90px }
         ,
         // The UA's margins and paddings (see ua_tags), and declarations that
         // beat them
@@ -19590,6 +21774,41 @@ test "StyleManager: animations aren't kept without the experimental feature" {
     try testing.expectEqual(0, sm.animation(probe).count());
     try testing.expectEqual(0, sm.animation_rules.get(.shorthand).rules.items.len);
     try testing.expectEqual(0, sm.keyframes.count());
+}
+
+test "StyleManager: ruleInserted: a rule for a block ::before drops the memos it changes" {
+    const layout = @import("layout.zig");
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    const doc = frame.document;
+    const html = (try doc.createElement("html", null, frame)).asNode();
+    _ = try doc.asNode().appendChild(html, frame);
+    const body = (try doc.createElement("body", null, frame)).asNode();
+    _ = try html.appendChild(body, frame);
+    try Frame.parse.htmlAsChildren(frame, body, "<div class=\"a\"></div><div class=\"b\"></div>");
+    const a = body.firstChild().?.as(Element);
+    const b = a.asNode().nextSibling().?.as(Element);
+
+    const style_el = (try doc.createElement("style", null, frame)).as(Element.Html.Style);
+    try style_el.asNode().setTextContent(".a::before { content: \"\"; display: block; height: 20px }", frame);
+    _ = try body.appendChild(style_el.asNode(), frame);
+    const sheet = style_el._sheet orelse return error.NoSheet;
+    try testing.expectEqual(20, layout.boxHeight(a, frame));
+    const empty = layout.boxHeight(b, frame);
+
+    const version = frame.page_group.style_version;
+    _ = try sheet.insertRule(".b::before { content: \"b\" }", 1, frame);
+    _ = try sheet.insertRule(".b::before { height: 30px }", 2, frame);
+    try testing.expectEqual(version, frame.page_group.style_version);
+    try testing.expectEqual(20, layout.boxHeight(a, frame));
+    try testing.expectEqual(empty, layout.boxHeight(b, frame));
+
+    _ = try sheet.insertRule(".a::before { height: 40px }", 3, frame);
+    try testing.expectEqual(40, layout.boxHeight(a, frame));
+    // Its content and height were already there
+    _ = try sheet.insertRule(".b::before { display: block }", 4, frame);
+    try testing.expectEqual(30, layout.boxHeight(b, frame));
 }
 
 test "StyleManager: ruleInserted: a content rule keeps the memos" {

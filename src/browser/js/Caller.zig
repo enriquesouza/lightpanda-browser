@@ -112,8 +112,7 @@ pub fn deinit(self: *Caller) void {
     env.call_depth = call_depth;
 
     if (ctx.env.terminatePending()) {
-        // A layout given up on for the stop (GridLayout.checkTerminated) left
-        // zeros in the memos
+        // A layout given up on for the stop may have left zeros in the memos
         ctx.env.dropLayouts();
     }
 

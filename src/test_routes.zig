@@ -122,8 +122,9 @@ fn serveRaw(req: *std.http.Server.Request, name: []const u8) !void {
 }
 
 // /beacon/store/<id> records the request it gets, /beacon/read/<id> answers
-// "METHOD|content-type|body" for it, or "(missing)". The test HTTP server runs
-// a thread per connection, so access goes through beacon_mutex.
+// "METHOD|content-type|body" for it, or "(missing)". /beacon/store_origin/<id>
+// records its Origin header instead. The test HTTP server runs a thread per
+// connection, so access goes through beacon_mutex.
 const BeaconRecord = struct {
     id: [32]u8 = undefined,
     id_len: usize = 0,
@@ -389,6 +390,22 @@ pub fn handle(req: *std.http.Server.Request) !void {
         const location = try std.mem.print(&location_buf, "http://127.0.0.1:9582/{s}", .{path["/redirect-127/".len..]});
         return req.respond("", .{
             .status = .found,
+            .extra_headers = &.{
+                .{ .name = "Location", .value = location },
+            },
+        });
+    }
+
+    // Same as /redirect-127/, with a 307: a POST stays a POST.
+    if (std.mem.startsWith(u8, path, "/redirect-127-keep-method/")) {
+        // Reading the body invalidates the head's strings.
+        const location = try req_allocator.print("http://127.0.0.1:9582/{s}", .{path["/redirect-127-keep-method/".len..]});
+        var body_buf: [4096]u8 = undefined;
+        if (req.head.method.requestHasBody()) {
+            _ = try req.readerExpectNone(&body_buf).allocRemaining(req_allocator, .limited(body_buf.len));
+        }
+        return req.respond("", .{
+            .status = .temporary_redirect,
             .extra_headers = &.{
                 .{ .name = "Location", .value = location },
             },
@@ -1181,6 +1198,32 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
+    if (std.mem.startsWith(u8, path, "/report_navigation?")) {
+        // Tells the opener what the navigation sent: its Referer, and whether
+        // the location_initiator (SameSite=Strict) cookie was there.
+        var it = req.iterateHeaders();
+        var referer: []const u8 = "NONE";
+        var strict_cookie = false;
+        while (it.next()) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "Referer")) {
+                referer = h.value;
+            } else if (std.ascii.eqlIgnoreCase(h.name, "Cookie")) {
+                strict_cookie = std.mem.find(u8, h.value, "location_initiator=1") != null;
+            }
+        }
+        var html_buf: [1024]u8 = undefined;
+        const html = try std.mem.print(
+            &html_buf,
+            "<script>opener.postMessage({{navigation: '{s}', referer: '{s}', strict_cookie: {}}}, '*')</script>",
+            .{ path["/report_navigation?".len..], referer, strict_cookie },
+        );
+        return req.respond(html, .{
+            .extra_headers = &.{
+                .{ .name = "Content-Type", .value = "text/html; charset=utf-8" },
+            },
+        });
+    }
+
     if (std.mem.eql(u8, path, "/echo_referer")) {
         // Echo the request's Referer header back as HTML so tests can assert
         // what Referer the navigation sent. Used by the cross-page Referer test.
@@ -1228,13 +1271,17 @@ pub fn handle(req: *std.http.Server.Request) !void {
         });
     }
 
-    if (std.mem.startsWith(u8, path, "/beacon/store/")) {
+    const store_origin = std.mem.startsWith(u8, path, "/beacon/store_origin/");
+    if (store_origin or std.mem.startsWith(u8, path, "/beacon/store/")) {
+        const prefix = if (store_origin) "/beacon/store_origin/" else "/beacon/store/";
         // Copied: reading the body invalidates the head's strings.
-        const id = try req_allocator.dupe(u8, path["/beacon/store/".len..]);
+        const id = try req_allocator.dupe(u8, path[prefix.len..]);
         var content_type: []const u8 = "(missing)";
+        var origin_header: []const u8 = "none";
         var it = req.iterateHeaders();
         while (it.next()) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "content-type")) content_type = try req_allocator.dupe(u8, h.value);
+            if (std.ascii.eqlIgnoreCase(h.name, "origin")) origin_header = try req_allocator.dupe(u8, h.value);
         }
         var body_buf: [4096]u8 = undefined;
         const body = if (req.head.method.requestHasBody())
@@ -1251,7 +1298,10 @@ pub fn handle(req: *std.http.Server.Request) !void {
                 @memcpy(r.id[0..id.len], id);
                 r.id_len = id.len;
                 const shown = body[0..@min(body.len, 64)];
-                const line = std.mem.print(&r.record, "{s}|{s}|{d}|{s}", .{ @tagName(req.head.method), content_type, body.len, shown }) catch "";
+                const line = if (store_origin)
+                    std.mem.print(&r.record, "{s}", .{origin_header}) catch ""
+                else
+                    std.mem.print(&r.record, "{s}|{s}|{d}|{s}", .{ @tagName(req.head.method), content_type, body.len, shown }) catch "";
                 r.record_len = line.len;
             }
         }
@@ -1361,6 +1411,17 @@ pub fn handle(req: *std.http.Server.Request) !void {
             .extra_headers = &.{
                 .{ .name = "Access-Control-Allow-Origin", .value = origin(req) orelse "*" },
                 .{ .name = "X-Secret", .value = "s3cr3t" },
+            },
+        });
+    }
+
+    if (std.mem.eql(u8, path, "/cors_vary") or std.mem.eql(u8, path, "/cors_vary_star")) {
+        // Cross-origin response with a Vary that CORS filtering hides from
+        // JS. The Cache API must still honor it.
+        return req.respond("vary", .{
+            .extra_headers = &.{
+                .{ .name = "Access-Control-Allow-Origin", .value = origin(req) orelse "*" },
+                .{ .name = "Vary", .value = if (std.mem.endsWith(u8, path, "_star")) "*" else "Accept" },
             },
         });
     }

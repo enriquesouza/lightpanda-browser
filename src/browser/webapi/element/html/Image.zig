@@ -468,7 +468,7 @@ pub fn sourceChanged(self: *Image, frame: *Frame) !void {
 
 fn selectSource(self: *Image, frame: *Frame) []const u8 {
     const node = self.asNode();
-    const viewport = frame.page.getViewport();
+    const viewport = (self.asElement().ownerFrame(frame) orelse frame).getViewport();
 
     if (node._parent) |parent| {
         if (parent.is(Picture) != null) {
@@ -854,6 +854,7 @@ pub const JsApi = struct {
     pub const isMap = reflect.boolean("ismap");
     pub const referrerPolicy = reflect.referrerPolicy();
     pub const decoding = reflect.enumerated("decoding", &.{ "async", "sync", "auto" }, .{ .missing = "auto" });
+    pub const fetchPriority = reflect.fetchPriority();
     // Obsolete
     pub const name = reflect.string("name");
     pub const lowsrc = reflect.url("lowsrc");

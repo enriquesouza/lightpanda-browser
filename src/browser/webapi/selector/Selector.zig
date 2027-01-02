@@ -317,6 +317,9 @@ pub fn classAttributeContainsCase(class_attr: []const u8, class_name: []const u8
     return false;
 }
 
+/// What a selector's pseudo-element is, of those with a box layout knows.
+pub const PseudoElement = enum { before, after, other };
+
 pub const Part = union(enum) {
     id: []const u8,
     class: []const u8,
@@ -325,7 +328,7 @@ pub const Part = union(enum) {
     universal, // '*' any element
     pseudo_class: PseudoClass,
     attribute: *const Attribute, // Boxed, else every Part becomes @sizeOf(Attribute)
-    pseudo_element: Node.Element.PseudoElement, // Matches no element.
+    pseudo_element: PseudoElement, // Matches no element.
     never, // never maches (and doesn't carry additional meaning like pseudo_element)
 };
 
@@ -419,6 +422,7 @@ pub const PseudoClass = union(enum) {
 
     // Functional
     lang: []const u8,
+    dir: []const u8, // ltr or rtl; any other identifier is valid but matches nothing
     not: []const Selector, // :not() - CSS Level 4: supports full selectors and comma-separated lists
     is: []const Selector, // :is() - matches any of the selectors
     where: []const Selector, // :where() - like :is() but with zero specificity
@@ -488,7 +492,7 @@ pub const Compound = struct {
                         try formatList(writer, nth.selectors);
                         try writer.writeByte(')');
                     },
-                    .lang => |lang| try writer.print("({s})", .{lang}),
+                    .lang, .dir => |arg| try writer.print("({s})", .{arg}),
                     else => {},
                 }
             },
@@ -512,10 +516,10 @@ pub const Compound = struct {
                 }
                 try writer.writeByte(']');
             },
-            .pseudo_element => |pe| try writer.writeAll(switch (pe) {
+            .pseudo_element => |pseudo| try writer.writeAll(switch (pseudo) {
                 .before => "::before",
                 .after => "::after",
-                .other, .none => "::pseudo-element",
+                .other => "::pseudo-element",
             }),
             .never => try writer.writeAll("[never]"),
         };
@@ -604,7 +608,11 @@ pub const Selector = struct {
         const parts = self.rightmost().parts;
         if (parts.len == 0) return .none;
         return switch (parts[parts.len - 1]) {
-            .pseudo_element => |pe| pe,
+            .pseudo_element => |pe| switch (pe) {
+                .before => .before,
+                .after => .after,
+                .other => .other,
+            },
             else => .none,
         };
     }
@@ -740,6 +748,7 @@ test "Selector: format prints functional pseudo-class arguments" {
         .{ "p:nth-of-type(3)", "p:nth-of-type(0n+3)" },
         .{ "div:has(> p)", "div:has(:scope > p)" },
         .{ "p:lang(en)", "p:lang(en)" },
+        .{ "p:dir(rtl)", "p:dir(rtl)" },
     };
     for (cases) |case| {
         const selectors = try Parser.parseList(arena, case[0]);

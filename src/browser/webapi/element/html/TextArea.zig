@@ -22,6 +22,7 @@ const lp = @import("lightpanda");
 const js = @import("../../../js/js.zig");
 const Frame = @import("../../../Frame.zig");
 const Factory = @import("../../../Factory.zig");
+const layout = @import("../../../layout.zig");
 const text_measure = @import("../../../text_measure.zig");
 
 const Node = @import("../../Node.zig");
@@ -89,8 +90,10 @@ pub fn setValue(self: *TextArea, raw_value: []const u8, frame: *Frame) !void {
     self._value = owned;
     self._user_edited = false;
 
-    // move the text entry cursor position to the end of the text control
     if (changed) {
+        Frame.change.stateChanged(self.asElement(), .value, frame);
+
+        // move the text entry cursor position to the end of the text control
         self._selection_start = @intCast(owned.len);
         self._selection_end = @intCast(owned.len);
         self._selection_direction = .none;
@@ -120,14 +123,30 @@ fn normalizeNewlines(value: []const u8, arena: std.mem.Allocator) ![]const u8 {
     return result[0..i];
 }
 
-pub fn reset(self: *TextArea) void {
+pub fn reset(self: *TextArea, frame: *Frame) void {
     self._value = null;
     self._user_edited = false;
+    Frame.change.stateChanged(self.asElement(), .value, frame);
 }
 
 pub fn setUserValue(self: *TextArea, value: []const u8, frame: *Frame) !void {
     try self.setValue(value, frame);
     self._user_edited = true;
+}
+
+/// Whether its value is empty, without reading its text out.
+pub fn valueIsEmpty(self: *const TextArea) bool {
+    if (self._value) |value| {
+        return value.len == 0;
+    }
+    var child = self.asConstNode().firstChild();
+    while (child) |c| : (child = c.nextSibling()) {
+        const text = c.is(Node.CData.Text) orelse continue;
+        if (text.ownData().len != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn childText(self: *const TextArea, arena: std.mem.Allocator) ![]const u8 {
@@ -286,9 +305,7 @@ pub fn getScrollHeight(self: *TextArea, frame: *Frame) f64 {
     const style_manager = &owner._style_manager;
 
     const font_size = style_manager.computedFontSize(el);
-    const width = el.getElementAxis(frame, .width);
-    // Without a CSS width, the cols attribute sets the line width.
-    const line_width = if (width.explicit) width.value else self.naturalSize(.width, font_size);
+    const line_width = layout.innerWidth(el, owner);
 
     const value = self.getValue(frame.local_arena) catch return height;
     const lines = text_measure.layout(value, font_size, line_width, style_manager.whiteSpace(el));
@@ -296,7 +313,8 @@ pub fn getScrollHeight(self: *TextArea, frame: *Frame) f64 {
     const trailing: u32 = @intFromBool(std.mem.endsWith(u8, value, "\n"));
     const count = @max(1, lines.count + trailing);
     const text_height = @ceil(@as(f64, @floatFromInt(count)) * font_size * text_measure.LINE_HEIGHT);
-    return @max(height, text_height);
+    const edges = style_manager.boxEdges(el, .height);
+    return @max(layout.paddingBoxSize(el, .height, owner), text_height + edges.padding.px);
 }
 
 /// The content box without a CSS size. `cols` characters wide and `rows` lines tall

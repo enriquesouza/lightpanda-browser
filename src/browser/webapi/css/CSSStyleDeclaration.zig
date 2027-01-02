@@ -22,7 +22,6 @@ const js = @import("../../js/js.zig");
 const color = @import("../../color.zig");
 const Frame = @import("../../Frame.zig");
 const layout = @import("../../layout.zig");
-const GridLayout = @import("../../GridLayout.zig");
 const StyleManager = @import("../../StyleManager.zig");
 
 const image = @import("../../css/image.zig");
@@ -136,6 +135,17 @@ pub fn getKnownPropertyValue(self: *const CSSStyleDeclaration, id: properties.Id
         // (popmotion) regex it as matrix()/matrix3d() and crash on anything
         // else.
         return resolvedTransform(value, frame);
+    }
+
+    if (properties.boxShorthand(id)) |shorthand| {
+        // From its sides, whatever declares them
+        var sides: [4][]const u8 = undefined;
+        for (shorthand.sides, &sides) |side, *text| {
+            text.* = self.getKnownPropertyValue(side, frame);
+        }
+        var buf = std.Io.Writer.Allocating.init(frame.local_arena);
+        writeBoxSides(sides, &buf.writer) catch return value;
+        return buf.written();
     }
 
     // A color property set to currentcolor is the element's color
@@ -358,10 +368,10 @@ fn cascadedValue(self: *const CSSStyleDeclaration, id: properties.Id, frame: *Fr
         .left => if (computedInset(.horizontal, .start, element, style_manager, owner, frame)) |value| return value,
         .right => if (computedInset(.horizontal, .end, element, style_manager, owner, frame)) |value| return value,
         .@"grid-template-columns" => if (element.hasLayoutBox(frame) and style_manager.isGridContainer(element)) {
-            if (GridLayout.resolvedTracks(element, .column, frame.local_arena, owner)) |resolved| return resolved;
+            if (layout.resolvedGridTracks(element, .column, frame.local_arena, owner)) |resolved| return resolved;
         },
         .@"grid-template-rows" => if (element.hasLayoutBox(frame) and style_manager.isGridContainer(element)) {
-            if (GridLayout.resolvedTracks(element, .row, frame.local_arena, owner)) |resolved| return resolved;
+            if (layout.resolvedGridTracks(element, .row, frame.local_arena, owner)) |resolved| return resolved;
         },
         else => {},
     }
@@ -633,11 +643,16 @@ fn computedShadow(self: *const CSSStyleDeclaration, id: properties.Id, inherited
 }
 
 /// A length property's value in px
-fn computedLength(id: properties.Id, inherited: Inherited, element: *Element, style_manager: *StyleManager, owner: *Frame, frame: *Frame) []const u8 {
+fn computedLength(id: properties.Id, inherited_: Inherited, element: *Element, style_manager: *StyleManager, owner: *Frame, frame: *Frame) []const u8 {
+    var inherited = inherited_;
     const arena = frame.local_arena;
     if (lengths.lineStyle(id)) |style_id| {
         if (lengths.isNoLine(declaredOrInherited(arena, style_manager, element, style_id, owner).value)) {
             return "0px";
+        }
+        if (inherited.initial) {
+            // initialValue has a line-less box's
+            inherited.value = "medium";
         }
     }
     // A line-height number is inherited as it is, then sized by each element
@@ -816,6 +831,7 @@ fn cascadedContent(style_manager: *StyleManager, element: *Element, owner: *Fram
 const Inherited = struct {
     value: []const u8,
     from: *Element, // The element whose value it is
+    initial: bool = false, // The property's initial value
 };
 
 fn declaredOrInherited(arena: Allocator, style_manager: *StyleManager, element: *Element, id: properties.Id, frame: *Frame) Inherited {
@@ -829,19 +845,19 @@ fn declaredOrInherited(arena: Allocator, style_manager: *StyleManager, element: 
             break :blk CssWideKeyword.parse(value) orelse return .{ .value = value, .from = current };
         };
         switch (keyword) {
-            .initial => return .{ .value = initialValue(id), .from = current },
+            .initial => return .{ .value = initialValue(id), .from = current, .initial = true },
             .inherit => {},
-            .unset => if (inherited == false) return .{ .value = initialValue(id), .from = current },
+            .unset => if (inherited == false) return .{ .value = initialValue(id), .from = current, .initial = true },
             .revert => {
                 if (uaDefaultValue(arena, current, id, style_manager, frame)) |value| {
                     return .{ .value = value, .from = current };
                 }
                 if (inherited == false) {
-                    return .{ .value = initialValue(id), .from = current };
+                    return .{ .value = initialValue(id), .from = current, .initial = true };
                 }
             },
         }
-        current = current.asNode().flatTreeParentElement(frame) orelse return .{ .value = initialValue(id), .from = current };
+        current = current.asNode().flatTreeParentElement(frame) orelse return .{ .value = initialValue(id), .from = current, .initial = true };
     }
 }
 
@@ -917,10 +933,13 @@ fn boxSides(self: *const CSSStyleDeclaration, shorthand: properties.BoxShorthand
 
 /// The side values of a four-side shorthand, or null if any is invalid: an
 /// invalid declaration writes none of them.
-fn boxSideValues(arena: Allocator, shorthand: properties.BoxShorthand, value: []const u8) !?[4][]const u8 {
+fn boxSideValues(shorthand: properties.BoxShorthand, value: []const u8, frame: *Frame) !?[4][]const u8 {
     const values = CssParser.splitBoxSides(value) orelse return null;
     for (shorthand.sides, values) |side, side_value| {
-        if (isColorProperty(side) and try color.parse(arena, side_value) == .invalid) {
+        if (isColorProperty(side) and try color.parse(frame.local_arena, side_value) == .invalid) {
+            return null;
+        }
+        if (Cascade.acceptsLength(side, side_value, frame) == false) {
             return null;
         }
     }
@@ -930,17 +949,21 @@ fn boxSideValues(arena: Allocator, shorthand: properties.BoxShorthand, value: []
 /// A four-side shorthand in its shortest form: "1px", "1px 2px", "1px 2px 3px"
 /// or all four.
 fn formatBoxValue(sides: [4]*const Entry, writer: *std.Io.Writer) !void {
-    const count: usize = if (!std.mem.eql(u8, sides[3].value(), sides[1].value()))
+    return writeBoxSides(.{ sides[0].value(), sides[1].value(), sides[2].value(), sides[3].value() }, writer);
+}
+
+fn writeBoxSides(sides: [4][]const u8, writer: *std.Io.Writer) !void {
+    const count: usize = if (!std.mem.eql(u8, sides[3], sides[1]))
         4
-    else if (!std.mem.eql(u8, sides[2].value(), sides[0].value()))
+    else if (!std.mem.eql(u8, sides[2], sides[0]))
         3
-    else if (!std.mem.eql(u8, sides[1].value(), sides[0].value()))
+    else if (!std.mem.eql(u8, sides[1], sides[0]))
         2
     else
         1;
     for (sides[0..count], 0..) |side, i| {
         if (i > 0) try writer.writeByte(' ');
-        try writer.writeAll(side.value());
+        try writer.writeAll(side);
     }
 }
 
@@ -1078,7 +1101,7 @@ fn applyParsed(self: *CSSStyleDeclaration, id: properties.Id, value: []const u8,
             // Its sides aren't known, so an !important side keeps it out whole
             if (!important and self.boxSideImportant(shorthand)) return;
         } else {
-            const values = try boxSideValues(frame.local_arena, shorthand, value) orelse return;
+            const values = try boxSideValues(shorthand, value, frame) orelse return;
             _ = try self.removeDeclared(shorthand.name, frame);
             for (shorthand.sides, values) |side, side_value| {
                 try self.applyParsed(side, side_value, important, frame);
@@ -1112,7 +1135,7 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, value: []const
                 _ = try self.removeDeclared(side, frame);
             }
         } else {
-            const values = try boxSideValues(frame.local_arena, shorthand, value) orelse return false;
+            const values = try boxSideValues(shorthand, value, frame) orelse return false;
             var changed = (try self.removeDeclared(shorthand.name, frame)) != null;
             for (shorthand.sides, values) |side, side_value| {
                 changed = try self.setPropertyImpl(side, side_value, important, frame) or changed;
@@ -1131,7 +1154,13 @@ fn setPropertyImpl(self: *CSSStyleDeclaration, id: properties.Id, value: []const
         // An invalid value leaves the declaration as it was
         return false;
     }
+    if (Cascade.acceptsLength(id, value, frame) == false) {
+        return false;
+    }
     if ((id == .container or id == .@"container-type" or id == .@"container-name") and color.usesSubstitution(value) == false and StyleManager.Container.Declared.accepts(id, value) == false) {
+        return false;
+    }
+    if (id == .order and color.usesSubstitution(value) == false and StyleManager.Grid.Declared.accepts(id, value) == false) {
         return false;
     }
 
@@ -1239,15 +1268,29 @@ fn removeOverridden(self: *CSSStyleDeclaration, shorthand: properties.Id, import
 }
 
 // Between a physical side and its logical name the last declared wins, so a
-// declaration written again goes after the other name's:
+// declaration written again goes after the other name's. So does a border
+// one, after any that sets a part of what it does (border-top, border-width),
+// and `all` and what it resets, after each other:
 // https://drafts.csswg.org/cssom/#set-a-css-declaration
 fn moveAfterAliases(self: *CSSStyleDeclaration, id: properties.Id) bool {
-    const group = properties.sideGroup(id) orelse return false;
+    const group = properties.sideGroup(id);
+    const parts = properties.borderParts(id);
+    const reset = properties.resetByAll(id);
+    if (group == null and parts == null and reset == false) {
+        return false;
+    }
     const block = self.storage();
     const index = block.findIndex(id) orelse return false;
     for (block.entries()[index + 1 ..]) |*entry| {
-        const other = properties.sideGroup(entry._id) orelse continue;
-        if (group.aliases(other)) {
+        const covers = if (id == .all)
+            properties.resetByAll(entry._id)
+        else if (reset and entry._id == .all)
+            true
+        else if (group) |g|
+            (if (properties.sideGroup(entry._id)) |other| g.aliases(other) else false)
+        else
+            (properties.borderParts(entry._id) orelse 0) & (parts orelse 0) != 0;
+        if (covers) {
             block.moveToEnd(index);
             return true;
         }
@@ -1997,14 +2040,19 @@ fn isDetailsSummary(element: *const Element) bool {
 
 /// The UA stylesheet's value for `element`, when it isn't the initial value.
 fn uaDefaultValue(arena: Allocator, element: *Element, id: properties.Id, style_manager: ?*StyleManager, frame: *const Frame) ?[]const u8 {
+    if (properties.borderParts(id) != null) {
+        return uaBorderValue(arena, element, id);
+    }
     const margin: bool, var side: usize = switch (id) {
         .display => return getDefaultDisplay(element),
+        .@"box-sizing" => return if (StyleManager.uaBorderBox(element)) "border-box" else null,
         // A width or height attribute is an author-level hint, under any rule
         .width, .height => {
             const hint = (if (id == .width) StyleManager.dimensionAttribute(element, .width) else StyleManager.dimensionAttribute(element, .height)) orelse return null;
             return printLength(arena, hint);
         },
         .color => return getDefaultColor(element),
+        .@"list-style-type" => return defaultListStyleType(element),
         .@"margin-top" => .{ true, 0 },
         .@"margin-right" => .{ true, 1 },
         .@"margin-bottom" => .{ true, 2 },
@@ -2045,6 +2093,17 @@ fn uaDefaultValue(arena: Allocator, element: *Element, id: properties.Id, style_
     };
 }
 
+fn uaBorderValue(arena: Allocator, element: *Element, id: properties.Id) ?[]const u8 {
+    const ua = StyleManager.uaBorder(element) orelse return null;
+    return switch (id) {
+        .@"border-bottom-width", .@"border-block-end-width" => arena.print("{d}px", .{ua.bottom}) catch null,
+        .@"border-top-width", .@"border-right-width", .@"border-left-width", .@"border-block-start-width", .@"border-inline-start-width", .@"border-inline-end-width" => arena.print("{d}px", .{ua.width}) catch null,
+        .@"border-top-style", .@"border-right-style", .@"border-bottom-style", .@"border-left-style", .@"border-block-start-style", .@"border-block-end-style", .@"border-inline-start-style", .@"border-inline-end-style" => ua.style,
+        .@"border-top-color", .@"border-right-color", .@"border-bottom-color", .@"border-left-color", .@"border-block-start-color", .@"border-block-end-color", .@"border-inline-start-color", .@"border-inline-end-color" => ua.color,
+        else => null,
+    };
+}
+
 fn isPhysical(id: properties.Id) bool {
     return switch (id) {
         .@"margin-left", .@"margin-right", .@"padding-left", .@"padding-right" => true,
@@ -2056,6 +2115,53 @@ fn printLength(arena: Allocator, value: StyleManager.Length) ?[]const u8 {
     return switch (value.unit) {
         .px => arena.print("{d}px", .{value.value}) catch null,
         .percent => arena.print("{d}%", .{value.value}) catch null,
+        else => null,
+    };
+}
+
+// The UA style sheet's list-style-type for `element`, and the one its type
+// attribute gives as a presentational hint (HTML §15.3.8). Null when it
+// inherits.
+fn defaultListStyleType(element: *Element) ?[]const u8 {
+    if (element._type == .svg) {
+        return null;
+    }
+    const tag = element.getTag();
+    if (tag == .ol or tag == .ul or tag == .li) {
+        if (element.getAttributeSafe(comptime .wrap("type"))) |kind| {
+            // An ol's are case-sensitive, a ul's aren't; an li takes both
+            if (tag != .ul) {
+                const ordered = std.StaticStringMap([]const u8).initComptime(.{
+                    .{ "1", "decimal" },     .{ "a", "lower-alpha" }, .{ "A", "upper-alpha" },
+                    .{ "i", "lower-roman" }, .{ "I", "upper-roman" },
+                });
+                if (ordered.get(kind)) |value| return value;
+            }
+            if (tag != .ol) {
+                inline for (.{ "none", "disc", "circle", "square" }) |keyword| {
+                    if (std.ascii.eqlIgnoreCase(kind, keyword)) return keyword;
+                }
+            }
+        }
+    }
+    return switch (tag) {
+        .ol => "decimal",
+        // disc, a circle inside another list, a square in two
+        .ul, .menu, .dir => {
+            var depth: usize = 0;
+            var parent = element.asNode().parentElement();
+            while (parent) |p| : (parent = p.asNode().parentElement()) {
+                if (p._type == .svg) continue;
+                switch (p.getTag()) {
+                    .ol, .ul, .menu, .dir => {
+                        depth += 1;
+                        if (depth == 2) return "square";
+                    },
+                    else => {},
+                }
+            }
+            return if (depth == 1) "circle" else "disc";
+        },
         else => null,
     };
 }
@@ -2123,9 +2229,14 @@ fn getDefaultDisplay(element: *const Element) []const u8 {
     };
 }
 
-fn getDefaultColor(element: *const Element) ?[]const u8 {
+pub fn getDefaultColor(element: *const Element) ?[]const u8 {
     switch (element._type) {
         .html => {
+            switch (element.getTag()) {
+                .hr => return "rgb(128, 128, 128)",
+                .dialog => return "rgb(0, 0, 0)",
+                else => {},
+            }
             return switch (element.subtype(Element.Html)._type) {
                 // a:link, blue; an anchor without href isn't a link
                 .anchor => if (element.hasAttributeInterned("href")) "rgb(0, 0, 238)" else null,

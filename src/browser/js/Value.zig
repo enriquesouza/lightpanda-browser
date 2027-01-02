@@ -567,38 +567,50 @@ pub fn deserializeTransfer(local: *const js.Local, bytes: []const u8, ports: []c
 }
 
 // Host object types that support structured cloning via structuredSerialize /
-// structuredDeserialize hooks. The serialized payload tags each host object
-// with its position in this list; buffers never outlive the process, so the
-// order only has to be consistent within a build.
-const cloneable_types = .{
-    @import("../webapi/Blob.zig"),
-    @import("../webapi/File.zig"),
-    @import("../webapi/FileList.zig"),
-    @import("../webapi/ImageData.zig"),
-    @import("../webapi/canvas/ImageBitmap.zig"),
-    @import("../webapi/DOMPointReadOnly.zig"),
-    @import("../webapi/DOMPoint.zig"),
-    @import("../webapi/DOMRectReadOnly.zig"),
-    @import("../webapi/DOMRect.zig"),
-    @import("../webapi/DOMException.zig"),
-    @import("../webapi/webcodecs/encoded_chunk.zig").EncodedAudioChunk,
-    @import("../webapi/webcodecs/encoded_chunk.zig").EncodedVideoChunk,
-    @import("../webapi/webcodecs/AudioData.zig"),
-    @import("../webapi/webcodecs/VideoFrame.zig"),
-    @import("../webapi/CryptoKey.zig"),
+// structuredDeserialize hooks. The tag identifies the type in the serialized
+// payload, which can be persisted (IndexedDB) and read by another build: never
+// change a tag, or reuse one from a removed type. The same goes for the values
+// of any enum that a hook writes.
+const cloneable_types = [_]Cloneable{
+    .{ .tag = 0, .type = @import("../webapi/Blob.zig") },
+    .{ .tag = 1, .type = @import("../webapi/File.zig") },
+    .{ .tag = 2, .type = @import("../webapi/FileList.zig") },
+    .{ .tag = 3, .type = @import("../webapi/ImageData.zig") },
+    .{ .tag = 4, .type = @import("../webapi/DOMPointReadOnly.zig") },
+    .{ .tag = 5, .type = @import("../webapi/DOMPoint.zig") },
+    .{ .tag = 6, .type = @import("../webapi/DOMRectReadOnly.zig") },
+    .{ .tag = 7, .type = @import("../webapi/DOMRect.zig") },
+    .{ .tag = 8, .type = @import("../webapi/DOMException.zig") },
+    .{ .tag = 9, .type = @import("../webapi/webcodecs/encoded_chunk.zig").EncodedAudioChunk },
+    .{ .tag = 10, .type = @import("../webapi/webcodecs/encoded_chunk.zig").EncodedVideoChunk },
+    .{ .tag = 11, .type = @import("../webapi/webcodecs/AudioData.zig") },
+    .{ .tag = 12, .type = @import("../webapi/webcodecs/VideoFrame.zig") },
+    .{ .tag = 13, .type = @import("../webapi/CryptoKey.zig") },
+    .{ .tag = 14, .type = @import("../webapi/canvas/ImageBitmap.zig") },
+};
+
+const Cloneable = struct {
+    tag: u32,
+    type: type,
 };
 
 const MessagePort = @import("../webapi/MessagePort.zig");
 
-// Tag for a transferred MessagePort, after the cloneable_types tags.
-const transferred_port_tag: u32 = cloneable_types.len;
+// Shares the tag space of cloneable_types.
+const transferred_port_tag: u32 = std.math.maxInt(u32);
 
 comptime {
     // writeHostObject relies on subtypes coming after their prototypes.
-    for (0..cloneable_types.len) |i| {
-        for (i + 1..cloneable_types.len) |j| {
-            if (bridge.inheritsOrIs(cloneable_types[i].JsApi, cloneable_types[j].JsApi)) {
-                @compileError(@typeName(cloneable_types[i]) ++ " must come after " ++ @typeName(cloneable_types[j]));
+    for (cloneable_types, 0..) |a, i| {
+        if (a.tag == transferred_port_tag) {
+            @compileError(@typeName(a.type) ++ " uses the tag of a transferred MessagePort");
+        }
+        for (cloneable_types[i + 1 ..]) |b| {
+            if (a.tag == b.tag) {
+                @compileError(@typeName(a.type) ++ " and " ++ @typeName(b.type) ++ " have the same tag");
+            }
+            if (bridge.inheritsOrIs(a.type.JsApi, b.type.JsApi)) {
+                @compileError(@typeName(a.type) ++ " must come after " ++ @typeName(b.type));
             }
         }
     }
@@ -698,9 +710,9 @@ const CloneDelegate = struct {
             // Serialize as the closest cloneable type: subtypes are listed
             // after their prototypes, so the last match is the closest.
             inline for (0..cloneable_types.len) |i| {
-                const tag = cloneable_types.len - 1 - i;
-                if (tao.as(cloneable_types[tag])) |instance| {
-                    return writeCloneable(ctx, tag, instance);
+                const cloneable = cloneable_types[cloneable_types.len - 1 - i];
+                if (tao.as(cloneable.type)) |instance| {
+                    return writeCloneable(ctx, cloneable.tag, instance);
                 }
             }
         }
@@ -734,9 +746,9 @@ const CloneDelegate = struct {
                 };
             }
             var reader = StructuredReader{ .local = local, .deserializer = ctx.deserializer };
-            inline for (cloneable_types, 0..) |T, i| {
-                if (tag == i) {
-                    return readCloneable(T, &reader) orelse {
+            inline for (cloneable_types) |cloneable| {
+                if (tag == cloneable.tag) {
+                    return readCloneable(cloneable.type, &reader) orelse {
                         throwDataCloneException(local, null);
                         return null;
                     };
@@ -1263,5 +1275,50 @@ test "Value: jsonStringify maps unserializable JS values to null" {
         );
         defer testing.allocator.free(out);
         try testing.expectEqualSlices(u8, case.expected, out);
+    }
+}
+
+// If this fails, IDB_VERSION has to be incremented
+test "Value: reads persisted host object payloads" {
+    const Fixture = struct { tag: u32, hex: []const u8, check: []const u8 };
+    const fixtures = [_]Fixture{
+        .{ .tag = 0, .hex = "ff105c000a746578742f706c61696e03616263", .check = "v instanceof Blob && v.size === 3 && v.type === 'text/plain'" },
+        .{ .tag = 1, .hex = "ff105c010a746578742f706c61696e0361626305612e747874e807", .check = "v instanceof File && v.size === 3 && v.type === 'text/plain' && v.name === 'a.txt' && v.lastModified === 1000" },
+        .{ .tag = 2, .hex = "ff105c0201000361626305612e747874e807", .check = "v instanceof FileList && v.length === 1 && v[0].name === 'a.txt' && v[0].size === 3" },
+        .{ .tag = 3, .hex = "ff105c0301010401020304", .check = "v instanceof ImageData && v.width === 1 && v.height === 1 && v.data.join() === '1,2,3,4'" },
+        .{ .tag = 4, .hex = "ff105c0480808080808080f83f808080808080808040808080808080808440808080808080808840", .check = "v.constructor === DOMPointReadOnly && [v.x, v.y, v.z, v.w].join() === '1,2,3,4'" },
+        .{ .tag = 5, .hex = "ff105c0580808080808080f83f808080808080808040808080808080808440808080808080808840", .check = "v.constructor === DOMPoint && [v.x, v.y, v.z, v.w].join() === '1,2,3,4'" },
+        .{ .tag = 6, .hex = "ff105c0680808080808080f83f808080808080808040808080808080808440808080808080808840", .check = "v.constructor === DOMRectReadOnly && [v.x, v.y, v.width, v.height].join() === '1,2,3,4'" },
+        .{ .tag = 7, .hex = "ff105c0780808080808080f83f808080808080808040808080808080808440808080808080808840", .check = "v.constructor === DOMRect && [v.x, v.y, v.width, v.height].join() === '1,2,3,4'" },
+        .{ .tag = 8, .hex = "ff105c080a41626f72744572726f72036d7367", .check = "v instanceof DOMException && v.name === 'AbortError' && v.message === 'msg'" },
+        .{ .tag = 9, .hex = "ff105c090005010603010203", .check = "v instanceof EncodedAudioChunk && v.type === 'key' && v.timestamp === 5 && v.duration === 6 && v.byteLength === 3" },
+        .{ .tag = 10, .hex = "ff105c0a0105000003010203", .check = "v instanceof EncodedVideoChunk && v.type === 'delta' && v.timestamp === 5 && v.duration === null && v.byteLength === 3" },
+        .{ .tag = 11, .hex = "ff105c0b008080e8af04020105020102", .check = "v instanceof AudioData && v.format === 'u8' && v.sampleRate === 8000 && v.numberOfFrames === 2 && v.numberOfChannels === 1 && v.timestamp === 5" },
+        .{ .tag = 12, .hex = "ff105c0c1301010401020304130101000001010101000005000001030102", .check = "v instanceof VideoFrame && v.format === 'RGBA' && v.codedWidth === 1 && v.codedHeight === 1 && v.timestamp === 5" },
+        .{ .tag = 13, .hex = "ff105c0d0000010c040102030404484d414301075348412d323536000001200000", .check = "v instanceof CryptoKey && v.type === 'secret' && v.extractable && v.usages.join() === 'sign,verify' && v.algorithm.name === 'HMAC' && v.algorithm.hash.name === 'SHA-256'" },
+    };
+    comptime {
+        for (cloneable_types) |cloneable| {
+            for (fixtures) |fixture| {
+                if (fixture.tag == cloneable.tag) break;
+            } else @compileError(@typeName(cloneable.type) ++ " has no payload fixture");
+        }
+    }
+
+    const frame = try testing.createFrame();
+    defer testing.test_session.closeAllPages();
+
+    var ls: js.Local.Scope = undefined;
+    frame.js.localScope(&ls);
+    defer ls.deinit();
+
+    var buf: [128]u8 = undefined;
+    inline for (fixtures) |fixture| {
+        const value = try deserialize(&ls.local, try std.fmt.hexToBytes(&buf, fixture.hex));
+        const check = try ls.local.exec("(v) => " ++ fixture.check, null);
+        if (try check.toFunction().call(bool, .{value}) == false) {
+            std.debug.print("payload of tag {d} was misread\n", .{fixture.tag});
+            return error.PayloadMisread;
+        }
     }
 }
